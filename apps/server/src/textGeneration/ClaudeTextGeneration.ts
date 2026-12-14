@@ -361,12 +361,28 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
         { env: childEnvironment },
       );
       const platform = yield* HostProcess.Platform;
-      if (platform === "darwin" && childEnvironment.HOME?.trim()) {
-        ensureIsolatedMacOsKeychainSync(childEnvironment.HOME, {
-          platform,
-          forceUnlock: true,
-          createHomeDir: true,
-        });
+      const childHome = childEnvironment.HOME?.trim();
+      if (
+        platform === "darwin" &&
+        childHome &&
+        childHome !== HostProcess.HomeDirectory.defaultValue()
+      ) {
+        if (
+          !ensureIsolatedMacOsKeychainSync(childHome, {
+            platform,
+            forceUnlock: true,
+            createHomeDir: true,
+          })
+        ) {
+          return yield* normalizeCliError(
+            "claude",
+            operation,
+            new Error(
+              "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+            ),
+            "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+          );
+        }
       }
       const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         env: childEnvironment,

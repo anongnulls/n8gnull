@@ -29,6 +29,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
  * to its stdin. n8gnull never reads, stores, or sends Claude's credentials: success is the CLI's
  * exit code plus `claude auth status`.
  */
+const isProviderSetupError = Schema.is(ProviderSetupError);
+
 const CLAUDE_AUTH_METHODS: ReadonlyArray<ProviderAuthMethod> = [
   {
     id: "claudeai",
@@ -130,11 +132,23 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
     cwd: string,
   ) {
     const isolatedHome = env.HOME?.trim();
-    if (platform === "darwin" && isolatedHome) {
-      yield* fileSystem
-        .makeDirectory(isolatedHome, { recursive: true, mode: 0o700 })
-        .pipe(Effect.ignore);
-      ensureIsolatedMacOsKeychainSync(isolatedHome, { platform, forceUnlock: true });
+    if (
+      platform === "darwin" &&
+      isolatedHome &&
+      isolatedHome !== HostProcess.HomeDirectory.defaultValue()
+    ) {
+      if (
+        !ensureIsolatedMacOsKeychainSync(isolatedHome, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        })
+      ) {
+        return yield* failure(
+          "auth",
+          "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+        );
+      }
     }
     const command = yield* resolveSpawnCommand(options.binaryPath, args, { env });
     return yield* spawner.spawn(
@@ -261,7 +275,11 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
     // Added before the spawn, so closing the scope stops the CLI first.
     yield* Effect.addFinalizer(() => reportChange);
     const child = yield* spawnClaude(["auth", "login", `--${methodId}`], env, directory).pipe(
-      Effect.mapError((cause) => failure("start", "Could not start Claude Code sign-in.", cause)),
+      Effect.mapError((cause) =>
+        isProviderSetupError(cause)
+          ? cause
+          : failure("start", "Could not start Claude Code sign-in.", cause),
+      ),
     );
     changePending = true;
     const exited = yield* child.exitCode.pipe(

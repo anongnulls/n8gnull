@@ -509,12 +509,26 @@ const probeClaudeCapabilities = (
         })
       : 0;
     const platform = yield* HostProcess.Platform;
-    if (platform === "darwin" && claudeEnvironment.HOME?.trim()) {
-      ensureIsolatedMacOsKeychainSync(claudeEnvironment.HOME, {
-        platform,
-        forceUnlock: true,
-        createHomeDir: true,
-      });
+    const isolatedHome = claudeEnvironment.HOME?.trim();
+    if (
+      platform === "darwin" &&
+      isolatedHome &&
+      isolatedHome !== HostProcess.HomeDirectory.defaultValue()
+    ) {
+      if (
+        !ensureIsolatedMacOsKeychainSync(isolatedHome, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        })
+      ) {
+        return yield* new ClaudeCapabilitiesProbeSdkError({
+          operation: "initialize",
+          cause: new Error(
+            "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+          ),
+        });
+      }
     }
     const spawnVia =
       platform === "win32"
@@ -632,8 +646,25 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
 ) {
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
   const platform = yield* HostProcess.Platform;
-  if (platform === "darwin" && claudeEnvironment.HOME?.trim()) {
-    ensureIsolatedMacOsKeychainSync(claudeEnvironment.HOME, { platform });
+  const isolatedHome = claudeEnvironment.HOME?.trim();
+  if (
+    platform === "darwin" &&
+    isolatedHome &&
+    isolatedHome !== HostProcess.HomeDirectory.defaultValue()
+  ) {
+    if (
+      !ensureIsolatedMacOsKeychainSync(isolatedHome, {
+        platform,
+        createHomeDir: true,
+      })
+    ) {
+      return yield* new ClaudeCapabilitiesProbeSdkError({
+        operation: "initialize",
+        cause: new Error(
+          "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+        ),
+      });
+    }
   }
   const spawnCommand = yield* resolveSpawnCommand(claudeSettings.binaryPath, args, {
     env: claudeEnvironment,

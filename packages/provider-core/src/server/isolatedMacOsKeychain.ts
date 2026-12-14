@@ -15,7 +15,7 @@ const KEYCHAIN_CACHE_TTL_MS = 60_000;
 const KEYCHAIN_COMMAND_TIMEOUT_MS = 5_000;
 const PASS_HEX_PATTERN = /^[0-9a-f]{32,128}$/u;
 const CONTROL_CHAR_PATTERN = /[\r\n\0]/u;
-const FORBIDDEN_ROOTS = new Set(["/", "/System", "/Library", "/Users", "/private"]);
+const FORBIDDEN_ROOTS = ["/", "/System", "/Library", "/Users", "/private"];
 
 const configuredKeychains = new Map<string, number>();
 
@@ -34,6 +34,8 @@ export interface EnsureIsolatedMacOsKeychainOptions {
   readonly createHomeDir?: boolean | undefined;
   readonly securityBinary?: string | undefined;
 }
+
+type KeychainOpOutcome = "ok" | "auth_or_corrupt" | "transient_error";
 
 export function resolveIsolatedMacOsKeychainPaths(homeDir: string): IsolatedMacOsKeychainPaths {
   const libraryDir = NodePath.join(homeDir, "Library");
@@ -73,9 +75,35 @@ function realPathOrResolve(target: string): string {
   }
 }
 
-function collectForbiddenHostHomes(): ReadonlySet<string> {
-  const forbidden = new Set<string>(FORBIDDEN_ROOTS);
-  const candidates: Array<string | undefined> = [];
+function normalizePathCase(value: string): string {
+  // macOS APFS is case-insensitive by default and realpathSync preserves input casing.
+  return value.toLowerCase();
+}
+
+function statInodeKey(targetPath: string): string | null {
+  try {
+    const stat = NodeFS.statSync(targetPath);
+    return `${stat.dev}:${stat.ino}`;
+  } catch {
+    return null;
+  }
+}
+
+function pathExistsNoFollow(targetPath: string): boolean {
+  try {
+    return !NodeFS.lstatSync(targetPath).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function collectForbiddenHostHomes(): {
+  readonly paths: ReadonlySet<string>;
+  readonly inodes: ReadonlySet<string>;
+} {
+  const paths = new Set<string>();
+  const inodes = new Set<string>();
+  const candidates: Array<string | undefined> = [...FORBIDDEN_ROOTS];
   try {
     candidates.push(NodeOS.homedir());
   } catch {
@@ -94,10 +122,14 @@ function collectForbiddenHostHomes(): ReadonlySet<string> {
   for (const candidate of candidates) {
     const trimmed = candidate?.trim();
     if (!trimmed) continue;
-    forbidden.add(NodePath.resolve(trimmed));
-    forbidden.add(realPathOrResolve(trimmed));
+    const resolved = NodePath.resolve(trimmed);
+    const canonical = realPathOrResolve(resolved);
+    paths.add(normalizePathCase(resolved));
+    paths.add(normalizePathCase(canonical));
+    const inode = statInodeKey(canonical);
+    if (inode !== null) inodes.add(inode);
   }
-  return forbidden;
+  return { paths, inodes };
 }
 
 function isForbiddenTargetHome(candidatePath: string): boolean {
@@ -106,7 +138,42 @@ function isForbiddenTargetHome(candidatePath: string): boolean {
   const canonical = realPathOrResolve(resolved);
   if (NodePath.dirname(canonical) === canonical) return true;
   const forbidden = collectForbiddenHostHomes();
-  return forbidden.has(resolved) || forbidden.has(canonical);
+  if (
+    forbidden.paths.has(normalizePathCase(resolved)) ||
+    forbidden.paths.has(normalizePathCase(canonical))
+  ) {
+    return true;
+  }
+  const inode = statInodeKey(canonical);
+  return inode !== null && forbidden.inodes.has(inode);
+}
+
+function hasUnsafeSymlinkAncestor(targetPath: string): boolean {
+  const resolved = NodePath.resolve(targetPath);
+  const forbidden = collectForbiddenHostHomes();
+  const root = NodePath.parse(resolved).root;
+  const segments = resolved.slice(root.length).split(NodePath.sep).filter(Boolean);
+  let current = root;
+  for (let i = 0; i < segments.length; i++) {
+    current = NodePath.join(current, segments[i]!);
+    try {
+      const stat = NodeFS.lstatSync(current);
+      if (stat.isSymbolicLink()) {
+        // Reject if target itself is a symlink, or if an ancestor symlink redirects into a forbidden home/root.
+        if (i === segments.length - 1) return true;
+        const linkReal = realPathOrResolve(current);
+        if (forbidden.paths.has(normalizePathCase(linkReal))) return true;
+        const linkInode = statInodeKey(linkReal);
+        if (linkInode !== null && forbidden.inodes.has(linkInode)) return true;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        break;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 function isSafePathInsideHome(canonicalHome: string, targetPath: string): boolean {
@@ -127,11 +194,38 @@ function isSafePathInsideHome(canonicalHome: string, targetPath: string): boolea
       return false;
     }
   }
-  if (NodeFS.existsSync(targetPath)) {
+  if (pathExistsNoFollow(targetPath)) {
     const realTarget = realPathOrResolve(targetPath);
-    if (!realTarget.startsWith(`${canonicalHome}${NodePath.sep}`)) return false;
+    if (!normalizePathCase(realTarget).startsWith(`${normalizePathCase(canonicalHome)}${NodePath.sep}`)) {
+      return false;
+    }
   }
   return true;
+}
+
+function fchmodNoFollowSync(targetPath: string, mode: number, expectDirectory: boolean): boolean {
+  const flags =
+    NodeFS.constants.O_RDONLY |
+    NodeFS.constants.O_NOFOLLOW |
+    (expectDirectory ? NodeFS.constants.O_DIRECTORY : 0);
+  let fd: number | undefined;
+  try {
+    fd = NodeFS.openSync(targetPath, flags);
+    const stat = NodeFS.fstatSync(fd);
+    if (expectDirectory ? !stat.isDirectory() : !stat.isFile()) return false;
+    NodeFS.fchmodSync(fd, mode);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
 }
 
 function escapeSecurityInteractiveArg(value: string): string {
@@ -142,11 +236,8 @@ function ensurePrivateDirectorySync(canonicalHome: string, dir: string): boolean
   if (!isSafePathInsideHome(canonicalHome, dir)) return false;
   try {
     NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const stat = NodeFS.lstatSync(dir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
     if (!isSafePathInsideHome(canonicalHome, dir)) return false;
-    NodeFS.chmodSync(dir, 0o700);
-    return true;
+    return fchmodNoFollowSync(dir, 0o700, true);
   } catch {
     return false;
   }
@@ -155,30 +246,57 @@ function ensurePrivateDirectorySync(canonicalHome: string, dir: string): boolean
 function createFreshPassFileSync(canonicalHome: string, passFilePath: string): string | null {
   if (!isSafePathInsideHome(canonicalHome, passFilePath)) return null;
   const candidate = NodeCrypto.randomBytes(32).toString("hex");
+  let fd: number | undefined;
   try {
-    NodeFS.writeFileSync(passFilePath, `${candidate}\n`, { flag: "wx", mode: 0o600 });
-    NodeFS.chmodSync(passFilePath, 0o600);
+    fd = NodeFS.openSync(
+      passFilePath,
+      NodeFS.constants.O_CREAT |
+        NodeFS.constants.O_EXCL |
+        NodeFS.constants.O_WRONLY |
+        NodeFS.constants.O_NOFOLLOW,
+      0o600,
+    );
+    NodeFS.writeSync(fd, `${candidate}\n`, undefined, "utf8");
+    NodeFS.fchmodSync(fd, 0o600);
     return candidate;
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
 }
 
 function readExistingPassFileSync(canonicalHome: string, passFilePath: string): string | null {
   if (!isSafePathInsideHome(canonicalHome, passFilePath)) return null;
+  let fd: number | undefined;
   try {
-    const stat = NodeFS.lstatSync(passFilePath);
-    if (stat.isSymbolicLink() || !stat.isFile()) return null;
-    const existing = NodeFS.readFileSync(passFilePath, "utf8").trim();
+    fd = NodeFS.openSync(passFilePath, NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW);
+    const stat = NodeFS.fstatSync(fd);
+    if (!stat.isFile() || stat.size > 512) return null;
+    const existing = NodeFS.readFileSync(fd, "utf8").trim();
     if (!PASS_HEX_PATTERN.test(existing)) return null;
     try {
-      NodeFS.chmodSync(passFilePath, 0o600);
+      NodeFS.fchmodSync(fd, 0o600);
     } catch {
       // Best-effort permission tightening.
     }
     return existing;
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        NodeFS.closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
 }
 
@@ -219,7 +337,7 @@ function unlockAndConfigureKeychain(
   pass: string,
   createFirst: boolean,
   skipConfigure: boolean,
-): boolean {
+): KeychainOpOutcome {
   const quotedKeychain = escapeSecurityInteractiveArg(paths.keychainPath);
 
   if (createFirst) {
@@ -231,11 +349,11 @@ function unlockAndConfigureKeychain(
     );
     // Treat concurrent create-keychain race as benign if the file now exists and is safe.
     if (
-      (createResult.error || createResult.status !== 0) &&
-      (!NodeFS.existsSync(paths.keychainPath) ||
+      (createResult.error || createResult.signal !== null || createResult.status !== 0) &&
+      (!pathExistsNoFollow(paths.keychainPath) ||
         !isSafePathInsideHome(canonicalHome, paths.keychainPath))
     ) {
-      return false;
+      return "transient_error";
     }
   }
 
@@ -246,8 +364,11 @@ function unlockAndConfigureKeychain(
     canonicalHome,
     `unlock-keychain -p ${pass} ${quotedKeychain}\n`,
   );
-  if (unlockResult.error || unlockResult.status !== 0) {
-    return false;
+  if (unlockResult.error || unlockResult.signal !== null) {
+    return "transient_error";
+  }
+  if (unlockResult.status !== 0) {
+    return "auth_or_corrupt";
   }
 
   if (!skipConfigure) {
@@ -257,33 +378,37 @@ function unlockAndConfigureKeychain(
       ["set-keychain-settings", paths.keychainPath],
       canonicalHome,
     );
-    if (settingsRes.error || settingsRes.status !== 0) return false;
+    if (settingsRes.error || settingsRes.signal !== null || settingsRes.status !== 0) {
+      return "transient_error";
+    }
 
     const defaultRes = runSecurityCommand(
       securityBin,
       ["default-keychain", "-d", "user", "-s", paths.keychainPath],
       canonicalHome,
     );
-    if (defaultRes.error || defaultRes.status !== 0) return false;
+    if (defaultRes.error || defaultRes.signal !== null || defaultRes.status !== 0) {
+      return "transient_error";
+    }
 
     const listRes = runSecurityCommand(
       securityBin,
       ["list-keychains", "-d", "user", "-s", paths.keychainPath],
       canonicalHome,
     );
-    if (listRes.error || listRes.status !== 0) return false;
-  }
-
-  for (const filePath of [paths.keychainPath, paths.securityPlistPath]) {
-    if (!isSafePathInsideHome(canonicalHome, filePath)) return false;
-    try {
-      NodeFS.chmodSync(filePath, 0o600);
-    } catch {
-      // Best-effort permission tightening.
+    if (listRes.error || listRes.signal !== null || listRes.status !== 0) {
+      return "transient_error";
     }
   }
 
-  return NodeFS.existsSync(paths.keychainPath) && NodeFS.existsSync(paths.securityPlistPath);
+  for (const filePath of [paths.keychainPath, paths.securityPlistPath]) {
+    if (!isSafePathInsideHome(canonicalHome, filePath)) return "transient_error";
+    fchmodNoFollowSync(filePath, 0o600, false);
+  }
+
+  return pathExistsNoFollow(paths.keychainPath) && pathExistsNoFollow(paths.securityPlistPath)
+    ? "ok"
+    : "transient_error";
 }
 
 /**
@@ -304,14 +429,14 @@ export function ensureIsolatedMacOsKeychainSync(
   if (!trimmedHome || CONTROL_CHAR_PATTERN.test(trimmedHome)) {
     return false;
   }
-  if (isForbiddenTargetHome(trimmedHome)) {
+  if (isForbiddenTargetHome(trimmedHome) || hasUnsafeSymlinkAncestor(trimmedHome)) {
     return false;
   }
 
-  if (options?.createHomeDir === true && !NodeFS.existsSync(trimmedHome)) {
+  if (options?.createHomeDir === true && !pathExistsNoFollow(trimmedHome)) {
     try {
       NodeFS.mkdirSync(trimmedHome, { recursive: true, mode: 0o700 });
-      NodeFS.chmodSync(trimmedHome, 0o700);
+      if (!fchmodNoFollowSync(trimmedHome, 0o700, true)) return false;
     } catch {
       return false;
     }
@@ -319,8 +444,8 @@ export function ensureIsolatedMacOsKeychainSync(
 
   let canonicalHome: string;
   try {
-    const stat = NodeFS.statSync(trimmedHome);
-    if (!stat.isDirectory()) return false;
+    const lstat = NodeFS.lstatSync(trimmedHome);
+    if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
     canonicalHome = NodeFS.realpathSync(trimmedHome);
   } catch {
     return false;
@@ -347,10 +472,11 @@ export function ensureIsolatedMacOsKeychainSync(
   const now = nowMonotonicMs();
   const cachedAt = configuredKeychains.get(paths.keychainPath);
   const filesPresent =
-    NodeFS.existsSync(paths.keychainPath) &&
-    NodeFS.existsSync(paths.securityPlistPath) &&
-    NodeFS.existsSync(paths.passFilePath);
-  const cacheFresh = cachedAt !== undefined && now - cachedAt < KEYCHAIN_CACHE_TTL_MS && filesPresent;
+    pathExistsNoFollow(paths.keychainPath) &&
+    pathExistsNoFollow(paths.securityPlistPath) &&
+    pathExistsNoFollow(paths.passFilePath);
+  const cacheFresh =
+    cachedAt !== undefined && now - cachedAt < KEYCHAIN_CACHE_TTL_MS && filesPresent;
   if (cacheFresh && options?.forceUnlock !== true) {
     return true;
   }
@@ -364,28 +490,32 @@ export function ensureIsolatedMacOsKeychainSync(
   }
 
   const securityBin = options?.securityBinary ?? SECURITY_BINARY;
-  const keychainExists = NodeFS.existsSync(paths.keychainPath);
+  const keychainExists = pathExistsNoFollow(paths.keychainPath);
   let pass = readExistingPassFileSync(canonicalHome, paths.passFilePath);
 
   // If keychain exists with a matching valid pass file, try unlocking (fast path skips configure if fresh).
   if (keychainExists && pass !== null) {
-    if (
-      unlockAndConfigureKeychain(
-        securityBin,
-        canonicalHome,
-        paths,
-        pass,
-        false,
-        cacheFresh,
-      )
-    ) {
+    const outcome = unlockAndConfigureKeychain(
+      securityBin,
+      canonicalHome,
+      paths,
+      pass,
+      false,
+      cacheFresh,
+    );
+    if (outcome === "ok") {
       if (!cacheFresh) configuredKeychains.set(paths.keychainPath, nowMonotonicMs());
       return true;
     }
-    // Unlock or configure failed with existing pass: recover below by recreating the isolated keychain.
+    // Never wipe a user's valid keychain on transient errors (timeout, spawn failure, lock contention).
+    if (outcome === "transient_error") {
+      configuredKeychains.delete(paths.keychainPath);
+      return false;
+    }
+    // outcome === "auth_or_corrupt": fall through to recreate the unrecoverable isolated keychain.
   }
 
-  // If keychain existed without a valid pass (or unlock failed), reset the unrecoverable isolated DB.
+  // Only reset an existing isolated keychain when passfile is missing/corrupt or unlock failed with auth error.
   if (keychainExists) {
     if (
       !safeUnlinkInsideHome(canonicalHome, paths.keychainPath) ||
@@ -395,7 +525,7 @@ export function ensureIsolatedMacOsKeychainSync(
       return false;
     }
     pass = null;
-  } else if (pass === null && NodeFS.existsSync(paths.passFilePath)) {
+  } else if (pass === null && pathExistsNoFollow(paths.passFilePath)) {
     if (!safeUnlinkInsideHome(canonicalHome, paths.passFilePath)) {
       configuredKeychains.delete(paths.keychainPath);
       return false;
@@ -412,15 +542,15 @@ export function ensureIsolatedMacOsKeychainSync(
     return false;
   }
 
-  const ok = unlockAndConfigureKeychain(
+  const outcome = unlockAndConfigureKeychain(
     securityBin,
     canonicalHome,
     paths,
     pass,
-    !NodeFS.existsSync(paths.keychainPath),
+    !pathExistsNoFollow(paths.keychainPath),
     false,
   );
-  if (!ok) {
+  if (outcome !== "ok") {
     configuredKeychains.delete(paths.keychainPath);
     return false;
   }

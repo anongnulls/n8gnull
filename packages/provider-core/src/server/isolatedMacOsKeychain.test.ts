@@ -31,9 +31,18 @@ describe("isolatedMacOsKeychain", () => {
       );
       expect(ensureIsolatedMacOsKeychainSync("/", { platform: "darwin" })).toBe(false);
       expect(ensureIsolatedMacOsKeychainSync("/System", { platform: "darwin" })).toBe(false);
+      expect(ensureIsolatedMacOsKeychainSync("/SYSTEM", { platform: "darwin" })).toBe(false);
       expect(ensureIsolatedMacOsKeychainSync(NodeOS.homedir(), { platform: "darwin" })).toBe(false);
       expect(
+        ensureIsolatedMacOsKeychainSync(NodeOS.homedir().toUpperCase(), { platform: "darwin" }),
+      ).toBe(false);
+      expect(
         ensureIsolatedMacOsKeychainSync(NodeOS.userInfo().homedir, { platform: "darwin" }),
+      ).toBe(false);
+      expect(
+        ensureIsolatedMacOsKeychainSync(NodeOS.userInfo().homedir.toUpperCase(), {
+          platform: "darwin",
+        }),
       ).toBe(false);
       expect(NodeFS.existsSync(NodePath.join(tmp, "Library"))).toBe(false);
     } finally {

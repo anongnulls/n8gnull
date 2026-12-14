@@ -352,4 +352,22 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude Code si
         yield* controller.logout(Effect.void);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+    "fails closed on darwin without spawning claude when isolated HOME keychain path is symlink-poisoned",
+    () =>
+      Effect.gen(function* () {
+        const { fs, dir, controller, finished } = yield* makeHarness({
+          scriptTransform: (script) =>
+            script.replace("#!/bin/sh\n", '#!/bin/sh\ntouch "$dir/should-not-spawn"\n'),
+        });
+        yield* fs.makeDirectory(`${dir}/Library`, { recursive: true });
+        yield* fs.symlink("/tmp", `${dir}/Library/Preferences`);
+        yield* controller.start(owner, Effect.void, "claudeai", undefined, "client");
+        const result = yield* finished;
+        assert.strictEqual(result.phase, "failed");
+        assert.include(result.message ?? "", "isolated macOS keychain");
+        assert.isFalse(yield* fs.exists(`${dir}/should-not-spawn`));
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

@@ -1912,12 +1912,23 @@ export const layerQueryRunner: Layer.Layer<
         },
       };
       const queryHome = (sdkOptions.env ?? hostEnvironment).HOME?.trim();
-      if (platform === "darwin" && queryHome) {
-        ensureIsolatedMacOsKeychainSync(queryHome, {
-          platform,
-          forceUnlock: true,
-          createHomeDir: true,
-        });
+      if (
+        platform === "darwin" &&
+        queryHome &&
+        queryHome !== HostProcess.HomeDirectory.defaultValue()
+      ) {
+        if (
+          !ensureIsolatedMacOsKeychainSync(queryHome, {
+            platform,
+            forceUnlock: true,
+            createHomeDir: true,
+          })
+        ) {
+          return yield* queryRunnerError(
+            new Error("Failed to initialize and unlock the isolated macOS keychain for Claude Code."),
+            "keychain",
+          );
+        }
       }
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;

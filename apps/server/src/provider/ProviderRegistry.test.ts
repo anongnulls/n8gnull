@@ -2456,7 +2456,11 @@ it.layer(
       },
     ])("rebuilds only instances missing their CLI when a refresh finds a new $name", (host) =>
       withLateLoginShell((shell) => {
-        const env: NodeJS.ProcessEnv = { PATH: host.path, SHELL: shell };
+        const env: NodeJS.ProcessEnv = {
+          PATH: host.path,
+          SHELL: shell,
+          N8GNULL_IMPORT_SHELL_ENV: "1",
+        };
         return Effect.gen(function* () {
           const driver = ProviderDriverKind.make("codex");
           const makeInstance = (id: string, installed: boolean): ProviderInstance => {
@@ -3194,7 +3198,7 @@ it.layer(
                 [ProviderInstanceId.make("codex")]: {
                   driver: ProviderDriverKind.make("codex"),
                   enabled: true,
-                  config: { binaryPath: firstMissing },
+                  config: { setupMode: "existing", binaryPath: firstMissing },
                 },
               },
             }),
@@ -3284,32 +3288,32 @@ it.layer(
             currentCodex?.status === "error" ? currentCodex : (yield* firstError)[0];
           assert.strictEqual(initialCodex?.status, "error");
           assert.strictEqual(initialCodex?.installed, false);
+          // Cold boot runs strictly offline check without spawning external CLIs.
+          assert.deepStrictEqual(spawnedCommands, []);
+          yield* registry.refresh(ProviderDriverKind.make("codex"));
           assert.deepStrictEqual(spawnedCommands, [firstMissing]);
 
-          const pendingRebuild = yield* Stream.toPull(
-            codexSnapshots.pipe(
-              Stream.filter((provider) => provider.status === "warning" && !provider.installed),
-            ),
-          );
           yield* serverSettings.updateSettings({
             providerInstances: {
               ...disabledDefaultSlots("claudeAgent", "cursor", "grok", "opencode"),
               [ProviderInstanceId.make("codex")]: {
                 driver: ProviderDriverKind.make("codex"),
                 enabled: true,
-                config: { binaryPath: secondMissing },
+                config: { setupMode: "existing", binaryPath: secondMissing },
               },
             },
           });
           yield* Deferred.succeed(allowLazySettingsStream, undefined);
-
-          yield* Deferred.await(secondProbeStarted);
-          yield* pendingRebuild;
-          const rebuiltError = yield* Stream.toPull(
+          // Wait for the rebuilt offline snapshot after settings change before explicit refresh.
+          yield* Stream.runHead(
             codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
           );
+          const refreshFiber = yield* registry
+            .refresh(ProviderDriverKind.make("codex"))
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(secondProbeStarted);
           yield* Deferred.succeed(releaseSecondProbe, undefined);
-          const [reprobedCodex] = yield* rebuiltError;
+          const [reprobedCodex] = yield* Fiber.join(refreshFiber);
           assert.deepStrictEqual(spawnedCommands, [firstMissing, secondMissing]);
           assert.strictEqual(reprobedCodex?.status, "error");
           assert.strictEqual(reprobedCodex?.installed, false);
@@ -3461,6 +3465,7 @@ it.layer(
       Effect.gen(function* () {
         const environment = yield* mergeProviderInstanceEnvironment(overrides, {
           ANTHROPIC_BASE_URL: baseUrl,
+          ...(overrides.length === 0 ? { N8GNULL_ALLOW_AMBIENT_AUTH: "1" } : {}),
         });
         const status = yield* checkClaudeProviderStatus(
           defaultClaudeSettings,
