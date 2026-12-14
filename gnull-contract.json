@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 2,
+  "name": "n8gnull",
+  "envPrefix": "N8GNULL",
+  "upstreamRepo": "jasonkneen/n3code",
+  "upstreamUrl": "https://github.com/jasonkneen/n3code.git",
+  "baselineTag": "n3code-baseline",
+  "baselineCommit": "4a9b115841b27d4f7b4ddc0b42f4b0eb953cf22b",
+  "stack": "TypeScript + Objective-C / C / Cocoa / WKWebView + scriptc (zero Electron)",
+  "distributionPolicy": "source-only",
+  "tagFormat": "v<upstream>-n8gnull.<n>",
+  "refPolicy": {
+    "tagRegex": "^(n3code-baseline|v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?)$",
+    "shaRegex": "^[0-9a-fA-F]{40}$",
+    "allowSha": true
+  },
+  "securityModules": [
+    "packages/shared/src/security/egressFirewall.ts",
+    "apps/desktop/macos/n8gnull-hardening.h",
+    "apps/desktop/macos/n8gnull-hardening.m",
+    "apps/desktop/macos/n8gnull-server.c",
+    "scripts/audit-privacy.ts",
+    "scripts/test-egress.ts"
+  ],
+  "commands": {
+    "install": "just install",
+    "build": "just build",
+    "auditPrivacy": "just audit-privacy",
+    "testEgress": "just test-egress",
+    "syncUpstream": "just sync-upstream <ref>",
+    "check": "just check"
+  },
+  "historyMode": "scrubbed-baseline"
+}

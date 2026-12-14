@@ -1,0 +1,1321 @@
+/* n8gnull — Default Monochrome Theme.
+ *
+ * Design rules:
+ * 1. Pure black (#000000) dark and pure white (#FFFFFF) light backgrounds
+ *    without drop shadows, surface grain, or structural border lines.
+ * 2. Concentric rounded corners with native CSS `corner-shape: superellipse(1.6)`
+ *    where supported (keeping circular geometry on pills, switches, radios, and avatars).
+ * 3. Neutral grayscale palette (R == G == B, WCAG >= 4.5:1) with high-contrast headings,
+ *    primary/secondary/muted text steps, and subtle tonal fills for controls and overlays.
+ * 4. High-contrast inverted styling for primary actions, focus, errors, and selection;
+ *    translucent neutral fills with status glyphs for secondary states; muted ink for quiet metadata.
+ * 5. Instant state transitions and static text (no idle background animations).
+ *
+ * Scoped to default / n8gnull so users can still pick alternate themes in Settings.
+ */
+
+:root:is(:not([data-theme-id]), [data-theme-id="n8gnull"]) {
+  /* Native hybrid typography (no bundled webfonts) */
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+  --font-mono: Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* n8gnull Light neutral palette and borderless tonal surfaces */
+  --gnull-bg: #ffffff;
+  --gnull-bg-subtle: #f5f5f5;
+  --gnull-fg-strong: #000000;
+  --gnull-fg: #141414;
+  --gnull-fg-secondary: #525252;
+  --gnull-fg-muted: #737373;
+  --gnull-border: rgba(0, 0, 0, 0.12);
+  --gnull-border-subtle: rgba(0, 0, 0, 0.07);
+  --gnull-pill-bg: rgba(0, 0, 0, 0.07);
+  --gnull-surface-control: rgba(0, 0, 0, 0.055);
+  --gnull-surface-control-hover: rgba(0, 0, 0, 0.09);
+  --gnull-surface-overlay: var(--gnull-bg-subtle);
+  --gnull-surface-modal: #ffffff;
+  --gnull-backdrop: rgba(255, 255, 255, 0.72);
+  --gnull-input-track: rgba(0, 0, 0, 0.15);
+
+  /* Concentric Apple-style corner scale */
+  --gnull-radius-xs: 6px;
+  --gnull-radius-sm: 8px;
+  --gnull-radius-control: 10px;
+  --gnull-radius-popup: 14px;
+  --gnull-radius-card: 16px;
+  --gnull-radius-modal: 22px;
+}
+
+:root.dark:is(:not([data-theme-id]), [data-theme-id="n8gnull"]) {
+  /* n8gnull Dark neutral palette and borderless tonal surfaces */
+  --gnull-bg: #000000;
+  --gnull-bg-subtle: #0d0d0d;
+  --gnull-fg-strong: #ffffff;
+  --gnull-fg: #ebebeb;
+  --gnull-fg-secondary: #b0b0b0;
+  --gnull-fg-muted: #787878;
+  --gnull-border: rgba(255, 255, 255, 0.14);
+  --gnull-border-subtle: rgba(255, 255, 255, 0.08);
+  --gnull-pill-bg: rgba(255, 255, 255, 0.1);
+  --gnull-surface-control: rgba(255, 255, 255, 0.08);
+  --gnull-surface-control-hover: rgba(255, 255, 255, 0.13);
+  --gnull-surface-overlay: var(--gnull-bg-subtle);
+  --gnull-surface-modal: #000000;
+  --gnull-backdrop: rgba(0, 0, 0, 0.68);
+  --gnull-input-track: rgba(255, 255, 255, 0.18);
+}
+
+/* ==========================================================================
+ * 1. Canonical n8gnull Semantic Variables (Achromatic Monochrome, Light & Dark)
+ * ========================================================================== */
+
+:root:not([data-theme-id]),
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) {
+  /* Apple-style concentric Tailwind radius scale:
+     sm=8px, md=10px, lg=12px, xl=16px, 2xl=20px, 3xl=24px; control=10px */
+  --radius: 0.75rem;
+  --control-radius: 0.625rem;
+
+  --surface-grain: none;
+  --shadow-composer: none;
+  --shadow-composer-dark: none;
+  --inset-shadow-control-highlight: none;
+  --inset-shadow-control-pressed: none;
+
+  --app-chrome-background: var(--gnull-bg);
+  --background: var(--gnull-bg);
+  --surface-raised: var(--gnull-bg);
+  --foreground: var(--gnull-fg);
+  --card: var(--gnull-bg);
+  --card-foreground: var(--gnull-fg);
+  --popover: var(--gnull-surface-overlay);
+  --popover-foreground: var(--gnull-fg);
+
+  /* High-contrast inverted primary actions and focus rings */
+  --primary: var(--gnull-fg-strong);
+  --primary-foreground: var(--gnull-bg);
+  --ring: var(--gnull-fg-strong);
+
+  --secondary: var(--gnull-bg-subtle);
+  --secondary-foreground: var(--gnull-fg);
+  --muted: var(--gnull-bg-subtle);
+  --muted-foreground: var(--gnull-fg-muted);
+  --placeholder: var(--gnull-fg-muted);
+  --secondary-label: var(--gnull-fg-secondary);
+  --icon-muted: var(--gnull-fg-muted);
+  --accent: var(--gnull-surface-control);
+  --accent-foreground: var(--gnull-fg-strong);
+
+  /* Borderless layout surfaces; --input serves switch/segmented fills */
+  --border: transparent;
+  --contrast-border: transparent;
+  --input: var(--gnull-input-track);
+  --toolbar-foreground: var(--gnull-fg);
+  --toolbar-border: transparent;
+  --contrast-toolbar-border: transparent;
+  --toolbar-control: var(--gnull-bg);
+  --toolbar-control-foreground: var(--gnull-fg);
+  --toolbar-control-hover: var(--gnull-surface-control);
+
+  /* Neutral status tokens (differentiated via contrast and status glyphs) */
+  --error: var(--gnull-fg-strong);
+  --error-foreground: var(--gnull-fg-strong);
+  --tool-error-icon: var(--gnull-fg-strong);
+  --error-surface: var(--gnull-pill-bg);
+  --destructive: var(--gnull-fg-strong);
+  --destructive-foreground: var(--gnull-fg-strong);
+  --warning: var(--gnull-fg-secondary);
+  --warning-foreground: var(--gnull-fg);
+  --warning-surface: var(--gnull-pill-bg);
+  --success: var(--gnull-fg);
+  --success-foreground: var(--gnull-fg);
+  --info: var(--gnull-fg-secondary);
+  --info-foreground: var(--gnull-fg-secondary);
+  --guest: var(--gnull-fg-secondary);
+  --guest-foreground: var(--gnull-fg);
+  --guest-surface: var(--gnull-pill-bg);
+  --update: var(--gnull-fg-secondary);
+  --update-foreground: var(--gnull-fg);
+
+  /* Borderless messages and code */
+  --message-surface: var(--gnull-bg);
+  --message-foreground: var(--gnull-fg-strong);
+  --message-action: var(--gnull-fg-strong);
+  --message-action-foreground: var(--gnull-bg);
+  --message-action-hover: var(--gnull-fg);
+
+  --code-background: var(--gnull-bg-subtle);
+
+  /* Neutral grayscale search highlights, diffs, and stage art overrides */
+  --app-theme-search-match-background: var(--gnull-surface-control-hover);
+  --app-theme-search-match-foreground: var(--gnull-fg-strong);
+  --app-theme-search-match-active-background: var(--gnull-fg-strong);
+  --app-theme-search-match-active-foreground: var(--gnull-bg);
+  --diffs-addition-color-override: var(--gnull-fg);
+  --diffs-deletion-color-override: var(--gnull-fg-secondary);
+  --gnull-diff-header-shadow: none;
+  --diffs-bg-search-match-override: var(--gnull-surface-control-hover);
+  --trees-status-added: var(--gnull-fg);
+  --trees-status-modified: var(--gnull-fg-secondary);
+  --trees-status-deleted: var(--gnull-fg-muted);
+  --trees-git-added: var(--gnull-fg);
+  --trees-git-modified: var(--gnull-fg-secondary);
+  --trees-git-deleted: var(--gnull-fg-muted);
+  --stage-art-top: var(--gnull-bg);
+  --stage-art-mid: var(--gnull-bg);
+  --stage-art-bottom: var(--gnull-bg);
+  --stage-art-accent: var(--gnull-fg-strong);
+  --stage-art-highlight: transparent;
+  --stage-art-secondary: transparent;
+  --stage-art-tertiary: transparent;
+  --stage-art-celeste-highlight: transparent;
+  --stage-art-celeste-secondary: transparent;
+  --stage-art-violet-highlight: transparent;
+  --stage-art-grid-line: transparent;
+  --stage-art-line: transparent;
+  --stage-night-top: var(--gnull-bg);
+  --stage-night-mid: var(--gnull-bg);
+  --stage-night-bottom: var(--gnull-bg);
+  --stage-night-accent: var(--gnull-fg-strong);
+  --stage-night-glow-highlight: transparent;
+  --stage-night-glow-secondary: transparent;
+  --stage-night-highlight: transparent;
+  --stage-night-secondary: transparent;
+  --stage-night-tertiary: transparent;
+  --stage-night-line: transparent;
+  --stage-night-sparkle: transparent;
+  --code-foreground: var(--gnull-fg);
+
+  /* Pure monochrome sidebar fused onto the same ground */
+  --sidebar: var(--gnull-bg);
+  --sidebar-foreground: var(--gnull-fg);
+  --sidebar-muted-foreground: var(--gnull-fg-muted);
+  --sidebar-control-surface: var(--gnull-surface-control);
+  --sidebar-row-hover: var(--gnull-surface-control);
+  --sidebar-row-active: var(--gnull-surface-control);
+  --sidebar-row-selected: var(--gnull-surface-control);
+  --sidebar-border: transparent;
+  --contrast-sidebar-border: transparent;
+  --sidebar-stage-fade: var(--gnull-bg);
+
+  /* Terminal tokens */
+  --terminal-background: var(--gnull-bg);
+  --terminal-foreground: var(--gnull-fg);
+  --terminal-cursor: var(--gnull-fg-strong);
+  --terminal-selection-background: var(--gnull-fg-strong);
+
+  /* Pure monochrome 0%-hue git diffs (zero green/red/blue) */
+  --diff-addition: rgba(0, 0, 0, 0.08);
+  --diff-addition-foreground: #000000;
+  --diff-deletion: rgba(0, 0, 0, 0.03);
+  --diff-deletion-foreground: #525252;
+  --diffs-addition-base: #000000;
+  --diffs-deletion-base: #737373;
+  --diffs-modified-base: #525252;
+  --diff-added-icon: #000000;
+  --diff-modified-icon: #525252;
+  --gnull-diff-del-ink: var(--gnull-fg-secondary);
+  --gnull-diff-del-decoration: line-through;
+}
+
+/* Keep root & body surfaces locked to pure #000000 / #FFFFFF so no inline boot chrome bleeds through seams */
+html:not([data-theme-id]),
+html:not([data-theme-id]) body,
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]),
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) body {
+  background-color: var(--gnull-bg) !important;
+}
+
+:root.dark:not([data-theme-id]),
+:root.dark[data-theme-id="n8gnull"] {
+  --diff-addition: rgba(255, 255, 255, 0.11);
+  --diff-addition-foreground: #ffffff;
+  --diff-deletion: rgba(255, 255, 255, 0.03);
+  --diff-deletion-foreground: #b0b0b0;
+  --diffs-addition-base: #ffffff;
+  --diffs-deletion-base: #787878;
+  --diffs-modified-base: #b0b0b0;
+  --diff-added-icon: #ffffff;
+  --diff-modified-icon: #b0b0b0;
+  --gnull-diff-del-ink: var(--gnull-fg-secondary);
+  --gnull-diff-del-decoration: line-through;
+}
+
+/* Override sidebar-scoped variables so sidebar never turns zinc-50 or elevated gray */
+:root:not([data-theme-id]) [data-app-sidebar],
+:root[data-theme-id="n8gnull"] [data-app-sidebar] {
+  --background: var(--gnull-bg);
+  --foreground: var(--gnull-fg);
+  --card: var(--gnull-bg);
+  --card-foreground: var(--gnull-fg);
+  --accent: var(--gnull-surface-control);
+  --accent-foreground: var(--gnull-fg-strong);
+  --muted: var(--gnull-bg-subtle);
+  --muted-foreground: var(--gnull-fg-muted);
+  --secondary-label: var(--gnull-fg-secondary);
+  --border: transparent;
+  --contrast-border: transparent;
+  --input: var(--gnull-input-track);
+  --sidebar: var(--gnull-bg);
+  --sidebar-foreground: var(--gnull-fg);
+  --sidebar-muted-foreground: var(--gnull-fg-muted);
+  --sidebar-control-surface: var(--gnull-surface-control);
+  --sidebar-row-hover: var(--gnull-surface-control);
+  --sidebar-row-active: var(--gnull-surface-control);
+  --sidebar-row-selected: var(--gnull-surface-control);
+  --sidebar-border: transparent;
+  --contrast-sidebar-border: transparent;
+  --sidebar-stage-fade: var(--gnull-bg);
+}
+
+/* ==========================================================================
+ * 2. Apple Continuous Corners (`corner-shape: superellipse(1.6)`)
+ * ========================================================================== */
+
+@supports (corner-shape: superellipse(1.6)) {
+  :root:not([data-theme-id]) *,
+  :root:not([data-theme-id]) *::before,
+  :root:not([data-theme-id]) *::after,
+  :root[data-theme-id="n8gnull"] *,
+  :root[data-theme-id="n8gnull"] *::before,
+  :root[data-theme-id="n8gnull"] *::after {
+    corner-shape: superellipse(1.6);
+  }
+
+  /* Keep true circular / capsule geometry on pills, switches, radios, sliders, and scroll thumbs */
+  :root:not([data-theme-id])
+    :is(
+      .rounded-full,
+      [class*="rounded-full"],
+      [class*="[&_button]:rounded-full"] button,
+      [data-slot="switch"],
+      [data-slot="switch-thumb"],
+      [data-slot="radio"],
+      [data-slot="radio-indicator"],
+      [data-slot="scroll-area-thumb"],
+      input[type="range"],
+      .settings-slider
+    ),
+  :root[data-theme-id="n8gnull"]
+    :is(
+      .rounded-full,
+      [class*="rounded-full"],
+      [class*="[&_button]:rounded-full"] button,
+      [data-slot="switch"],
+      [data-slot="switch-thumb"],
+      [data-slot="radio"],
+      [data-slot="radio-indicator"],
+      [data-slot="scroll-area-thumb"],
+      input[type="range"],
+      .settings-slider
+    ) {
+    corner-shape: round;
+  }
+
+  :root:not([data-theme-id]) .settings-slider::-webkit-slider-runnable-track,
+  :root:not([data-theme-id]) .settings-slider::-webkit-slider-thumb,
+  :root[data-theme-id="n8gnull"] .settings-slider::-webkit-slider-runnable-track,
+  :root[data-theme-id="n8gnull"] .settings-slider::-webkit-slider-thumb {
+    corner-shape: round;
+  }
+}
+
+/* ==========================================================================
+ * 3. High-Contrast Headings, Inverted Selection & Carets
+ * ========================================================================== */
+
+:root:not([data-theme-id]) ::selection,
+:root[data-theme-id="n8gnull"] ::selection {
+  background: var(--gnull-fg-strong);
+  color: var(--gnull-bg);
+}
+
+:root:not([data-theme-id]) input,
+:root:not([data-theme-id]) textarea,
+:root:not([data-theme-id]) [contenteditable="true"],
+:root[data-theme-id="n8gnull"] input,
+:root[data-theme-id="n8gnull"] textarea,
+:root[data-theme-id="n8gnull"] [contenteditable="true"] {
+  caret-color: var(--gnull-fg-strong);
+}
+
+:root:not([data-theme-id]) .chat-markdown,
+:root[data-theme-id="n8gnull"] .chat-markdown {
+  color: var(--gnull-fg);
+}
+
+:root:not([data-theme-id]) .chat-markdown :is(strong, b, h1, h2, h3, h4),
+:root[data-theme-id="n8gnull"] .chat-markdown :is(strong, b, h1, h2, h3, h4) {
+  color: var(--gnull-fg-strong);
+}
+
+/* Continuous terminal-grade selection: zero horizontal padding/border gaps or height steps on inline code & file links */
+:root:not([data-theme-id]) :is(.chat-markdown, .composer-tiptap) :not(pre) > code,
+:root[data-theme-id="n8gnull"] :is(.chat-markdown, .composer-tiptap) :not(pre) > code {
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  font-size: 1em !important;
+  line-height: inherit !important;
+  color: var(--gnull-fg-strong);
+}
+
+:root:not([data-theme-id]) .chat-markdown .chat-markdown-file-link,
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) .chat-markdown .chat-markdown-file-link {
+  display: inline;
+  white-space: normal;
+  color: var(--gnull-fg-strong) !important;
+}
+
+:root:not([data-theme-id]) [data-slot="context-chip"],
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="context-chip"] {
+  --context-chip-accent: var(--gnull-fg-strong) !important;
+  --context-chip-ink: var(--gnull-fg-strong) !important;
+  color: var(--gnull-fg-strong) !important;
+}
+
+:root:not([data-theme-id]) [data-slot="context-chip-label"],
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="context-chip-label"] {
+  color: var(--gnull-fg-strong) !important;
+}
+
+/* Code blocks: borderless Apple-rounded tonal surface */
+:root:not([data-theme-id]) .chat-markdown .chat-markdown-codeblock,
+:root:not([data-theme-id]) .chat-markdown pre:not(.chat-markdown-codeblock pre),
+:root[data-theme-id="n8gnull"] .chat-markdown .chat-markdown-codeblock,
+:root[data-theme-id="n8gnull"] .chat-markdown pre:not(.chat-markdown-codeblock pre) {
+  border: none !important;
+  border-radius: var(--gnull-radius-popup) !important;
+  background-color: var(--gnull-bg-subtle);
+}
+
+/* ==========================================================================
+ * 4. Borderless Surfaces & Chrome (Monochrome Ground)
+ * ========================================================================== */
+
+/* Eliminate drop shadows and backdrop blur on default monochrome surfaces */
+:root:not([data-theme-id]) .surface-glass,
+:root:not([data-theme-id]) .dialog-glass,
+:root:not([data-theme-id]) .dropdown-glass,
+:root:not([data-theme-id]) .alert-glass,
+:root:not([data-theme-id]) .dialog-backdrop,
+:root:not([data-theme-id]) [data-slot="composer-surface"],
+:root:not([data-theme-id]) [data-slot="composer-shell"],
+:root:not([data-theme-id]) [data-slot="composer-host"],
+:root:not([data-theme-id]) [data-slot="composer-banner"],
+:root:not([data-theme-id]) [data-slot="sticky-header"],
+:root:not([data-theme-id]) [data-slot="chat-minimap"],
+:root:not([data-theme-id]) [data-sonner-toast],
+:root[data-theme-id="n8gnull"] .surface-glass,
+:root[data-theme-id="n8gnull"] .dialog-glass,
+:root[data-theme-id="n8gnull"] .dropdown-glass,
+:root[data-theme-id="n8gnull"] .alert-glass,
+:root[data-theme-id="n8gnull"] .dialog-backdrop,
+:root[data-theme-id="n8gnull"] [data-slot="composer-surface"],
+:root[data-theme-id="n8gnull"] [data-slot="composer-shell"],
+:root[data-theme-id="n8gnull"] [data-slot="composer-host"],
+:root[data-theme-id="n8gnull"] [data-slot="composer-banner"],
+:root[data-theme-id="n8gnull"] [data-slot="sticky-header"],
+:root[data-theme-id="n8gnull"] [data-slot="chat-minimap"],
+:root[data-theme-id="n8gnull"] [data-sonner-toast] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id]) .dialog-backdrop,
+:root[data-theme-id="n8gnull"] .dialog-backdrop {
+  background: var(--gnull-backdrop) !important;
+}
+
+/* Remove painted edges, including pseudo-elements on controls and table dividers.
+ * Keep spacing, pointer targets, and the dimensions of resize handles intact. */
+:root:is(:not([data-theme-id]), [data-theme-id="n8gnull"]) {
+  accent-color: var(--gnull-fg-strong);
+
+  & *,
+  & *::before,
+  & *::after {
+    border-width: 0 !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  & :is(hr, [role="separator"]:not([tabindex]), .h-px.bg-border, .w-px.bg-border) {
+    background: none !important;
+  }
+
+  & :is(.dialog-backdrop, [data-slot$="-backdrop"]) {
+    background: var(--gnull-backdrop) !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  &
+    :is(
+      [data-theme-preview],
+      [data-code-preview],
+      diffs-container,
+      svg.lucide,
+      [data-slot="avatar"],
+      [data-slot="avatar-image"]
+    ) {
+    filter: grayscale(1) !important;
+  }
+
+  &
+    :is(
+      [data-appearance-mode][aria-pressed="true"],
+      [data-theme-library-card][data-active="true"]
+    ) {
+    background: var(--gnull-pill-bg);
+    color: var(--gnull-fg-strong);
+  }
+
+  /* Preserve full-strength muted text, including responsive variants.
+   * Selected days use the matching foreground for their inverted fill. */
+  &
+    :is([class*="text-muted-foreground/"], [class*="text-sidebar-muted-foreground/"]):not(
+      :where([data-selected] [class*="in-data-selected:text-primary-foreground"])
+    ) {
+    color: var(--muted-foreground);
+  }
+
+  & [data-slot="sidebar-menu-button"][data-active="true"] {
+    color: var(--gnull-fg-strong);
+  }
+
+  &
+    :is(
+      [data-slot="kbd"],
+      [data-slot="dialog-popup"]:not([data-app-modal]) .text-muted-foreground
+    ) {
+    color: var(--gnull-fg-secondary);
+  }
+
+  & [data-slot="input-control"]:has(:disabled) {
+    opacity: 1;
+    color: var(--gnull-fg-secondary);
+  }
+
+  &
+    :is(
+      [data-slot$="-popup"]:not([data-app-modal], [data-slot="sheet-popup"]),
+      [data-slot="input"],
+      .bg-muted,
+      .border-input
+    ),
+  /* Move muted text and inherited metadata up one step only while the
+   * corresponding control or row has a raised background. */
+  &:not(.dark) [class~="bg-black/10"],
+  &.dark [class~="dark:bg-white/5"],
+  &
+    :where(
+      .bg-code,
+      .bg-accent,
+      #remote-environments [data-slot="toggle-group"][data-variant="segmented"],
+      [data-slot="access-option"][aria-checked="true"],
+      [data-slot="settings-unavailable"],
+      [data-slot="settings-row"][aria-disabled="true"],
+      [class^="bg-accent/"],
+      [class*=" bg-accent/"],
+      [class*="bg-popover/"],
+      .bg-sidebar-control-surface,
+      .bg-sidebar-row-active,
+      .bg-sidebar-row-selected,
+      .bg-sidebar-row-hover,
+      [data-app-sidebar] [data-active="true"],
+      [class*="hover:bg-sidebar-row-"]:hover,
+      [class*="hover:bg-accent"]:hover,
+      [class*="hover:bg-muted"]:hover,
+      [class*="hover:bg-black/"]:hover,
+      [class*="hover:bg-white/"]:hover,
+      [class*="data-pressed:bg-"][data-pressed],
+      [class*="data-popup-open:bg-"][data-popup-open],
+      [class*="aria-selected:bg-"][aria-selected="true"],
+      [class*="data-selected:bg-accent"][data-selected],
+      [class*="data-highlighted:bg-accent"][data-highlighted]
+    ) {
+    --muted-foreground: var(--gnull-fg-secondary);
+    /* Utility colors otherwise inherit the contrast computed on the page background. */
+    --contrast-muted-foreground: var(--contrast-secondary-label);
+    --contrast-sidebar-muted-foreground: var(--contrast-secondary-label);
+    --placeholder: var(--gnull-fg-secondary);
+  }
+
+  & :is(input, textarea)::placeholder {
+    color: var(--gnull-fg-secondary);
+    opacity: 1;
+  }
+
+  & [data-slot="switch"]:is([data-unchecked], [data-mixed]) [data-slot="switch-thumb"] {
+    background-color: var(--gnull-fg-secondary);
+  }
+
+  & .settings-slider::-webkit-slider-thumb {
+    background: var(--gnull-fg-strong);
+    border-width: 0;
+    box-shadow: none !important;
+  }
+
+  & .settings-slider::-moz-range-thumb {
+    background: var(--gnull-fg-strong);
+    border-width: 0;
+    box-shadow: none !important;
+  }
+
+  & #remote-environments [class~="bg-background/50"] {
+    background-color: color-mix(in srgb, var(--background) 50%, transparent);
+  }
+
+  & #remote-environments [data-slot="toggle"][data-pressed]::before {
+    content: "✓" / "";
+    position: static;
+  }
+
+  & [data-fleet-mark] {
+    display: inline-flex;
+  }
+
+  & [data-fleet-icon] {
+    display: none;
+  }
+
+  & [data-slot="settings-unavailable"] :is(h3, p),
+  & [data-slot="settings-row"][aria-disabled="true"],
+  & [data-settings-page-scroll] [inert].opacity-50 {
+    opacity: 1;
+  }
+
+  /* Use secondary text for unavailable values without dimming their background. */
+  & [data-settings-page-scroll] [inert] [data-slot="select-value"],
+  &
+    [data-settings-page-scroll]
+    [data-slot="button"]:disabled:is(.border-input, .text-muted-foreground) {
+    opacity: 1;
+    color: var(--gnull-fg-secondary);
+  }
+
+  &
+    #scheduled-tasks
+    > [data-settings-scroll-target]
+    [data-slot="button"].text-muted-foreground:enabled:not(:hover, :focus-visible) {
+    color: var(--gnull-fg);
+  }
+
+  & [data-page-mark] {
+    display: inline-flex;
+  }
+
+  & [data-page-spinner] {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  & [data-slot="access-option"][aria-checked="true"] {
+    background: var(--gnull-pill-bg);
+  }
+
+  & [data-slot="access-option"][aria-checked="true"]::after {
+    content: "✓" / "";
+    margin-inline-start: auto;
+  }
+
+  & [data-slot="access-option"][data-disabled] {
+    cursor: not-allowed;
+  }
+
+  & [data-theme-json] span {
+    color: var(--gnull-fg-secondary);
+  }
+}
+
+/* Borderless tonal fills for form controls (selects, inputs, textareas, outline buttons/badges, checkboxes, radios) */
+:root:not([data-theme-id])
+  :is(.border-input, [data-slot="radio"]):not(:checked):not([data-checked]):not([data-pressed]):not(
+    [aria-pressed="true"]
+  ):not(.bg-primary):not(.bg-destructive):not(:focus-visible),
+:root[data-theme-id="n8gnull"]
+  :is(.border-input, [data-slot="radio"]):not(:checked):not([data-checked]):not([data-pressed]):not(
+    [aria-pressed="true"]
+  ):not(.bg-primary):not(.bg-destructive):not(:focus-visible) {
+  background-color: var(--gnull-surface-control) !important;
+}
+
+:root:not([data-theme-id])
+  :is(
+    button,
+    [data-slot="select-trigger"],
+    [data-slot="toggle"],
+    [data-slot="checkbox"],
+    [data-slot="radio"]
+  ).border-input:hover:not(:disabled):not([data-disabled]):not(:checked):not([data-checked]):not(
+    [data-pressed]
+  ):not([aria-pressed="true"]):not(.bg-primary):not(.bg-destructive):not(:focus-visible),
+:root:not([data-theme-id])
+  [data-slot="radio"]:hover:not(:focus-visible):not(:disabled):not([data-disabled]):not(
+    [data-checked]
+  ),
+:root[data-theme-id="n8gnull"]
+  :is(
+    button,
+    [data-slot="select-trigger"],
+    [data-slot="toggle"],
+    [data-slot="checkbox"],
+    [data-slot="radio"]
+  ).border-input:hover:not(:disabled):not([data-disabled]):not(:checked):not([data-checked]):not(
+    [data-pressed]
+  ):not([aria-pressed="true"]):not(.bg-primary):not(.bg-destructive):not(:focus-visible),
+:root[data-theme-id="n8gnull"]
+  [data-slot="radio"]:hover:not(:focus-visible):not(:disabled):not([data-disabled]):not(
+    [data-checked]
+  ) {
+  background-color: var(--gnull-surface-control-hover) !important;
+}
+
+/* Focused text-entry controls stay on tonal neutral fill rather than inverted fill */
+:root:is(:not([data-theme-id]), [data-theme-id="n8gnull"])
+  :is(
+    input:not(
+      [type="checkbox"],
+      [type="radio"],
+      [type="range"],
+      [type="button"],
+      [type="submit"],
+      [type="reset"]
+    ),
+    textarea
+  ).border-input:focus-visible,
+:root:is(:not([data-theme-id]), [data-theme-id="n8gnull"])
+  :is(
+    [data-slot="input-control"],
+    [data-slot="textarea-control"],
+    [data-slot="input-group"]
+  ).border-input:has(:focus-visible) {
+  background-color: var(--gnull-surface-control-hover) !important;
+}
+
+/* Apple-rounded checkboxes, keycaps, alerts, and borderless separators */
+:root:not([data-theme-id]) [data-slot="checkbox"],
+:root:not([data-theme-id]) [data-slot="checkbox-indicator"],
+:root[data-theme-id="n8gnull"] [data-slot="checkbox"],
+:root[data-theme-id="n8gnull"] [data-slot="checkbox-indicator"] {
+  border-radius: var(--gnull-radius-xs) !important;
+}
+
+:root:not([data-theme-id]) [data-slot="kbd"],
+:root[data-theme-id="n8gnull"] [data-slot="kbd"] {
+  border: none !important;
+  border-radius: var(--gnull-radius-xs) !important;
+  background-color: var(--gnull-surface-control);
+}
+
+:root:not([data-theme-id]) [data-slot="alert"],
+:root[data-theme-id="n8gnull"] [data-slot="alert"] {
+  border: none !important;
+  border-radius: var(--gnull-radius-card) !important;
+  background-color: var(--gnull-surface-control);
+}
+
+:root:not([data-theme-id]) [data-slot="separator"],
+:root:not([data-theme-id]) [data-slot="group"] [data-slot="separator"],
+:root:not([data-theme-id]) [data-slot="group"] [data-slot="separator"]::before,
+:root[data-theme-id="n8gnull"] [data-slot="separator"],
+:root[data-theme-id="n8gnull"] [data-slot="group"] [data-slot="separator"],
+:root[data-theme-id="n8gnull"] [data-slot="group"] [data-slot="separator"]::before {
+  background-color: transparent !important;
+  border-color: transparent !important;
+}
+
+:root:not([data-theme-id]) [data-slot="settings-group"],
+:root[data-theme-id="n8gnull"] [data-slot="settings-group"] {
+  background-color: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id]) [data-slot="command-footer"],
+:root[data-theme-id="n8gnull"] [data-slot="command-footer"] {
+  border-top: none !important;
+  background-color: transparent !important;
+}
+
+/* Never render chromatic upstream dev blueprint / nightly sky backdrops in pure monochrome mode */
+:root:not([data-theme-id]) .sidebar-stage-backdrop,
+:root:not([data-theme-id]) [data-stage-art],
+:root[data-theme-id="n8gnull"] .sidebar-stage-backdrop,
+:root[data-theme-id="n8gnull"] [data-stage-art] {
+  display: none !important;
+}
+
+/* Modals (Settings, Dialogs, AlertDialogs, Command Palette, Sheets): borderless and shadow-free */
+:root:not([data-theme-id])
+  :is(
+    [data-slot="dialog-popup"],
+    [data-slot="alert-dialog-popup"],
+    [data-slot="command-dialog-popup"],
+    [data-slot="sheet-popup"],
+    .dialog-glass
+  ),
+:root[data-theme-id="n8gnull"]
+  :is(
+    [data-slot="dialog-popup"],
+    [data-slot="alert-dialog-popup"],
+    [data-slot="command-dialog-popup"],
+    [data-slot="sheet-popup"],
+    .dialog-glass
+  ) {
+  background-color: var(--gnull-surface-modal) !important;
+  border: none !important;
+  border-radius: var(--gnull-radius-modal) !important;
+  box-shadow: none !important;
+}
+
+/* Compact dialogs/alerts/command palettes use subtle tonal lift without outer borders */
+:root:not([data-theme-id])
+  :is(
+    [data-slot="dialog-popup"]:not([data-app-modal]),
+    [data-slot="alert-dialog-popup"],
+    [data-slot="command-dialog-popup"]
+  ),
+:root[data-theme-id="n8gnull"]
+  :is(
+    [data-slot="dialog-popup"]:not([data-app-modal]),
+    [data-slot="alert-dialog-popup"],
+    [data-slot="command-dialog-popup"]
+  ) {
+  background-color: var(--gnull-bg-subtle) !important;
+  border: none !important;
+}
+
+/* Keep Settings modal sidebar & body on the same background without divider seams */
+:root:not([data-theme-id]) [data-app-modal],
+:root[data-theme-id="n8gnull"] [data-app-modal] {
+  --background: var(--gnull-surface-modal);
+  --card: var(--gnull-surface-modal);
+  --sidebar: var(--gnull-surface-modal);
+  --sidebar-stage-fade: var(--gnull-surface-modal);
+  border: none !important;
+  box-shadow: none !important;
+}
+
+@media (max-width: 639px) {
+  :root:not([data-theme-id]) [data-app-modal],
+  :root[data-theme-id="n8gnull"] [data-app-modal] {
+    border-radius: 0 !important;
+  }
+}
+
+/* Floating overlays (popovers, menus, select popups, comboboxes, autocompletes, toasts):
+ * subtle tonal lift, no borders, and concentric 14px corners */
+:root:not([data-theme-id])
+  :is(
+    [data-slot="popover-popup"]:not(:has([data-thread-details-card])),
+    [data-slot="menu-popup"],
+    [data-slot="select-popup"] > .dropdown-glass,
+    [data-slot="combobox-popup"],
+    [data-slot="autocomplete-popup"],
+    [data-slot="toast-popup"],
+    [data-sonner-toast],
+    .dropdown-glass:not([data-thread-details-card]):not([role="search"])
+  ),
+:root[data-theme-id="n8gnull"]
+  :is(
+    [data-slot="popover-popup"]:not(:has([data-thread-details-card])),
+    [data-slot="menu-popup"],
+    [data-slot="select-popup"] > .dropdown-glass,
+    [data-slot="combobox-popup"],
+    [data-slot="autocomplete-popup"],
+    [data-slot="toast-popup"],
+    [data-sonner-toast],
+    .dropdown-glass:not([data-thread-details-card]):not([role="search"])
+  ) {
+  background-color: var(--gnull-bg-subtle) !important;
+  border: none !important;
+  border-radius: var(--gnull-radius-popup) !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id]) [data-slot="select-popup"],
+:root[data-theme-id="n8gnull"] [data-slot="select-popup"] {
+  background-color: transparent !important;
+  border: none !important;
+  border-radius: var(--gnull-radius-popup) !important;
+  box-shadow: none !important;
+}
+
+/* Concentric 10px inner items inside 14px popups (p-1 = 4px inset -> 10px + 4px = 14px) */
+:root:not([data-theme-id])
+  :is(
+    [data-slot="select-item"],
+    [data-slot="menu-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="combobox-item"],
+    [data-slot="autocomplete-item"]
+  ),
+:root[data-theme-id="n8gnull"]
+  :is(
+    [data-slot="select-item"],
+    [data-slot="menu-item"],
+    [data-slot="menu-checkbox-item"],
+    [data-slot="menu-radio-item"],
+    [data-slot="menu-sub-trigger"],
+    [data-slot="combobox-item"],
+    [data-slot="autocomplete-item"]
+  ) {
+  border-radius: var(--gnull-radius-control);
+}
+
+:root:not([data-theme-id]) [data-slot="tooltip-popup"],
+:root[data-theme-id="n8gnull"] [data-slot="tooltip-popup"] {
+  background-color: var(--gnull-bg-subtle) !important;
+  border: none !important;
+  border-radius: var(--gnull-radius-control) !important;
+  box-shadow: none !important;
+}
+
+/* Borderless structural surfaces: left/right sidebars, terminal drawer, right panels, thread details card */
+:root:not([data-theme-id])
+  :is(
+    [data-app-sidebar],
+    [data-thread-details-card],
+    [data-thread-details-panel],
+    [data-thread-details-unit],
+    [data-slot="sidebar-container"],
+    [data-slot="sidebar-inner"],
+    [data-thread-terminal-drawer],
+    [data-terminal-owner],
+    [data-preview-panel-mode],
+    [data-slot="popover-popup"]:has([data-thread-details-card])
+  ),
+:root[data-theme-id="n8gnull"]
+  :is(
+    [data-app-sidebar],
+    [data-thread-details-card],
+    [data-thread-details-panel],
+    [data-thread-details-unit],
+    [data-slot="sidebar-container"],
+    [data-slot="sidebar-inner"],
+    [data-thread-terminal-drawer],
+    [data-terminal-owner],
+    [data-preview-panel-mode],
+    [data-slot="popover-popup"]:has([data-thread-details-card])
+  ) {
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id]) [data-slot="sidebar-container"],
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="sidebar-container"] {
+  border-right-width: 0 !important;
+  border-left-width: 0 !important;
+  background-color: var(--gnull-bg) !important;
+}
+
+:root:not([data-theme-id]) [data-thread-details-card],
+:root[data-theme-id="n8gnull"] [data-thread-details-card] {
+  background-color: var(--gnull-bg) !important;
+  border: none !important;
+  border-radius: var(--gnull-radius-popup) !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id])
+  :is([data-thread-find-bar] [data-slot="input-group"], [data-slot="input-group"][role="search"]),
+:root[data-theme-id="n8gnull"]
+  :is([data-thread-find-bar] [data-slot="input-group"], [data-slot="input-group"][role="search"]) {
+  background-color: var(--gnull-surface-control) !important;
+  border: none !important;
+  border-radius: var(--gnull-radius-control) !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id]) [data-thread-details-card] [data-slot="separator"],
+:root:not([data-theme-id]) [data-thread-details-card] hr,
+:root[data-theme-id="n8gnull"] [data-thread-details-card] [data-slot="separator"],
+:root[data-theme-id="n8gnull"] [data-thread-details-card] hr {
+  background-color: transparent !important;
+  border-color: transparent !important;
+}
+
+/* Flat Composer: blend directly into the primary #000000/#FFFFFF ground without borders */
+:root:not([data-theme-id]) [data-slot="composer-shell"],
+:root[data-theme-id="n8gnull"] [data-slot="composer-shell"] {
+  background-color: var(--gnull-bg);
+  border: none !important;
+  border-radius: var(--gnull-radius-card);
+}
+
+:root:not([data-theme-id]) [data-slot="composer-shell"]::before,
+:root:not([data-theme-id]) [data-slot="composer-host"]::before,
+:root:not([data-theme-id]) [data-slot="composer-host"]::after,
+:root[data-theme-id="n8gnull"] [data-slot="composer-shell"]::before,
+:root[data-theme-id="n8gnull"] [data-slot="composer-host"]::before,
+:root[data-theme-id="n8gnull"] [data-slot="composer-host"]::after {
+  display: none !important;
+}
+
+:root:not([data-theme-id]) [data-slot="composer-host"],
+:root[data-theme-id="n8gnull"] [data-slot="composer-host"] {
+  background-color: var(--gnull-bg) !important;
+  border-radius: var(--gnull-radius-card);
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id]) [data-slot="composer-context-strip"],
+:root[data-theme-id="n8gnull"] [data-slot="composer-context-strip"] {
+  background-color: var(--gnull-bg) !important;
+  padding-top: 0.25rem;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+/* Flush-Left Terminal User Prompts: plain background, quiet monospace sigil (›), strong ink */
+:root:not([data-theme-id]) [data-user-message-row],
+:root[data-theme-id="n8gnull"] [data-user-message-row] {
+  align-items: flex-start !important;
+}
+
+:root:not([data-theme-id]) [data-user-message-media],
+:root[data-theme-id="n8gnull"] [data-user-message-media] {
+  max-width: 100% !important;
+  justify-content: flex-start !important;
+  padding-inline-start: 1.125rem;
+}
+
+:root:not([data-theme-id]) [data-user-message-bubble],
+:root[data-theme-id="n8gnull"] [data-user-message-bubble] {
+  background-color: var(--gnull-bg) !important;
+  color: var(--gnull-fg-strong) !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  max-width: 100% !important;
+}
+
+:root:not([data-theme-id]) [data-user-message-bubble][data-user-message-prompt],
+:root[data-theme-id="n8gnull"] [data-user-message-bubble][data-user-message-prompt] {
+  width: 100%;
+  padding: 0.25rem 0 0.25rem 1.125rem !important;
+  font-weight: 500;
+}
+
+:root:not([data-theme-id]) [data-user-message-bubble][data-user-message-prompt]::before,
+:root[data-theme-id="n8gnull"] [data-user-message-bubble][data-user-message-prompt]::before {
+  content: "›";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0.2rem;
+  font-family: var(--font-mono);
+  font-size: 1em;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--gnull-fg-muted);
+  user-select: none;
+  pointer-events: none;
+}
+
+:root:not([data-theme-id]) [data-user-message-actions],
+:root[data-theme-id="n8gnull"] [data-user-message-actions] {
+  max-width: 100% !important;
+  justify-content: flex-start !important;
+  padding-inline-end: 0 !important;
+}
+
+:root:not([data-theme-id])
+  [data-user-message-row]:has([data-user-message-prompt])
+  [data-user-message-actions],
+:root[data-theme-id="n8gnull"]
+  [data-user-message-row]:has([data-user-message-prompt])
+  [data-user-message-actions] {
+  padding-inline-start: 1.125rem !important;
+}
+
+:root:not([data-theme-id]) [data-user-message-float-actions],
+:root[data-theme-id="n8gnull"] [data-user-message-float-actions] {
+  inset-inline-start: auto !important;
+  inset-inline-end: 0 !important;
+  margin-inline-end: 0 !important;
+  top: 0.25rem !important;
+  transform: none !important;
+  max-width: none !important;
+  background-color: var(--gnull-bg);
+  padding-inline-start: 0.5rem;
+}
+
+/* Sidebar active thread indicator: rounded tonal selection pill without borders */
+:root:not([data-theme-id]) [data-app-sidebar] [data-active="true"],
+:root[data-theme-id="n8gnull"] [data-app-sidebar] [data-active="true"] {
+  border-radius: var(--control-radius) !important;
+  background-color: var(--gnull-surface-control) !important;
+  box-shadow: none !important;
+  color: var(--gnull-fg-strong) !important;
+  font-weight: 600;
+}
+
+/* Solid destructive controls (Stop button, destructive buttons/badges): strong foreground bg + ground ink */
+:root:not([data-theme-id]) :is(.bg-destructive, .bg-destructive\/90, [data-composer-stop]),
+:root[data-theme-id="n8gnull"] :is(.bg-destructive, .bg-destructive\/90, [data-composer-stop]) {
+  background-color: var(--gnull-fg-strong) !important;
+  color: var(--gnull-bg) !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+:root:not([data-theme-id])
+  :is(.bg-destructive, .bg-destructive\/90, [data-composer-stop]):hover:not(:disabled),
+:root[data-theme-id="n8gnull"]
+  :is(.bg-destructive, .bg-destructive\/90, [data-composer-stop]):hover:not(:disabled) {
+  background-color: var(--gnull-fg) !important;
+  color: var(--gnull-bg) !important;
+}
+
+/* Enlarge Stop button inner square cleanly (~13px centered inside the 32x32px button) */
+:root:not([data-theme-id]) [data-composer-stop] svg,
+:root[data-theme-id="n8gnull"] [data-composer-stop] svg {
+  width: 19.5px;
+  height: 19.5px;
+}
+
+/* ==========================================================================
+ * 5. Inverted & Tonal Status Badges
+ * ========================================================================== */
+
+:root:not([data-theme-id]) [data-n8gnull-tier="urgent"],
+:root[data-theme-id="n8gnull"] [data-n8gnull-tier="urgent"] {
+  background-color: var(--gnull-fg-strong) !important;
+  color: var(--gnull-bg) !important;
+  border-radius: var(--gnull-radius-xs);
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+
+:root:not([data-theme-id]) [data-n8gnull-tier="active"],
+:root[data-theme-id="n8gnull"] [data-n8gnull-tier="active"] {
+  background-color: var(--gnull-pill-bg) !important;
+  color: var(--gnull-fg) !important;
+  border-radius: var(--gnull-radius-xs);
+  padding: 0 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+:root:not([data-theme-id]) [data-n8gnull-tier="idle"],
+:root[data-theme-id="n8gnull"] [data-n8gnull-tier="idle"] {
+  background-color: transparent !important;
+  color: var(--gnull-fg-muted) !important;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+/* ==========================================================================
+ * 6. Instant 0ms State Transitions & Static Text
+ * ========================================================================== */
+
+:root:not([data-theme-id]) *,
+:root:not([data-theme-id]) *::before,
+:root:not([data-theme-id]) *::after,
+:root[data-theme-id="n8gnull"] *,
+:root[data-theme-id="n8gnull"] *::before,
+:root[data-theme-id="n8gnull"] *::after {
+  transition-duration: 0ms !important;
+  animation: none !important;
+}
+
+/* Eliminate wave / shimmer text animations and restore calm static ink */
+:root:not([data-theme-id]) .live-activity-focus,
+:root[data-theme-id="n8gnull"] .live-activity-focus {
+  display: none !important;
+}
+
+:root:not([data-theme-id]) .live-tool-shine,
+:root[data-theme-id="n8gnull"] .live-tool-shine {
+  color: var(--gnull-fg-secondary) !important;
+  background-image: none !important;
+  -webkit-background-clip: border-box !important;
+  background-clip: border-box !important;
+}
+
+/* Use a solid keyboard target in place of inset rings. Keep the system's
+ * focus indicators in forced-color mode. */
+@media (forced-colors: none) {
+  :root:is(:not([data-theme-id]), [data-theme-id="n8gnull"]) {
+    & *,
+    & *::before,
+    & *::after {
+      outline-width: 0 !important;
+    }
+
+    &
+      :is(
+        button,
+        a,
+        input:is(
+          [type="checkbox"],
+          [type="radio"],
+          [type="range"],
+          [type="button"],
+          [type="submit"],
+          [type="reset"]
+        ),
+        select,
+        [role="button"],
+        [role="switch"],
+        [role="tab"],
+        [role="menuitem"],
+        [role="option"],
+        [role="checkbox"],
+        [role="radio"],
+        [tabindex]:not([tabindex="-1"]):not([contenteditable="true"]):not([role="textbox"]):not(
+            .composer-tiptap
+          )
+      ):focus-visible,
+    & .settings-search-target-pulse:focus {
+      background: var(--gnull-fg-strong) !important;
+      color: var(--gnull-bg) !important;
+      caret-color: var(--gnull-bg);
+      --foreground: var(--gnull-bg);
+      --muted-foreground: var(--gnull-bg);
+      --sidebar-muted-foreground: var(--gnull-bg);
+      --contrast-muted-foreground: var(--gnull-bg);
+      --contrast-sidebar-muted-foreground: var(--gnull-bg);
+    }
+
+    &
+      :is(button, a, [role="button"], [role="radio"]):focus-visible
+      :is(span, svg):not([data-theme-preview]) {
+      color: inherit !important;
+    }
+
+    & [data-slot="switch"]:focus-visible [data-slot="switch-thumb"] {
+      background: var(--gnull-bg) !important;
+    }
+
+    & .settings-slider:focus-visible::-webkit-slider-thumb {
+      background: var(--gnull-bg) !important;
+    }
+
+    & .settings-slider:focus-visible::-moz-range-thumb {
+      background: var(--gnull-bg) !important;
+    }
+  }
+}
+
+/* Compact sidebar alerts keep tight control radius rather than 16px card radius */
+:root:not([data-theme-id]) [data-slot="alert"][data-variant="sidebar"],
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="alert"][data-variant="sidebar"] {
+  border-radius: var(--gnull-radius-control) !important;
+}
+
+/* Neutralize rainbow ultrathink border, project monogram hues, and OS Highlight chip selection in monochrome mode */
+:root:not([data-theme-id]) .ultrathink-frame::before,
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) .ultrathink-frame::before {
+  background: var(--gnull-fg-strong) !important;
+  filter: none !important;
+  opacity: 0.28 !important;
+}
+
+:root:not([data-theme-id]) .ultrathink-chroma,
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) .ultrathink-chroma {
+  background-image: none !important;
+  color: var(--gnull-fg-strong) !important;
+  -webkit-text-fill-color: var(--gnull-fg-strong) !important;
+}
+
+:root:not([data-theme-id]) [data-slot="project-monogram"],
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="project-monogram"] {
+  background-color: transparent !important;
+  color: var(--gnull-fg) !important;
+}
+
+:root:not([data-theme-id]) [data-slot="project-monogram"] svg,
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="project-monogram"] svg {
+  background-color: var(--gnull-surface-control) !important;
+  color: var(--gnull-fg) !important;
+}
+
+:root:not([data-theme-id]) .composer-chip-selected,
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) .composer-chip-selected {
+  background: var(--gnull-pill-bg) !important;
+  color: var(--gnull-fg-strong) !important;
+}
+
+:root:not([data-theme-id])
+  :is(
+    [data-provider-package-icon],
+    [data-mcp-server-icon],
+    [data-project-favicon],
+    [data-preview-favicon]
+  ),
+html[data-theme-id="n8gnull"]:not([data-theme-id=""])
+  :is(
+    [data-provider-package-icon],
+    [data-mcp-server-icon],
+    [data-project-favicon],
+    [data-preview-favicon]
+  ) {
+  filter: grayscale(1);
+}
+
+:root:not([data-theme-id]) [data-provider-accent-color],
+html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-provider-accent-color] {
+  --provider-accent: var(--gnull-surface-control) !important;
+  --provider-accent-foreground: var(--gnull-fg-strong) !important;
+}
+
+/* ==========================================================================
+ * 7. Auto-Hiding Scrollbars (Hidden at Rest, Visible Only While Scrolling)
+ * ========================================================================== */
+
+:root:not([data-theme-id]) :where(:not(iframe))::-webkit-scrollbar-thumb,
+:root[data-theme-id="n8gnull"] :where(:not(iframe))::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+
+:root:not([data-theme-id])
+  :where(:not(iframe))[data-gnull-scrolling="true"]::-webkit-scrollbar-thumb,
+:root:not([data-theme-id]) :where(:not(iframe))::-webkit-scrollbar-thumb:active,
+:root[data-theme-id="n8gnull"]
+  :where(:not(iframe))[data-gnull-scrolling="true"]::-webkit-scrollbar-thumb,
+:root[data-theme-id="n8gnull"] :where(:not(iframe))::-webkit-scrollbar-thumb:active {
+  background: var(--app-scrollbar-thumb);
+}
+
+:root:not([data-theme-id])
+  :where(:not(iframe))[data-gnull-scrolling="true"]::-webkit-scrollbar-thumb:hover,
+:root[data-theme-id="n8gnull"]
+  :where(:not(iframe))[data-gnull-scrolling="true"]::-webkit-scrollbar-thumb:hover {
+  background: var(--app-scrollbar-thumb-hover);
+}
+
+:root:not([data-theme-id]) .chat-markdown pre,
+:root[data-theme-id="n8gnull"] .chat-markdown pre {
+  scrollbar-color: transparent transparent;
+}
+
+:root:not([data-theme-id]) .chat-markdown pre[data-gnull-scrolling="true"],
+:root[data-theme-id="n8gnull"] .chat-markdown pre[data-gnull-scrolling="true"] {
+  scrollbar-color: var(--app-scrollbar-thumb) transparent;
+}
+
+:root:not([data-theme-id]) [data-slot="scroll-area-scrollbar"]:not([data-scrolling]):not(:hover),
+:root[data-theme-id="n8gnull"]
+  [data-slot="scroll-area-scrollbar"]:not([data-scrolling]):not(:hover) {
+  opacity: 0 !important;
+}
+
+:root:not([data-theme-id])
+  [role="scrollbar"]:not([data-gnull-scrolling="true"]):not(:hover):not(:focus-visible),
+:root[data-theme-id="n8gnull"]
+  [role="scrollbar"]:not([data-gnull-scrolling="true"]):not(:hover):not(:focus-visible) {
+  opacity: 0 !important;
+}

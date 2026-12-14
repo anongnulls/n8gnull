@@ -1,0 +1,20 @@
+{
+  "name": "@t3tools/desktop",
+  "version": "0.1.15",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check:core": "scriptc coverage core/src/index.ts --node-islands=off",
+    "build:core": "node scripts/build-core.mjs",
+    "build:preview-guest": "node scripts/build-preview-guest.mjs",
+    "build:macos": "node scripts/build-macos.mjs",
+    "bundle:macos": "node scripts/bundle-macos.mjs",
+    "build": "node scripts/build-core.mjs && node scripts/build-preview-guest.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
+    "build:bundle": "node scripts/build-core.mjs && node scripts/build-preview-guest.mjs && node scripts/build-macos.mjs && node scripts/bundle-macos.mjs",
+    "start": "node scripts/start.mjs",
+    "dev": "node scripts/dev.mjs",
+    "typecheck": "effect-tsgo tsrs -p core/tsconfig.json --noEmit",
+    "test": "node --test scripts/verify.mjs"
+  },
+  "productName": "n8gnull"
+}

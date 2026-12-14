@@ -1,0 +1,51 @@
+n8gnull
+Copyright (c) 2026 T3 Tools Inc. (upstream pingdotgg/t3code)
+Copyright (c) 2026 Jason Kneen and n3code contributors (upstream jasonkneen/n3code)
+Copyright (c) 2026 n8gnull contributors (fork modifications)
+
+This project is an independent, unofficial community fork of jasonkneen/n3code
+(baseline commit 4a9b115841b27d4f7b4ddc0b42f4b0eb953cf22b), itself a native
+macOS fork of pingdotgg/t3code. It is not affiliated with, endorsed by, or
+sponsored by Jason Kneen, T3 Tools, Inc., Anthropic PBC, OpenAI, Google, Meta,
+xAI, or any other provider. All product names, logos, and trademarks remain
+the property of their respective owners.
+
+1. Source-Only Distribution & Non-Redistributable Local Build Notice
+--------------------------------------------------------------------
+n8gnull is distributed strictly as source code. No official prebuilt binaries,
+installers, .app bundles, npm packages, PyPI packages, crates.io packages, or
+Homebrew casks are published or distributed.
+
+When you build n8gnull locally from source, your local build outputs (including
+a locally built macOS n8gnull.app bundle) incorporate third-party components
+governed by their own licenses and terms, including:
+- @anthropic-ai/claude-agent-sdk (Copyright (c) Anthropic PBC, All rights
+  reserved; governed by Anthropic's Commercial / SDK Terms of Service). This
+  package is kept externalized and unmodified in node_modules with Anthropic's
+  verbatim LICENSE.md and with bundled platform binary optionalDependencies
+  stripped. Locally built .app bundles that include node_modules are strictly
+  for personal local use and are NOT redistributable.
+- Local Node.js runtime and linked local Homebrew runtime dynamic libraries
+  copied into n8gnull.app/Contents/Helpers/ during local macOS packaging
+  (including libnode, libicu*, libabsl_*, libcrypto/libssl, libzstd, and
+  associated system-linked dependencies; MIT / Unicode-3.0 / Apache-2.0 /
+  BSD-3-Clause). See NODE_LICENSE.txt and THIRD_PARTY_LICENSES.txt.
+- Zero Electron, zero Chromium, and zero LGPL libffmpeg are bundled.
+
+2. Apache-2.0 & Third-Party Attribution Propagation
+---------------------------------------------------
+- vercel-labs/scriptc (Apache-2.0): build-time native desktop compiler used to
+  compile the macOS Cocoa/WKWebView shell.
+- @pierre/words and @pierre/wat-tools (Apache-2.0):
+  Copyright 2025 Pierre Computer Company.
+  Built locally from vendored sources under apps/web/deps/words.
+- Additional third-party license texts, weak-copyleft source availability
+  pointers (including MPL-2.0 dev tool lightningcss and SIL OFL 1.1 font
+  notices), and provider Terms of Service boundaries are listed in
+  THIRD_PARTY_LICENSES.txt.
+
+3. OAuth Credentials & Provider Boundaries
+------------------------------------------
+n8gnull does not ship or reuse upstream OAuth client credentials or spoofed
+first-party client headers. Each local provider integration uses your own
+locally configured CLI, subscription session, or explicit API credentials.

@@ -1,0 +1,148 @@
+// @effect-diagnostics nodeBuiltinImport:off globalConsole:off - Build-time filesystem license generator.
+
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import {
+  generateThirdPartyLicenseManifest,
+  syncThirdPartyLicenseNotices,
+  type ThirdPartyLicenseEntry,
+} from "./lib/third-party-licenses.ts";
+
+const REPO_ROOT = NodePath.resolve(import.meta.dirname, "..");
+const configFile = NodePath.join(REPO_ROOT, "third-party-licenses.config.json");
+const outputFile = NodePath.join(REPO_ROOT, "THIRD_PARTY_LICENSES.txt");
+const nodeLicenseFile = NodePath.join(REPO_ROOT, "scripts/licenses/NODE_LICENSE.txt");
+
+await syncThirdPartyLicenseNotices(configFile);
+
+const manifest = await generateThirdPartyLicenseManifest({
+  configFile,
+  packageManifests: [
+    { bundle: "server", path: NodePath.join(REPO_ROOT, "apps/server/package.json") },
+    { bundle: "web", path: NodePath.join(REPO_ROOT, "apps/web/package.json") },
+    { bundle: "desktop", path: NodePath.join(REPO_ROOT, "apps/desktop/package.json") },
+  ],
+});
+
+const nodeLicenseText = (await NodeFSP.readFile(nodeLicenseFile, "utf8")).trim();
+
+const PLATFORM_NATIVE_SUBPACKAGE_PATTERN =
+  /-(?:darwin-(?:arm64|x64)|linux-(?:x64|arm64|arm)-(?:gnu|musl|gnueabihf)|win32-(?:x64|arm64|ia32)-msvc|android-arm64)$/;
+
+// Document the bundled Node.js runtime independent of host OS or architecture.
+const EXTRA_RUNTIME_NOTICES: ReadonlyArray<ThirdPartyLicenseEntry> = [
+  {
+    kind: "custom",
+    name: "nodejs",
+    version: null,
+    license: "MIT",
+    bundles: ["desktop"],
+    sourceUrl: "https://github.com/nodejs/node",
+    noticeText: nodeLicenseText,
+  },
+];
+
+const platformNeutralEntries = manifest.entries.filter(
+  (entry) => !PLATFORM_NATIVE_SUBPACKAGE_PATTERN.test(entry.name),
+);
+const existingKeys = new Set(platformNeutralEntries.map((entry) => entry.name));
+const mergedEntries: ReadonlyArray<ThirdPartyLicenseEntry> = [
+  ...platformNeutralEntries,
+  ...EXTRA_RUNTIME_NOTICES.filter((extra) => !existingKeys.has(extra.name)),
+].sort((a, b) => a.name.localeCompare(b.name));
+
+function formatEntry(entry: ThirdPartyLicenseEntry): string {
+  const versionSuffix = entry.version ? `@${entry.version}` : "";
+  const header = `${entry.name}${versionSuffix} [${entry.license}]`;
+  const lines = [header, `Bundles: ${entry.bundles.join(", ")}`];
+  if (entry.sourceUrl) {
+    lines.push(`Source: ${entry.sourceUrl}`);
+  }
+  lines.push("-".repeat(Math.min(72, Math.max(24, header.length))), entry.noticeText.trim());
+  return lines.join("\n");
+}
+
+const sections = [
+  `THIRD-PARTY LICENSES AND NOTICES FOR n8gnull
+==============================================
+
+0. Local Source Build Third-Party Notice
+----------------------------------------
+n8gnull is distributed from source only (no prebuilt public binaries). The MIT
+License in LICENSE applies strictly to n8gnull's own source code and fork
+modifications. Local builds from source include third-party components under
+their own respective licenses:
+- Zero Electron / Chromium and zero LGPL libffmpeg are bundled. The native
+  macOS desktop shell links system Cocoa/WKWebView frameworks and uses
+  vercel-labs/scriptc (Apache-2.0 build-time desktop core compiler).
+- Node.js runtime and linked local Homebrew dynamic libraries copied into
+  n8gnull.app/Contents/Helpers/ during local macOS packaging (libnode,
+  libicu*, libabsl_*, libcrypto/libssl, libzstd; MIT / Unicode-3.0 /
+  Apache-2.0 / BSD-3-Clause; see NODE_LICENSE.txt below).
+- pdfjs-dist standard fonts: Red Hat Liberation Sans (GPL-2.0 with Font
+  Exception; verbatim license shipped alongside the font files).
+- @anthropic-ai/claude-agent-sdk (unmodified, externalized in node_modules with
+  Anthropic's verbatim LICENSE.md; Copyright (c) Anthropic PBC, All rights
+  reserved, subject to Anthropic's Commercial / SDK Terms of Service).
+  NON-REDISTRIBUTABLE LOCAL BUILD NOTICE: Locally built n8gnull.app bundles
+  that copy node_modules are strictly for personal local use and must NOT be
+  redistributed.
+- Build-time devDependencies include lightningcss (MPL-2.0;
+  https://github.com/parcel-bundler/lightningcss) and @pierre/wat-tools
+  (Apache-2.0; vendored under apps/web/deps/words).
+- Dual-licensed dependencies: dompurify is elected under Apache-2.0 (of
+  MPL-2.0 OR Apache-2.0) and jszip is elected under MIT (of MIT OR
+  GPL-3.0-or-later).
+- Default source builds compile BrowserImport out via N8GNULL_DISABLE_BROWSER_IMPORT=1.
+
+1. Upstream Project
+-------------------
+n8gnull is an unofficial community fork of jasonkneen/n3code (n3-code), itself
+a non-Electron native macOS fork of pingdotgg/t3code.
+Copyright (c) 2026 T3 Tools Inc.
+Copyright (c) 2026 Jason Kneen and n3code contributors
+Copyright (c) 2026 n8gnull contributors (fork modifications)
+Licensed under the MIT License. See LICENSE in the repository root.
+
+2. Retained Official Lab Agent SDKs (Local Agent Integration)
+-------------------------------------------------------------
+- @anthropic-ai/claude-agent-sdk (Anthropic PBC — Proprietary / Commercial SDK
+  license terms; kept external & unmodified in node_modules)
+- @muse-code/sdk (Meta Platforms, Inc. — MIT)
+- OpenAI Codex CLI / MCP protocol adapters
+- Optional Cursor provider: @cursor/sdk is NOT bundled or redistributed; users
+  who opt in install @cursor/sdk locally under Cursor's Terms of Service.
+
+3. WebAssembly source and build provenance
+---------------------------------------
+- @pierre/words (apps/web/deps/words, Apache-2.0)
+  Upstream: pierrecomputer/pierre@b049b9e (fork commit 7c04b7f185a34ab3fd80aec53e7e6b9fb780619d)
+  Local build uses vendored WAT, TypeScript, WAT tools and Unicode 17 tables.
+  Generated dist/words.wasm SHA-256: 4d22e6e550ecb3676940c12d884dfce08cc4a560979822e56b501a70b2fd8c54 (0 host/WASI imports)
+  Embedded data notices: WHATWG HTML entities CC-BY-4.0, Unicode EastAsianWidth Unicode-3.0, STIX Two Math SIL OFL 1.1
+  Verify offline with node scripts/build-pierre-words.ts --verify
+- libghostty-vt (MIT, revision 573c4a21e02311ae87844af26b6a7a179f82858e)
+  Built with Zig 0.17.0 from the Ghostty source pinned in native/libghostty-vt/VERSION.
+  The PTY callback comes from apps/web/scripts/ghostty-write-pty.zig.
+
+4. Removed Dependencies
+-----------------------
+The following upstream packages are NOT included in n8gnull:
+- @cursor/sdk / @cursor/sdk-* (Proprietary Anysphere SDK & 18 MB patch) — removed
+- heic-to (LGPL-3.0) — removed
+- lamejs / @breezystack/lamejs (LGPL-3.0) — removed
+- posthog-js / posthog-node — removed
+- @clerk/* — removed
+- gt-react / gt-i18n — replaced by MIT zero-dep @t3tools/gt-noop
+- @statsig/* — replaced by MIT zero-dep @t3tools/statsig-noop
+
+5. Complete Production Dependency & Custom Third-Party Notices (${String(mergedEntries.length)} entries)
+======================================================================================`,
+  ...mergedEntries.map(formatEntry),
+];
+
+await NodeFSP.writeFile(outputFile, `${sections.join("\n\n")}\n`, "utf8");
+console.log(
+  `[licenses:sync] Wrote ${NodePath.relative(REPO_ROOT, outputFile)} (${String(mergedEntries.length)} notices).`,
+);

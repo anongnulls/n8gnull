@@ -1,0 +1,56 @@
+{
+  "profile_format": 2,
+  "name": "n8gnull-desktop-core",
+  "entry": "src/index.ts",
+  "emission": "llvm",
+  "optimization": "speed",
+  "abi": {
+    "prefix": "core_",
+    "init_symbol": "core_init",
+    "sink_register_symbol": "core_set_panic_sink",
+    "collect_symbol": "core_collect",
+    "result_reset_symbol": "core_reset_results"
+  },
+  "exports": [
+    {
+      "export": "getStateJson",
+      "symbol": "core_get_state_json",
+      "params": [],
+      "returns": "string"
+    },
+    {
+      "export": "dispatchJson",
+      "symbol": "core_dispatch_json",
+      "params": ["string"],
+      "returns": "string"
+    },
+    {
+      "export": "resetStateJson",
+      "symbol": "core_reset_state_json",
+      "params": [],
+      "returns": "string"
+    },
+    {
+      "export": "buildBackendBootstrapJson",
+      "symbol": "core_build_backend_bootstrap_json",
+      "params": ["f64", "string", "string", "string"],
+      "returns": "string"
+    },
+    {
+      "export": "normalizePreviewUrl",
+      "symbol": "core_normalize_preview_url",
+      "params": ["string"],
+      "returns": "string"
+    }
+  ],
+  "sidecar": {
+    "path": "app.contract.json",
+    "wire_version": 1,
+    "abi_version": 1,
+    "snapshot_format": 1,
+    "build_id_symbol": "core_build_id",
+    "abi_version_symbol": "core_abi_version",
+    "model": "DesktopShellState",
+    "msg": "ShellAction"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@pierre/words",
+  "version": "0.2.2-t3.4",
+  "sourceCommit": "7c04b7f185a34ab3fd80aec53e7e6b9fb780619d",
+  "license": "apache-2.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "default": "./dist/core.js"
+    },
+    "./wasm": "./dist/words.wasm.mjs"
+  }
+}

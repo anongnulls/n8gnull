@@ -1,0 +1,116 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  // Exported types are part of our contracts even before they have consumers.
+  "rules": { "types": "off", "nsTypes": "off" },
+  // These executables are supplied by the OS or installed separately from npm.
+  "ignoreBinaries": ["eas", "file", "mkfifo", "pkill", "pkg-config", "plutil", "sips"],
+  "workspaces": {
+    ".": {
+      // Keep vendored reference repositories outside the root project.
+      "project": ["*.{js,mjs,cjs,ts,mts,cts}", ".github/**/*.cjs"],
+      "entry": [],
+      "vite": { "entry": [".github/**/*.test.cjs"] },
+      "vitest": { "entry": [".github/**/*.test.cjs"] },
+    },
+    "scripts": {
+      "entry": [
+        // The privacy audit runs the icon checker in a separate Node process.
+        "check-icons.mjs",
+        // TypeScript resolves this declaration for check-changed's CommonJS import.
+        "ci/ci-changes.d.cts",
+        // These fixture scripts are injected into a browser page by path.
+        "fixtures/*/*.js",
+        "knip-schemas.ts",
+        "scenarios/*.ts",
+        "setup-worktree.ts",
+        "prepare-server-compile-cache.cjs",
+        "build-pierre-words.ts",
+        "generate-release-notes.ts",
+        "generate-sbom.ts",
+        "run-ci-tests.ts",
+        "i18n-check.ts",
+        "metrics/core/fixture.ts",
+        "metrics/web/probes.ts",
+        "mock-update-server.ts",
+        "resolve-nightly-release.ts",
+        "smoke-cli-archive.ts",
+        "stage-server-tarball.ts",
+        "apply-web-brand-assets.ts",
+        "lib/build-target-arch.ts",
+        "lib/desktop-external-packages.ts",
+        "linux-glibc.ts",
+      ],
+      "ignoreDependencies": ["esbuild"],
+      // The `t3` npm package's files: copied into the package, never imported.
+      "ignore": ["npm-launcher/**"],
+    },
+    "apps/server": {
+      // Vite+ pack entries and the launcher used by installed background services.
+      "entry": [
+        "src/bin.ts!",
+        "src/claude-history-worker.ts!",
+        "scripts/cli.ts",
+        "scripts/probe-claude-fork-local-rollback-replay.ts",
+        "scripts/update-test-shard-weights.ts",
+        "scripts/verify-background-live.ts",
+        "src/provider/testFixtures/*.mjs",
+        "src/provider/ClaudeModelCatalog.testFixtures.ts",
+        "src/speech/platform.ts",
+        "src/testUtils/processProbe.ts",
+        "src/zipArchive.ts",
+        "src/persistence/Migrations/134_RefreshLinkLabelSearchText.ts",
+      ],
+      // The generated operations export every selection's class.
+      "ignoreIssues": { "**/*.graphql.ts": ["exports", "types", "namespaceMembers"] },
+      // Keep the transitive Effect runtime pinned for standalone npm installs.
+      // The Vite+ web build prerequisite.
+      // Native and disk-loaded provider packages stay external to the bundle; the
+      // CLI archive and desktop sidecar stage them from this manifest.
+      "ignoreDependencies": ["@effect/platform-node-shared", "@t3tools/web"],
+    },
+    "apps/desktop": {
+      // Native Objective-C/Cocoa/WKWebView desktop bundles built by apps/desktop/scripts/bundle-macos.mjs.
+      "entry": [
+        "core/src/index.ts",
+        "core/src/types.ts",
+        "preview-guest/*.ts",
+      ],
+      // The injected runtime resolves Playwright by string.
+      "ignoreDependencies": ["playwright-core"],
+    },
+    "apps/web": {
+      // Worktree setup (scripts/setup-worktree.ts) runs this directly, and evidence
+      // fixtures run under node.
+      "entry": [
+        "src/epubPreviewMain.tsx!",
+        "src/openVsxThemes.ts",
+        "scripts/warm-dep-cache.ts",
+        "deps/words/lib/core.ts",
+        "deps/words/scripts/build.ts",
+        "deps/words/scripts/unicode.ts",
+        "scripts/verify-built-boot.ts",
+        "test/fixtures/**/*.mjs",
+      ],
+      // UI component modules are copied and adapted as cohesive sets. Keep their
+      // named subcomponents even before they have callers; the file audit still
+      // reports an entire component module when nothing imports it.
+      "ignore": ["src/components/settings/PanelAnimationsPreview.tsx"],
+      "ignoreIssues": { "src/components/ui/*.tsx": ["exports", "nsExports", "duplicates"] },
+    },
+    "packages/*": {
+      // These workspace packages are private to this monorepo.
+      "includeEntryExports": true,
+    },
+    "packages/effect-acp": {
+      "includeEntryExports": true,
+      "entry": ["test/fixtures/*.ts"],
+      // Generated upstream protocol definitions are retained as a complete set.
+      "ignoreIssues": { "src/_generated/**": ["exports", "types"] },
+    },
+    "packages/effect-codex-app-server": {
+      "includeEntryExports": true,
+      "entry": ["test/fixtures/*.ts"],
+      "ignoreIssues": { "src/_generated/**": ["exports", "types"] },
+    },
+  },
+}
