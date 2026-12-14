@@ -673,8 +673,9 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       instanceEnvironment: environment,
       baseEnv: hostEnvironment,
       preserveMacOsUser:
-        effectiveConfig.agentId.trim() === "claude-acp" ||
-        effectiveConfig.agentId.trim() === "claude-code-acp",
+        effectiveConfig.agentId.trim().toLowerCase().includes("claude") ||
+        (effectiveConfig.source === "local" &&
+          effectiveConfig.commandPath.trim().toLowerCase().includes("claude")),
     });
     const processEnvironment: NodeJS.ProcessEnv = {
       ...isolated.env,

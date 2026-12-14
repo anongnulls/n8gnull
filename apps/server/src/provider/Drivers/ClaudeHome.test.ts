@@ -238,6 +238,29 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       expect(turnMessage).toContain("run `claude auth login`");
       expect(turnMessage).not.toContain("CLAUDE_CONFIG_DIR");
     });
+
+    it("includes isolated HOME alongside CLAUDE_CONFIG_DIR on macOS only", () => {
+      const darwinMsg = claudeSignedOutMessage({
+        configDir: "/tmp/example/.n8gnull/providers/claude",
+        isolatedHomeDir: "/tmp/example/.n8gnull/providers/claude/home",
+        cwd: "/tmp/project",
+        platform: "darwin",
+      });
+      expect(darwinMsg).toContain(
+        "`HOME=/tmp/example/.n8gnull/providers/claude/home CLAUDE_CONFIG_DIR=/tmp/example/.n8gnull/providers/claude claude auth login`",
+      );
+
+      const linuxMsg = claudeSignedOutMessage({
+        configDir: "/tmp/example/.n8gnull/providers/claude",
+        isolatedHomeDir: "/tmp/example/.n8gnull/providers/claude/home",
+        cwd: "/tmp/project",
+        platform: "linux",
+      });
+      expect(linuxMsg).toContain(
+        "`CLAUDE_CONFIG_DIR=/tmp/example/.n8gnull/providers/claude claude auth login`",
+      );
+      expect(linuxMsg).not.toContain("HOME=");
+    });
   });
 
   it.effect("preserves USER on macOS so Keychain hash lookup succeeds", () =>
@@ -246,6 +269,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         prefix: "t3-claude-darwin-user-",
       });
       const merged = yield* mergeClaudeProcessEnvironment({ homePath, enabled: true }, undefined, {
+        N8GNULL_HOME: homePath,
         HOME: "/tmp/home",
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
       expect(merged.USER).toBe(NodeOS.userInfo().username);

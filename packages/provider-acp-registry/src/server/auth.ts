@@ -20,7 +20,9 @@ import * as Schema from "effect/Schema";
 import type * as AcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
+import { ensureIsolatedMacOsKeychainSync } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import { normalizeAcpRegistryAuthMethods, normalizeAcpRegistryWebUrl } from "./probe.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
@@ -238,6 +240,20 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
       );
     const exited = yield* Deferred.make<number>();
     const output = yield* Queue.sliding<string>(64);
+    const terminalEnv = { ...options.environment, ...resolved.spawn.env, ...method.env };
+    const platform = yield* HostProcess.Platform;
+    if (
+      platform === "darwin" &&
+      terminalEnv.HOME?.trim() &&
+      terminalEnv.USER?.trim() &&
+      terminalEnv.CLAUDE_CONFIG_DIR?.trim()
+    ) {
+      ensureIsolatedMacOsKeychainSync(terminalEnv.HOME, {
+        platform,
+        forceUnlock: true,
+        createHomeDir: true,
+      });
+    }
     const process = yield* pty.value
       .spawn({
         shell: resolved.spawn.command,
@@ -245,7 +261,7 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
         cwd: options.cwd,
         cols: 80,
         rows: 24,
-        env: { ...options.environment, ...resolved.spawn.env, ...method.env },
+        env: terminalEnv,
       })
       .pipe(
         Effect.mapError((cause) =>

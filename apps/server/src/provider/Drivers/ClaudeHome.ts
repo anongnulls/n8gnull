@@ -220,19 +220,32 @@ export const makeClaudeCapabilitiesCacheKey = Effect.fn("makeClaudeCapabilitiesC
 const SAFE_POSIX_ENV_VALUE_PATTERN = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const ABSOLUTE_CONFIG_DIR_PATTERN = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 
-function formatClaudeLoginCommand(configDir: string, platform: NodeJS.Platform): string {
+function quotePosixEnvValue(value: string): string {
+  return SAFE_POSIX_ENV_VALUE_PATTERN.test(value)
+    ? value
+    : `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function formatClaudeLoginCommand(
+  configDir: string,
+  platform: NodeJS.Platform,
+  isolatedHomeDir?: string | undefined,
+): string {
   if (platform === "win32") {
     return `$env:CLAUDE_CONFIG_DIR='${configDir.replaceAll("'", "''")}'; claude auth login`;
   }
-  const quoted = SAFE_POSIX_ENV_VALUE_PATTERN.test(configDir)
-    ? configDir
-    : `'${configDir.replaceAll("'", `'"'"'`)}'`;
-  return `CLAUDE_CONFIG_DIR=${quoted} claude auth login`;
+  const trimmedHome = isolatedHomeDir?.trim() || undefined;
+  const homePrefix =
+    platform === "darwin" && trimmedHome !== undefined
+      ? `HOME=${quotePosixEnvValue(trimmedHome)} `
+      : "";
+  return `${homePrefix}CLAUDE_CONFIG_DIR=${quotePosixEnvValue(configDir)} claude auth login`;
 }
 
 /** Separate spawn env from login commands to preserve literal paths, including relative inherited values. */
 export const claudeSignedOutMessage = (input: {
   readonly configDir: string | undefined;
+  readonly isolatedHomeDir?: string | undefined;
   readonly cwd: string;
   readonly context?: "turn" | "status";
   readonly platform?: NodeJS.Platform;
@@ -247,6 +260,7 @@ export const claudeSignedOutMessage = (input: {
   const loginCommand = formatClaudeLoginCommand(
     configDir,
     input.platform ?? HostProcess.Platform.defaultValue(),
+    input.isolatedHomeDir,
   );
   const fromCwd = ABSOLUTE_CONFIG_DIR_PATTERN.test(configDir)
     ? ""

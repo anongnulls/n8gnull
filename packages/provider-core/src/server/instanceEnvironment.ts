@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Pure synchronous provider path and sha256 slug helpers run outside Effect contexts.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import type { ProviderInstanceEnvironment } from "@t3tools/contracts";
@@ -19,7 +20,22 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 
 import * as ProviderHost from "./ProviderHost.ts";
+import {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+  ISOLATED_MACOS_KEYCHAIN_FILENAME,
+  resetIsolatedMacOsKeychainCache,
+  resolveIsolatedMacOsKeychainPaths,
+} from "./isolatedMacOsKeychain.ts";
 import { expandHomePath, expandHomeVariable } from "./pathExpansion.ts";
+
+export {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+  ISOLATED_MACOS_KEYCHAIN_FILENAME,
+  resetIsolatedMacOsKeychainCache,
+  resolveIsolatedMacOsKeychainPaths,
+};
 
 export interface IsolatedProviderPaths {
   readonly root: string;
@@ -89,12 +105,24 @@ export function resolveIsolatedProviderPaths(
  * Ensures the isolated provider directories exist with owner-only `0700` permissions when a
  * `FileSystem` service is in context. Errors on non-writable virtual/test roots are ignored.
  */
+function ensureDirectoriesSyncBestEffort(
+  dirs: ReadonlyArray<string>,
+  platform: NodeJS.Platform,
+): void {
+  for (const dir of dirs) {
+    try {
+      NodeFS.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (platform !== "win32") NodeFS.chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort: tests using virtual or read-only roots still resolve paths cleanly.
+    }
+  }
+}
+
 export const ensureIsolatedProviderDirectories = Effect.fnUntraced(function* (
   paths: IsolatedProviderPaths,
 ) {
   const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
-  if (Option.isNone(fsOption)) return;
-  const fs = fsOption.value;
   const platform = yield* HostProcess.Platform;
   const dirs = [
     paths.root,
@@ -105,6 +133,11 @@ export const ensureIsolatedProviderDirectories = Effect.fnUntraced(function* (
     paths.xdgCache,
     paths.tmp,
   ];
+  if (Option.isNone(fsOption)) {
+    ensureDirectoriesSyncBestEffort(dirs, platform);
+    return;
+  }
+  const fs = fsOption.value;
   for (const dir of dirs) {
     yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 }).pipe(Effect.ignore);
     if (platform !== "win32") {
@@ -268,6 +301,9 @@ export const buildIsolatedHarnessEnv = Effect.fn("buildIsolatedHarnessEnv")(func
   );
   if (options.ensureDirectories !== false) {
     yield* ensureIsolatedProviderDirectories(paths);
+    if (platform === "darwin" && options.preserveMacOsUser === true) {
+      ensureIsolatedMacOsKeychainSync(paths.home, { platform });
+    }
   }
 
   let env: NodeJS.ProcessEnv = buildBareHostAllowlistEnv(stripAppImageRuntimeEnv(rawBaseEnv), {

@@ -316,4 +316,40 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude Code si
         assert.strictEqual(yield* fs.readFileString(`${dir}/browser-env`), "true");
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+    "provisions an isolated macOS keychain so Claude CLI security -i add/find/delete succeeds without touching host Keychain",
+    () =>
+      Effect.gen(function* () {
+        const service = "Claude Code-credentials-cafef00d";
+        const payloadHex = Buffer.from('{"claudeAiOauth":{"accessToken":"isolated-ok"}}', "utf8").toString("hex");
+        const { fs, dir, controller, waiting, finished } = yield* makeHarness({
+          scriptTransform: (script) =>
+            script
+              .replace(
+                'touch "$dir/signed-in"',
+                [
+                  `printf 'add-generic-password -U -a "testuser" -s "${service}" -X "${payloadHex}"\\n' | /usr/bin/security -i || exit 41`,
+                  `/usr/bin/security find-generic-password -a "testuser" -s "${service}" -w > "$dir/kc-read" || exit 42`,
+                  'touch "$dir/signed-in"',
+                ].join("\n  "),
+              )
+              .replace(
+                'rm -f "$dir/signed-in"',
+                `/usr/bin/security delete-generic-password -a "testuser" -s "${service}" >/dev/null || exit 43; rm -f "$dir/signed-in"`,
+              ),
+        });
+        yield* controller.start(owner, Effect.void, "claudeai", undefined, "client");
+        const prompt = yield* waiting;
+        yield* controller.complete(owner, { flowId: prompt.flowId!, callbackUrl: "good-code" });
+        assert.strictEqual((yield* finished).phase, "succeeded");
+        assert.strictEqual(
+          (yield* fs.readFileString(`${dir}/kc-read`)).trim(),
+          '{"claudeAiOauth":{"accessToken":"isolated-ok"}}',
+        );
+        assert.isTrue(yield* fs.exists(`${dir}/Library/Keychains/isolated.keychain-db`));
+        assert.isTrue(yield* fs.exists(`${dir}/Library/Preferences/com.apple.security.plist`));
+        yield* controller.logout(Effect.void);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

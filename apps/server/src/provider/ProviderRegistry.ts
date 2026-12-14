@@ -438,6 +438,14 @@ const hasMatchingProfileIdentity = (
   if (previousShadow !== undefined && nextShadow !== undefined && previousShadow !== nextShadow) {
     return false;
   }
+  const previousIsolatedHome = previousProvider.runtimePaths?.isolatedHomePath;
+  const nextIsolatedHome = nextProvider.runtimePaths?.isolatedHomePath;
+  if (
+    (previousIsolatedHome !== undefined || nextIsolatedHome !== undefined) &&
+    previousIsolatedHome !== nextIsolatedHome
+  ) {
+    return false;
+  }
   return true;
 };
 

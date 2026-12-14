@@ -1,3 +1,4 @@
+import { ensureIsolatedMacOsKeychainSync } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type ClaudeSettings,
@@ -508,6 +509,13 @@ const probeClaudeCapabilities = (
         })
       : 0;
     const platform = yield* HostProcess.Platform;
+    if (platform === "darwin" && claudeEnvironment.HOME?.trim()) {
+      ensureIsolatedMacOsKeychainSync(claudeEnvironment.HOME, {
+        platform,
+        forceUnlock: true,
+        createHomeDir: true,
+      });
+    }
     const spawnVia =
       platform === "win32"
         ? "launcher-thread"
@@ -623,6 +631,10 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   cwd?: string,
 ) {
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+  const platform = yield* HostProcess.Platform;
+  if (platform === "darwin" && claudeEnvironment.HOME?.trim()) {
+    ensureIsolatedMacOsKeychainSync(claudeEnvironment.HOME, { platform });
+  }
   const spawnCommand = yield* resolveSpawnCommand(claudeSettings.binaryPath, args, {
     env: claudeEnvironment,
   });
@@ -859,6 +871,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         auth: { status: "unauthenticated" },
         message: claudeSignedOutMessage({
           configDir,
+          isolatedHomeDir: resolvedEnvironment.HOME,
           cwd: path.resolve(cwd ?? "."),
           context: "status",
           platform,

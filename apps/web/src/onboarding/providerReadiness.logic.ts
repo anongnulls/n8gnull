@@ -158,7 +158,19 @@ export function resolveOnboardingProviderLoginCommand(
     const binaryPath = Option.isSome(config) ? config.value.binaryPath : "claude";
     const baseCommand = `${quoteProviderBinary(binaryPath, "claude", platform)} auth login`;
     const configDir = resolveIsolatedClaudeConfigDir(provider, instance, config);
-    return prefixProviderEnvCommand("CLAUDE_CONFIG_DIR", configDir, baseCommand, platform);
+    const isolatedHome =
+      sanitizeEnvHomePath(provider.runtimePaths?.isolatedHomePath) ??
+      findInstanceEnvString(instance, "HOME");
+    const withConfigDir = prefixProviderEnvCommand(
+      "CLAUDE_CONFIG_DIR",
+      configDir,
+      baseCommand,
+      platform,
+    );
+    if (platform === "darwin" && isolatedHome !== null) {
+      return `HOME=${quoteShellEnvValue(isolatedHome, platform)} ${withConfigDir}`;
+    }
+    return withConfigDir;
   }
 
   if (provider.driver === "codex") {

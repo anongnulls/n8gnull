@@ -185,4 +185,33 @@ describe("resolveOnboardingProviderLoginCommand", () => {
       "claude auth login",
     );
   });
+
+  it("prefixes isolated HOME alongside CLAUDE_CONFIG_DIR on macOS when isolatedHomePath is provided", () => {
+    const isolatedClaudeWithHome: ServerProvider = {
+      ...readyCodex,
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      runtimePaths: {
+        homePath: "/tmp/example/.n8gnull/providers/claude",
+        shadowHomePath: null,
+        isolatedHomePath: "/tmp/example/.n8gnull/providers/claude/home",
+      },
+    };
+    expect(
+      resolveOnboardingProviderLoginCommand(
+        isolatedClaudeWithHome,
+        DEFAULT_SERVER_SETTINGS,
+        "darwin",
+      ),
+    ).toBe(
+      "HOME=/tmp/example/.n8gnull/providers/claude/home CLAUDE_CONFIG_DIR=/tmp/example/.n8gnull/providers/claude claude auth login",
+    );
+    expect(
+      resolveOnboardingProviderLoginCommand(
+        isolatedClaudeWithHome,
+        DEFAULT_SERVER_SETTINGS,
+        "linux",
+      ),
+    ).toBe("CLAUDE_CONFIG_DIR=/tmp/example/.n8gnull/providers/claude claude auth login");
+  });
 });

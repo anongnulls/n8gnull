@@ -485,8 +485,9 @@ export const AcpRegistryAdapterV2Driver: ProviderAdapterDriver<
         instanceEnvironment: input.environment,
         baseEnv: hostEnvironment,
         preserveMacOsUser:
-          input.config.agentId.trim() === "claude-acp" ||
-          input.config.agentId.trim() === "claude-code-acp",
+          input.config.agentId.trim().toLowerCase().includes("claude") ||
+          (input.config.source === "local" &&
+            input.config.commandPath.trim().toLowerCase().includes("claude")),
       });
       const isolatedEnv: NodeJS.ProcessEnv = {
         ...isolated.env,

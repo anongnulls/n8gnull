@@ -33,6 +33,7 @@ import { AgentScope, AgentScopeThreadId, RAISE_OOM_SCORE_LINE } from "@t3tools/s
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 
+import { ensureIsolatedMacOsKeychainSync } from "@t3tools/provider-core/server/instanceEnvironment";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import { appendAcpStderrTail, sanitizeAcpStderrExcerpt } from "./stderr.ts";
 import {
@@ -1568,6 +1569,18 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           ELECTRON_RUN_AS_NODE: "1",
           N8GNULL_ACP_CGROUP_WRAPPER: "1",
         };
+  if (
+    hostPlatform === "darwin" &&
+    spawnEnvironment?.HOME?.trim() &&
+    spawnEnvironment.USER?.trim() &&
+    spawnEnvironment.CLAUDE_CONFIG_DIR?.trim()
+  ) {
+    ensureIsolatedMacOsKeychainSync(spawnEnvironment.HOME, {
+      platform: hostPlatform,
+      forceUnlock: true,
+      createHomeDir: true,
+    });
+  }
   const child = yield* spawner
     .spawn(
       ChildProcess.make(containedSpawnCommand.command, containedSpawnCommand.args, {

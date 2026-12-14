@@ -172,8 +172,13 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         : undefined,
     );
     const claudeEnv = yield* makeClaudeEnvironment(effectiveConfig, processEnv, instanceId);
+    const isolatedHomePath = processEnv.HOME?.trim() || null;
     const runtimePaths = claudeEnv.CLAUDE_CONFIG_DIR
-      ? { homePath: claudeEnv.CLAUDE_CONFIG_DIR, shadowHomePath: null }
+      ? {
+          homePath: claudeEnv.CLAUDE_CONFIG_DIR,
+          shadowHomePath: null,
+          ...(isolatedHomePath !== null ? { isolatedHomePath } : {}),
+        }
       : undefined;
     const stampInstanceIdentity = withInstanceIdentity({
       instanceId,

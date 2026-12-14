@@ -212,6 +212,10 @@ import { NativeTelemetryClient } from "../../resourceTelemetry/NativeTelemetryCl
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProcessRunner from "../../processRunner.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import {
+  ensureIsolatedMacOsKeychainSync,
+  invalidateIsolatedMacOsKeychainCache,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
@@ -1907,6 +1911,14 @@ export const layerQueryRunner: Layer.Layer<
           ),
         },
       };
+      const queryHome = (sdkOptions.env ?? hostEnvironment).HOME?.trim();
+      if (platform === "darwin" && queryHome) {
+        ensureIsolatedMacOsKeychainSync(queryHome, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        });
+      }
       // The SDK can prepend a scope wrapper to native binaries; script entries run through node.
       const binaryPath = queryOptions.pathToClaudeCodeExecutable;
       const launch =
@@ -12765,8 +12777,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 }
               }
               if (message.error === "authentication_failed") {
+                if (hostPlatform === "darwin") {
+                  invalidateIsolatedMacOsKeychainCache(adapterOptions.environment.HOME);
+                }
                 context.authenticationFailureMessage = claudeSignedOutMessage({
                   configDir: adapterOptions.environment.CLAUDE_CONFIG_DIR,
+                  isolatedHomeDir: adapterOptions.environment.HOME,
                   cwd: path.resolve(context.input.runtimePolicy.cwd ?? "."),
                   platform: hostPlatform,
                 });

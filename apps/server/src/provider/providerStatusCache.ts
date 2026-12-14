@@ -105,6 +105,15 @@ export const hydrateCachedProvider = (input: {
     return input.fallbackProvider;
   }
 
+  const cachedIsolatedHomePath = input.cachedProvider.runtimePaths?.isolatedHomePath;
+  const fallbackIsolatedHomePath = input.fallbackProvider.runtimePaths?.isolatedHomePath;
+  if (
+    (cachedIsolatedHomePath !== undefined || fallbackIsolatedHomePath !== undefined) &&
+    cachedIsolatedHomePath !== fallbackIsolatedHomePath
+  ) {
+    return input.fallbackProvider;
+  }
+
   const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,

@@ -227,6 +227,47 @@ describe("Harness home and ambient-auth sentinel isolation", () => {
       expect(claudeEnv.ANTHROPIC_API_KEY).toBeUndefined();
       expect(claudeEnv.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
       expect(claudeEnv.SSH_AUTH_SOCK).toBeUndefined();
+      if (HostProcess.Platform.defaultValue() === "darwin") {
+        expect(
+          yield* fs.exists(
+            path.join(
+              forkHome,
+              "providers",
+              "claude",
+              "home",
+              "Library",
+              "Keychains",
+              "isolated.keychain-db",
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          yield* fs.exists(
+            path.join(
+              forkHome,
+              "providers",
+              "claude",
+              "home",
+              "Library",
+              "Preferences",
+              "com.apple.security.plist",
+            ),
+          ),
+        ).toBe(true);
+        expect(
+          yield* fs.exists(
+            path.join(
+              forkHome,
+              "providers",
+              "codex",
+              "home",
+              "Library",
+              "Keychains",
+              "isolated.keychain-db",
+            ),
+          ),
+        ).toBe(false);
+      }
 
       // Verify N8GNULL_ALLOW_AMBIENT_AUTH=1 restores ambient auth vars while keeping HOME/toolchains isolated.
       const ambientAllowedHostEnv: NodeJS.ProcessEnv = {
