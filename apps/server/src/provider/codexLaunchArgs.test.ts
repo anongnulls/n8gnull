@@ -13,6 +13,23 @@ import {
 const decodeCodexSettings = Schema.decodeUnknownSync(CodexSettings);
 
 describe("codexAppServerArgs", () => {
+  it("preserves user plugins for interactive task sessions", () => {
+    NodeAssert.deepStrictEqual(
+      codexAppServerArgs("--enable plugins --enable=apps -c features.connectors=true --stdio"),
+      [
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "--enable",
+        "plugins",
+        "--enable=apps",
+        "-c",
+        "features.connectors=true",
+        "--stdio",
+      ],
+    );
+  });
+
   it.each([
     {
       name: "preserves escaped TOML quotes in config values",

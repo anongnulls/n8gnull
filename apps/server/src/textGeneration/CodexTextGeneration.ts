@@ -20,6 +20,7 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import {
+  CODEX_NO_PLUGIN_ARGS,
   codexExecLaunchArgs,
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
@@ -44,16 +45,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 const CODEX_TIMEOUT_MS = 180_000;
 const CODEX_MCP_LIST_TIMEOUT_MS = 10_000;
-// Plugins/apps add MCP servers; use trailing config overrides because --disable loses to user -c flags.
-// Codex also reads the legacy connectors key for apps.
-const CODEX_NO_PLUGIN_ARGS = [
-  "--config",
-  "features.connectors=false",
-  "--config",
-  "features.plugins=false",
-  "--config",
-  "features.apps=false",
-] as const;
 const CodexMcpServers = Schema.fromJsonString(
   Schema.Array(Schema.Struct({ name: Schema.String, enabled: Schema.Boolean })),
 );

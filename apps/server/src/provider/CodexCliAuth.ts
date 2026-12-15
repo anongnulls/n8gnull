@@ -58,7 +58,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     });
 
   const openClient = (operation: string) =>
-    withCodexAppServerClient({ ...options.launch, cwd: process.cwd() }).pipe(
+    withCodexAppServerClient({ ...options.launch, cwd: process.cwd(), accountOnly: true }).pipe(
       Effect.map(({ client }) => client),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.mapError((cause) =>

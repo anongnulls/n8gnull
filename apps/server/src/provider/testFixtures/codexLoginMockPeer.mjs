@@ -1,4 +1,4 @@
-// Mock `codex app-server` for Codex CLI sign-in tests. It ignores its arguments, appends each
+// Mock `codex app-server` for Codex CLI sign-in tests. It checks its launch options, appends each
 // request to $FIXTURE_CODEX_LOGIN_LOG, writes its PID to $FIXTURE_CODEX_LOGIN_LOG.pid, and follows
 // $FIXTURE_CODEX_LOGIN_SCENARIO: "complete" (default), "hang", "deviceCodeDisabled", "rejectApiKey".
 import * as NodeFS from "node:fs";
@@ -8,6 +8,28 @@ const log = process.env.FIXTURE_CODEX_LOGIN_LOG;
 if (!log) throw new Error("Missing test log path.");
 const scenario = process.env.FIXTURE_CODEX_LOGIN_SCENARIO ?? "complete";
 NodeFS.writeFileSync(`${log}.pid`, String(process.pid));
+
+// Report only the tested properties, never the command line or environment.
+const args = process.argv.slice(2);
+NodeFS.writeFileSync(
+  `${log}.launch`,
+  JSON.stringify({
+    guarded:
+      process.env.GIT_TERMINAL_PROMPT === "0" &&
+      process.env.GIT_CONFIG_KEY_0 === "http.proxy" &&
+      process.env.GIT_CONFIG_VALUE_0 === "http://127.0.0.1:1",
+    pluginsOff: ["connectors", "plugins", "apps"].every((key) => {
+      const index = args.lastIndexOf(`features.${key}=false`);
+      return (
+        index > args.lastIndexOf(`features.${key}=true`) &&
+        args[index - 1] === "--config" &&
+        !args.includes(`--enable=${key}`) &&
+        !args.some((arg, i) => arg === "--enable" && args[i + 1] === key)
+      );
+    }),
+    stdio: args[0] === "app-server" && args.includes("--stdio"),
+  }),
+);
 
 let signedIn = false;
 const write = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);

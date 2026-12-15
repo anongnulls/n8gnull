@@ -293,13 +293,19 @@ function prependPathDirectories(
   if (key === undefined || current === undefined) return env;
   const delimiter = windows ? ";" : ":";
   const normalize = (entry: string) => {
-    const trimmed = entry.replace(/[\\/]+$/u, "");
-    return windows ? trimmed.toLowerCase() : trimmed;
+    const path = windows ? entry.replaceAll("\\", "/").toLowerCase() : entry;
+    return path.replace(/\/+$/u, "");
   };
-  const present = new Set(current.split(delimiter).map(normalize));
-  const missing = directories.filter((directory) => !present.has(normalize(directory)));
-  if (missing.length === 0) return env;
-  return { ...env, [key]: [...missing, current].join(delimiter) };
+  // Promote existing entries with their original spelling and preserve unrelated PATH entries.
+  const entries = current.split(delimiter);
+  const preferred = new Map<string, string>();
+  for (const directory of directories) {
+    const name = normalize(directory);
+    preferred.set(name, entries.find((entry) => normalize(entry) === name) ?? directory);
+  }
+  const rest = entries.filter((entry) => !preferred.has(normalize(entry)));
+  const next = [...preferred.values(), ...rest].join(delimiter);
+  return next === current ? env : { ...env, [key]: next };
 }
 
 /**

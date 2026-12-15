@@ -73,8 +73,19 @@ const filterLaunchArgs = (launchArgs: string | undefined, allowed: LaunchArgFilt
   return kept;
 };
 
-const MCP_LIST_DISABLED_FEATURES = new Set(["apps", "connectors", "plugins"]);
-const EXEC_DISABLED_FEATURES = new Set([...MCP_LIST_DISABLED_FEATURES, "hooks", "codex_hooks"]);
+// Plugins/apps add MCP servers; use trailing config overrides because --disable loses to user -c flags.
+// Codex also reads the legacy connectors key for apps.
+export const CODEX_NO_PLUGIN_ARGS = [
+  "--config",
+  "features.connectors=false",
+  "--config",
+  "features.plugins=false",
+  "--config",
+  "features.apps=false",
+] as const;
+
+const PLUGIN_FEATURES = new Set(["apps", "connectors", "plugins"]);
+const EXEC_DISABLED_FEATURES = new Set([...PLUGIN_FEATURES, "hooks", "codex_hooks"]);
 
 // Codex can apply explicit --enable flags after trailing -c overrides.
 const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<string>) =>
@@ -84,8 +95,15 @@ const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<s
     return !(args[index - 1] === "--enable" && features.has(arg));
   });
 
+// The short-lived login/logout process needs the account RPCs only. Keep
+// plugins available for task sessions and skills discovery in this profile.
+export const codexAccountServerArgs = (args: ReadonlyArray<string>) => [
+  ...omitFeatureEnables(args, PLUGIN_FEATURES),
+  ...CODEX_NO_PLUGIN_ARGS,
+];
+
 export const codexExecLaunchArgs = (launchArgs?: string) =>
   omitFeatureEnables(filterLaunchArgs(launchArgs, EXEC_FILTER), EXEC_DISABLED_FEATURES);
 
 export const codexMcpListLaunchArgs = (launchArgs?: string) =>
-  omitFeatureEnables(filterLaunchArgs(launchArgs, MCP_LIST_FILTER), MCP_LIST_DISABLED_FEATURES);
+  omitFeatureEnables(filterLaunchArgs(launchArgs, MCP_LIST_FILTER), PLUGIN_FEATURES);

@@ -45,6 +45,7 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
     launch: {
       binaryPath: options.missingBinary ? path.join(dir, "missing-codex") : binaryPath,
       homePath: dir,
+      launchArgs: "--enable plugins --enable=apps -c features.connectors=true --stdio",
       environment: { FIXTURE_CODEX_LOGIN_LOG: log, FIXTURE_CODEX_LOGIN_SCENARIO: scenario },
     },
     onChanged: Effect.sync(() => {
@@ -66,7 +67,8 @@ const makeHarness = Effect.fn("CodexCliAuth.test.makeHarness")(function* (
     ),
   );
   const pid = fileSystem.readFileString(`${log}.pid`).pipe(Effect.map(Number));
-  return { controller, phase, requests, pid, changed: () => changed };
+  const launch = fileSystem.readFileString(`${log}.launch`).pipe(Effect.map((text) => JSON.parse(text)));
+  return { controller, phase, requests, pid, launch, changed: () => changed };
 });
 
 const provide = Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer));
@@ -77,6 +79,7 @@ it.live("completes ChatGPT browser sign-in on the matching login notification", 
     yield* h.controller.start("owner", undefined, undefined, undefined, "server");
     const done = yield* h.phase("succeeded");
     assert.strictEqual(done.credentialOwner, "provider");
+    assert.deepEqual(yield* h.launch, { guarded: true, pluginsOff: true, stdio: true });
     assert.strictEqual(h.changed(), 1);
     const methods = (yield* h.requests).map((request) => request.method);
     assert.deepEqual(methods.slice(1), ["initialized", "account/login/start", "account/read"]);
@@ -191,6 +194,7 @@ it.live("logs out through Codex after stopping sessions", () =>
     );
     assert.isTrue(stopped);
     assert.strictEqual(state.message, "Signed out of Codex.");
+    assert.deepEqual(yield* h.launch, { guarded: true, pluginsOff: true, stdio: true });
     assert.include(
       (yield* h.requests).map((request) => request.method),
       "account/logout",

@@ -37,6 +37,7 @@ import { PREFERRED_DEFAULT_CODEX_MODELS, ServerSettingsError } from "@t3tools/co
 import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
 import { resolveCommandPath, resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
+  codexAccountServerArgs,
   codexAppServerArgs,
   codexUsesStrictConfig,
   resolveCodexLaunchArgs,
@@ -674,12 +675,16 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv | undefined;
   readonly offlineGitGuard?: boolean | undefined;
+  readonly accountOnly?: boolean | undefined;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const environment = yield* codexProcessEnvironment(input);
+  const environment = yield* codexProcessEnvironment(
+    input.accountOnly ? { ...input, offlineGitGuard: true } : input,
+  );
+  const args = yield* resolveCodexAppServerArgs(input);
   const spawnCommand = yield* resolveSpawnCommand(
     input.binaryPath,
-    yield* resolveCodexAppServerArgs(input),
+    input.accountOnly ? codexAccountServerArgs(args) : args,
     { env: environment, extendEnv: false },
   );
   const child = yield* spawner

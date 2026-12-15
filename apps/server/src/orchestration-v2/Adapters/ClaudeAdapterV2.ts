@@ -1689,7 +1689,7 @@ const runClaudeWorker = Effect.fn("runClaudeWorker")(function* (input: {
   if (result.code !== 0) {
     return yield* new ClaudeAgentSdkQueryRunnerError({
       method: input.method,
-      cause: result.stderr.trim() || `Claude history worker exited with code ${result.code}.`,
+      cause: `Claude history worker exited with code ${result.code}.`,
     });
   }
   return result.stdout;
@@ -2150,28 +2150,36 @@ export const layerQueryRunner: Layer.Layer<
                   );
                 }
                 const refusedRoot = !answered && stderrTail.includes(CLAUDE_ROOT_REFUSAL);
-                const startupExit = answered ? undefined : claudeProcessExit(cause);
+                const processExit = claudeProcessExit(cause);
+                const startupExit = answered ? undefined : processExit;
                 if (startupExit !== undefined) {
-                  // The turn failure omits this output, so the log is the only place it is kept.
                   yield* Effect.logWarning("orchestration-v2.claude-startup-exit", {
                     threadId: input.threadId,
                     status: startupExit.status,
-                    stderr: stderrTail,
                   });
                 }
+                // The SDK includes raw stderr in the original exception. Keep it
+                // out of nested causes as well as startup logs and turn failures.
+                const exitCause =
+                  processExit === undefined
+                    ? cause
+                    : Object.assign(new Error(processExit.status), {
+                        telemetryMessage: processExit.status,
+                        errorClass: processExit.code,
+                      });
                 return yield* queryRunnerError(
                   refusedRoot
-                    ? new ClaudeCodeRootRefusalError({ cause })
+                    ? new ClaudeCodeRootRefusalError({ cause: exitCause })
                     : conversationMissing ||
                         (!answered && stderrTail.includes(CLAUDE_CONVERSATION_NOT_FOUND))
-                      ? new ClaudeConversationNotFoundError({ cause })
+                      ? new ClaudeConversationNotFoundError({ cause: exitCause })
                       : startupExit !== undefined
                         ? new ClaudeCodeStartupExitError({
                             status: startupExit.status,
                             guidance: providerProcessExitGuidance(stderrTail),
-                            cause,
+                            cause: exitCause,
                           })
-                        : cause,
+                        : exitCause,
                   "fromAsyncIterable",
                 );
               }),

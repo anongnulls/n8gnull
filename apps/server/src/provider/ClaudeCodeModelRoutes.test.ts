@@ -46,6 +46,18 @@ describe("Claude Code model routes", () => {
           .pipe(Effect.forkChild({ startImmediately: true }));
         yield* unprobed.settle;
         assert.strictEqual(yield* Fiber.join(waiting), BUNDLED_CLAUDE_MODEL_CATALOG);
+        // Refresh can still replace the offline fallback with the CLI's actual aliases.
+        yield* unprobed.record([
+          { value: "haiku", resolvedModel: "us.anthropic.claude-haiku-4-5-20251001-v1:0" },
+        ]);
+        yield* unprobed.settle;
+        assert.strictEqual(
+          resolveClaudeCatalogApiModelId(
+            yield* unprobed.route(BUNDLED_CLAUDE_MODEL_CATALOG, "/project"),
+            haiku,
+          ),
+          "haiku",
+        );
 
         const stuck = yield* makeClaudeCodeModelRoutes(
           () => Effect.succeed("same settings"),

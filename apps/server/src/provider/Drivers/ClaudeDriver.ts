@@ -451,6 +451,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
           checkClaudeProviderOffline(effectiveConfig, processEnv, catalog),
         ),
         Effect.map(stampIdentity),
+        // An offline check never queries the CLI for aliases. Release first turns
+        // to use the bundled catalog until an explicit refresh records routes.
+        Effect.ensuring(modelRoutes.settle),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
       ),

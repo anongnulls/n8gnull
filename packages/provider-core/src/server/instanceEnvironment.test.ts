@@ -259,6 +259,11 @@ describe("withVendorCliInstallPath", () => {
       path: "/home/ada/.n8gnull/tools/bin/:/usr/bin",
       expected: "/home/ada/.n8gnull/tools/bin/:/usr/bin",
     },
+    {
+      label: "moves an existing profile entry first without duplicating it or dropping empty entries",
+      path: "/other/bin::/home/ada/.n8gnull/tools/bin/:/usr/bin:/home/ada/.n8gnull/tools/bin",
+      expected: "/home/ada/.n8gnull/tools/bin/:/other/bin::/usr/bin",
+    },
     // An empty POSIX PATH entry means the working directory, so it stays.
     { label: "keeps an empty PATH entry", path: "", expected: "/home/ada/.n8gnull/tools/bin:" },
     {
@@ -276,7 +281,20 @@ describe("withVendorCliInstallPath", () => {
       expect(yield* withVendorCliInstallPath({})).toEqual({});
     }).pipe(
       Effect.provideService(HostProcess.HomeDirectory, "/home/ada"),
+      Effect.provideService(HostProcess.Environment, {}),
       Effect.provideService(HostProcess.Platform, "linux"),
+    ),
+  );
+
+  it.effect("prioritizes the active profile in an inherited Windows Path", () =>
+    Effect.gen(function* () {
+      const env = { Path: "C:\\Windows;d:/work/tools/bin/;D:\\work\\tools\\bin" };
+      expect(yield* withVendorCliInstallPath(env)).toEqual({
+        Path: "d:/work/tools/bin/;C:\\Windows",
+      });
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, { N8GNULL_HOME: "D:\\work" }),
+      Effect.provideService(HostProcess.Platform, "win32"),
     ),
   );
 
@@ -293,6 +311,7 @@ describe("withVendorCliInstallPath", () => {
       });
     }).pipe(
       Effect.provideService(HostProcess.HomeDirectory, "C:\\Users\\ada"),
+      Effect.provideService(HostProcess.Environment, {}),
       Effect.provideService(HostProcess.Platform, "win32"),
     ),
   );

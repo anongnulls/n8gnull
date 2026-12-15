@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -333,6 +334,11 @@ const openFakeCli = (cli: string) =>
       providerSessionId: ProviderSessionId.make("session-fake-cli"),
       options: {
         sessionId: "native-session-fake-cli",
+        env: {
+          HOME: NodePath.join(NodePath.dirname(cli), "home"),
+          CLAUDE_CONFIG_DIR: NodePath.dirname(cli),
+          PATH: "/usr/bin:/bin",
+        },
         model: "claude-sonnet-4-6",
         tools: [],
         permissionMode: "default",
@@ -542,8 +548,20 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => NodeFS.rmSync(NodePath.dirname(cli), { recursive: true, force: true })),
       );
+      const logs: Array<unknown> = [];
       const session = yield* openFakeCli(cli);
-      const exit = yield* Stream.runDrain(session.messages).pipe(Effect.exit);
+      const exit = yield* Stream.runDrain(session.messages).pipe(
+        Effect.exit,
+        Effect.provide(
+          Logger.layer([Logger.make(({ message }) => logs.push(message))], {
+            mergeWithExisting: false,
+          }),
+        ),
+      );
+      const recorded = JSON.stringify(logs);
+      assert.include(recorded, "claude-startup-exit");
+      assert.notInclude(recorded, "sk-private-123");
+      assert.notInclude(recorded, "/home/private");
       assert.isTrue(Exit.isFailure(exit));
       return Exit.isFailure(exit)
         ? makeProviderFailure({ cause: exit.cause, class: "transport_error" }).message
@@ -552,7 +570,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
 
   // Startup stderr can carry paths, tokens, or settings, so only the known
   // refusal reaches the failure the client shows.
-  it.effect("keeps other startup stderr out of the turn failure", () =>
+  it.effect("keeps other startup stderr out of the turn failure and logs", () =>
     Effect.gen(function* () {
       const surrounded = yield* startupFailureMessage(
         `token=sk-private-123\n${rootRefusal}\nat /home/private/settings.json`,

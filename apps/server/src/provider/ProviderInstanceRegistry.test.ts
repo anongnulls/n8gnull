@@ -433,6 +433,45 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.live("routes Claude immediately after the offline check without a manual refresh", () =>
+    Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const binaryPath = path.join(dir, "claude");
+      yield* fs.writeFileString(
+        binaryPath,
+        `#!/bin/sh
+[ "$1" = "-p" ] || exit 99
+cat >/dev/null
+echo '{"structured_output":{"title":"First turn"}}'
+`,
+        { mode: 0o755 },
+      );
+      const instanceId = ProviderInstanceId.make("claude_offline");
+      const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+        drivers: [ClaudeDriver],
+        configMap: {
+          [instanceId]: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            enabled: true,
+            config: makeClaudeConfig({ enabled: true, binaryPath }),
+          },
+        },
+      });
+      const instance = yield* registry.getInstance(instanceId);
+      const result = yield* instance!.textGeneration
+        .generateThreadTitle({
+          cwd: dir,
+          message: "First turn",
+          modelSelection: { instanceId, model: "haiku" },
+        })
+        .pipe(Effect.timeout("5 seconds"));
+      expect(result.title).toBe("First turn");
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live("keeps usage and uncapped efforts when the CLI rejects get_settings", () =>
     Effect.gen(function* () {
       if (yield* HostProcess.isWindows) return;
