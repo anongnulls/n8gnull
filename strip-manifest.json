@@ -164,6 +164,7 @@
     "scripts/build-cli-archive.ts",
     "scripts/build-npm-launcher.test.ts",
     "scripts/build-npm-launcher.ts",
+    "scripts/lib/windows-tar.ts",
     "scripts/merge-release-update-manifests.test.ts",
     "scripts/merge-release-update-manifests.ts",
     "scripts/npm-launcher",
