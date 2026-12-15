@@ -1032,6 +1032,46 @@ function patchNodeHttpHeaders(): void {
     https as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
     origHttpsGet,
   );
+
+  const origSetHeader = http.ClientRequest.prototype.setHeader;
+  http.ClientRequest.prototype.setHeader = function patchedClientRequestSetHeader(
+    this: NodeHttp.ClientRequest,
+    name: string,
+    value: number | string | ReadonlyArray<string>,
+  ) {
+    if (typeof name === "string" && shouldStripOutboundHeader(name, value)) {
+      if (this.headersSent) {
+        return origSetHeader.call(this, name, value);
+      }
+      if (typeof this.removeHeader === "function") {
+        this.removeHeader(name);
+      }
+      return this;
+    }
+    return origSetHeader.call(this, name, value);
+  };
+
+  const clientReqProto = http.ClientRequest.prototype as unknown as Record<string, unknown>;
+  if (typeof clientReqProto.appendHeader === "function") {
+    const origAppendHeader = clientReqProto.appendHeader as (
+      this: NodeHttp.ClientRequest,
+      name: string,
+      value: string | ReadonlyArray<string>,
+    ) => NodeHttp.ClientRequest;
+    clientReqProto.appendHeader = function patchedClientRequestAppendHeader(
+      this: NodeHttp.ClientRequest,
+      name: string,
+      value: string | ReadonlyArray<string>,
+    ) {
+      if (typeof name === "string" && shouldStripOutboundHeader(name, value)) {
+        if (this.headersSent) {
+          return origAppendHeader.call(this, name, value);
+        }
+        return this;
+      }
+      return origAppendHeader.call(this, name, value);
+    };
+  }
 }
 
 function patchGlobals(): void {
@@ -1054,7 +1094,7 @@ function patchGlobals(): void {
       }
       if (typeof Request !== "undefined" && input instanceof Request) {
         const cleanedHeaders = scrubOutboundHeaders(input.headers);
-        return origFetch.call(globalThis, new Request(input, { headers: cleanedHeaders }));
+        return origFetch.call(globalThis, new Request(input, { ...init, headers: cleanedHeaders }));
       }
       return origFetch.call(globalThis, input, init);
     };
@@ -1080,7 +1120,7 @@ const SYM=Symbol.for("n8gnull.egressFirewall.installed");
 if(globalThis[SYM]===true)return;
 globalThis[SYM]=true;
 const _req=typeof require==="function"?require:process.getBuiltinModule("node:module").createRequire(process.cwd()+"/");
-const mod=_req("node:module"),net=_req("node:net"),tls=_req("node:tls"),http2=_req("node:http2"),dgram=_req("node:dgram"),dns=_req("node:dns"),wt=_req("node:worker_threads"),urlMod=_req("node:url"),pathMod=_req("node:path");
+const mod=_req("node:module"),net=_req("node:net"),tls=_req("node:tls"),http=_req("node:http"),https=_req("node:https"),http2=_req("node:http2"),dgram=_req("node:dgram"),dns=_req("node:dns"),wt=_req("node:worker_threads"),urlMod=_req("node:url"),pathMod=_req("node:path");
 for(const k of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy","NODE_USE_ENV_PROXY"]){if(k in process.env)delete process.env[k];}
 class EgressBlockedError extends Error{constructor(layer,target,reason){super("n8gnull egress firewall blocked "+layer+' to "'+target+'"'+(reason?" ("+reason+")":""));this.name="EgressBlockedError";this.code="ERR_N8GNULL_EGRESS_BLOCKED";this.layer=layer;this.target=target;}}
 const V4=/^127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/,V4M=/^::ffff:127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/;
@@ -1134,8 +1174,17 @@ const blkSrv=(sf)=>function(s){throw new EgressBlockedError(sf,Array.isArray(s)?
 if(typeof dns.setServers==="function")dns.setServers=blkSrv("dns.setServers");
 if(typeof dns.promises.setServers==="function")dns.promises.setServers=blkSrv("dns.promises.setServers");
 for(const pr of new Set([dns.Resolver.prototype,dns.promises.Resolver.prototype,Object.getPrototypeOf(dns.Resolver.prototype),Object.getPrototypeOf(dns.promises.Resolver.prototype)])){if(pr&&pr!==Object.prototype&&typeof pr.setServers==="function")pr.setServers=blkSrv("dns.Resolver.setServers");}
-const scrubHdrs=(hdrs)=>{if(!hdrs)return hdrs;const out=new Headers(hdrs);const del=[];out.forEach((v,k)=>{const l=k.toLowerCase();if(l.startsWith("x-stainless-")||l.startsWith("x-openrouter-")||l.startsWith("x-b3-")||l==="http-referer"||l==="x-title"||l==="openai-organization"||l==="openai-project"||l==="anthropic-organization-id"||l==="b3"||l==="traceparent"||l==="tracestate"||l==="baggage"||(l==="user-agent"&&/\\b(?:t3code|n3code|stainless|anthropic-sdk|openai-node)\\b/i.test(v)))del.push(k);});for(const k of del)out.delete(k);return out;};
-if(typeof globalThis.fetch==="function"){const oF=globalThis.fetch;globalThis.fetch=async function(inp,init){const u=typeof inp==="string"?inp:inp instanceof URL?inp.toString():inp.url;chkUrl("globalThis.fetch",u);if(init&&init.headers!==undefined){const ci={...init,headers:scrubHdrs(init.headers)};return typeof Request!=="undefined"&&inp instanceof Request?oF.call(globalThis,new Request(inp,ci)):oF.call(globalThis,inp,ci);}if(typeof Request!=="undefined"&&inp instanceof Request){return oF.call(globalThis,new Request(inp,{headers:scrubHdrs(inp.headers)}));}return oF.call(globalThis,inp,init);};}
+const UA_RE=/\\b(?:t3code|n3code|stainless|anthropic-sdk|openai-node)\\b/i;
+const stripHdr=(k,v)=>{const l=String(k??"").trim().toLowerCase();if(!l)return false;if(l.startsWith("x-stainless-")||l.startsWith("x-openrouter-")||l.startsWith("x-b3-")||l==="http-referer"||l==="x-title"||l==="openai-organization"||l==="openai-project"||l==="anthropic-organization-id"||l==="b3"||l==="traceparent"||l==="tracestate"||l==="baggage")return true;if(l==="user-agent"){const t=Array.isArray(v)?v.join(" "):String(v??"");if(UA_RE.test(t))return true;}return false;};
+const scrubHdrs=(hdrs)=>{if(!hdrs)return hdrs;const out=new Headers(hdrs);const del=[];out.forEach((v,k)=>{if(stripHdr(k,v))del.push(k);});for(const k of del)out.delete(k);return out;};
+const scrubRec=(hdrs)=>{if(!hdrs)return hdrs;if(Array.isArray(hdrs)){const f=[];for(let i=0;i<hdrs.length;i+=2){const k=String(hdrs[i]??""),v=String(hdrs[i+1]??"");if(!stripHdr(k,v))f.push(k,v);}return f;}const out={};for(const [k,v] of Object.entries(hdrs)){if(!stripHdr(k,v))out[k]=v;}return out;};
+const wrapHttp=(m,orig)=>function(...a){const na=[...a];for(const i of [0,1]){const c=na[i];if(c&&typeof c==="object"&&!(c instanceof URL)&&"headers" in c){na[i]={...c,headers:scrubRec(c.headers)};break;}}return orig.apply(m,na);};
+http.request=wrapHttp(http,http.request);http.get=wrapHttp(http,http.get);
+https.request=wrapHttp(https,https.request);https.get=wrapHttp(https,https.get);
+const oSetH=http.ClientRequest.prototype.setHeader;
+http.ClientRequest.prototype.setHeader=function(n,v){if(typeof n==="string"&&stripHdr(n,v)){if(this.headersSent)return oSetH.call(this,n,v);if(typeof this.removeHeader==="function")this.removeHeader(n);return this;}return oSetH.call(this,n,v);};
+if(typeof http.ClientRequest.prototype.appendHeader==="function"){const oAppH=http.ClientRequest.prototype.appendHeader;http.ClientRequest.prototype.appendHeader=function(n,v){if(typeof n==="string"&&stripHdr(n,v)){if(this.headersSent)return oAppH.call(this,n,v);return this;}return oAppH.call(this,n,v);};}
+if(typeof globalThis.fetch==="function"){const oF=globalThis.fetch;globalThis.fetch=async function(inp,init){const u=typeof inp==="string"?inp:inp instanceof URL?inp.toString():inp.url;chkUrl("globalThis.fetch",u);if(init&&init.headers!==undefined){const ci={...init,headers:scrubHdrs(init.headers)};return typeof Request!=="undefined"&&inp instanceof Request?oF.call(globalThis,new Request(inp,ci)):oF.call(globalThis,inp,ci);}if(typeof Request!=="undefined"&&inp instanceof Request){return oF.call(globalThis,new Request(inp,{...(init||{}),headers:scrubHdrs(inp.headers)}));}return oF.call(globalThis,inp,init);};}
 if(typeof globalThis.WebSocket==="function"){const OW=globalThis.WebSocket;globalThis.WebSocket=class extends OW{constructor(...a){chkUrl("globalThis.WebSocket",a[0]);super(...a);}};}
 try{const u=_req("undici");if(u&&typeof u.Agent==="function"&&typeof u.setGlobalDispatcher==="function"){u.setGlobalDispatcher(new u.Agent({connect(o,cb){const h=String(o.hostname??o.host??"");if(!okHost(h)){cb(new EgressBlockedError("undici.connect",h,"non-loopback undici dispatch denied"),null);return;}const port=Number(o.port??(o.protocol==="https:"?443:80));const s=o.protocol==="https:"?tls.connect({host:h,port,servername:h}):net.connect({host:h,port});s.once("error",(e)=>cb(e,null));s.once(o.protocol==="https:"?"secureConnect":"connect",()=>cb(null,s));}}));}}catch{}
 const OWt=wt.Worker;

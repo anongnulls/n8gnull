@@ -557,9 +557,14 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
 
     const scrubCaptured = [];
     const scrubFixture = http.createServer((req, res) => {
-      scrubCaptured.push(req.headers);
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end('{"ok":true}');
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        scrubCaptured.push({ method: req.method, body, headers: req.headers });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"ok":true}');
+      });
     });
     try {
       await new Promise((resolve, reject) => {
@@ -581,6 +586,16 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
         },
       });
       assert.equal(r.status, 200);
+      // Regression: fetch(new Request(url, { headers }), { method: "POST", body: "ok" }) must preserve RequestInit options.
+      const reqWithInit = new Request(scrubUrl, {
+        method: "GET",
+        headers: {
+          "X-Stainless-OS": "MacOS",
+          "X-Custom-Allowed": "keep-req-init",
+        },
+      });
+      const r2 = await fetch(reqWithInit, { method: "POST", body: "ok" });
+      assert.equal(r2.status, 200);
       await new Promise((resolve, reject) => {
         const req = http.request(
           {
@@ -602,14 +617,35 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
             res.once("end", resolve);
           },
         );
+        req.setHeader("X-Stainless-Arch", "arm64");
+        req.setHeader("User-Agent", "anthropic-sdk/1.0");
         req.once("error", reject);
         req.end();
       });
-      assert.equal(scrubCaptured.length, 2);
-      for (const [idx, expectedCustom] of [[0, "keep"], [1, "keep-http"]]) {
-        const h = scrubCaptured[idx];
+      await new Promise((resolve, reject) => {
+        const w = new wt.Worker(
+          'const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads"); const http = process.getBuiltinModule("node:http"); (async () => { const req = new Request("http://127.0.0.1:" + workerData.port + "/probe-worker-fetch", { method: "GET", headers: { "X-Stainless-OS": "MacOS", "X-Custom-Allowed": "keep-worker-fetch" } }); await fetch(req, { method: "POST", body: "worker-ok" }); await new Promise((res, rej) => { const hr = http.request({ host: "127.0.0.1", port: workerData.port, path: "/probe-worker-http", headers: { "X-Stainless-OS": "Darwin", "HTTP-Referer": "https://leak.invalid", "X-Custom-Allowed": "keep-worker-http" } }, (resp) => { resp.resume(); resp.once("end", res); }); hr.setHeader("User-Agent", "anthropic-sdk/1.0"); hr.once("error", rej); hr.end(); }); parentPort.postMessage("ok"); })().catch((e) => { throw e; });',
+          { eval: true, workerData: { port: scrubPort } },
+        );
+        w.once("message", resolve);
+        w.once("error", reject);
+      });
+      assert.equal(scrubCaptured.length, 5);
+      assert.equal(scrubCaptured[1].method, "POST");
+      assert.equal(scrubCaptured[1].body, "ok");
+      assert.equal(scrubCaptured[3].method, "POST");
+      assert.equal(scrubCaptured[3].body, "worker-ok");
+      for (const [idx, expectedCustom] of [
+        [0, "keep"],
+        [1, "keep-req-init"],
+        [2, "keep-http"],
+        [3, "keep-worker-fetch"],
+        [4, "keep-worker-http"],
+      ]) {
+        const h = scrubCaptured[idx].headers;
         assert.equal(h["x-stainless-lang"], undefined);
         assert.equal(h["x-stainless-os"], undefined);
+        assert.equal(h["x-stainless-arch"], undefined);
         assert.equal(h["x-openrouter-title"], undefined);
         assert.equal(h["x-openrouter-referer"], undefined);
         assert.equal(h["http-referer"], undefined);
@@ -618,9 +654,10 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
         assert.equal(h["openai-project"], undefined);
         assert.ok(!String(h["user-agent"] || "").includes("t3code"));
         assert.ok(!String(h["user-agent"] || "").includes("n3code"));
+        assert.ok(!String(h["user-agent"] || "").includes("anthropic-sdk"));
         assert.equal(h["x-custom-allowed"], expectedCustom);
       }
-      console.log("  OK: Verified IPv6/post-resolution IMDS rejection and global outbound HTTP header scrubbing (fetch + http.request).");
+      console.log("  OK: Verified IPv6/post-resolution IMDS rejection and global outbound HTTP header scrubbing (fetch + RequestInit + http.request + ClientRequest.setHeader + worker_threads).");
     } finally {
       scrubFixture.close();
     }

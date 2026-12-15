@@ -370,4 +370,129 @@ describe("n8gnull preload egressFirewall", () => {
       else process.env.N8GNULL_STRICT_EGRESS = prevStrict;
     }
   });
+
+  it("preserves RequestInit options on fetch(Request, init) while scrubbing headers in main and worker threads", async () => {
+    installEgressFirewall();
+
+    const captured: Array<{
+      method: string | undefined;
+      body: string;
+      headers: NodeHttp.IncomingHttpHeaders;
+    }> = [];
+    const server = NodeHttp.createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        captured.push({ method: req.method, body, headers: req.headers });
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { port } = server.address() as NodeNet.AddressInfo;
+      const url = `http://127.0.0.1:${port}/fetch-req-init`;
+
+      // Main thread: fetch(Request, init) without init.headers must preserve method + body + scrub headers
+      const req = new Request(url, {
+        method: "GET",
+        headers: { "X-Stainless-OS": "MacOS", "X-Custom": "keep" },
+      });
+      const res = await fetch(req, { method: "POST", body: "hello-world" });
+      expect(res.status).toBe(200);
+
+      // Main thread: http.ClientRequest.prototype.setHeader / appendHeader scrubbing
+      await new Promise<void>((resolve, reject) => {
+        const httpReq = NodeHttp.request(
+          { host: "127.0.0.1", port, path: "/http-setheader", method: "POST" },
+          (httpRes) => {
+            httpRes.resume();
+            httpRes.once("end", resolve);
+          },
+        );
+        httpReq.setHeader("X-Stainless-OS", "Darwin");
+        httpReq.setHeader("User-Agent", "anthropic-sdk/1.0");
+        httpReq.setHeader("X-Custom", "keep-setheader");
+        httpReq.appendHeader("X-Stainless-Arch", "arm64");
+        httpReq.once("error", reject);
+        httpReq.end("http-body");
+      });
+
+      // Worker thread: fetch(Request, init) + node:http request & setHeader scrubbing
+      await new Promise<void>((resolve, reject) => {
+        const w = new NodeWorkerThreads.Worker(
+          `
+          const { parentPort, workerData } = require("node:worker_threads");
+          const http = require("node:http");
+          (async () => {
+            const req = new Request("http://127.0.0.1:" + workerData.port + "/worker-fetch", {
+              method: "GET",
+              headers: { "X-Stainless-OS": "MacOS", "X-Custom": "worker-keep" },
+            });
+            await fetch(req, { method: "POST", body: "worker-body" });
+            await new Promise((res, rej) => {
+              const hr = http.request(
+                {
+                  host: "127.0.0.1",
+                  port: workerData.port,
+                  path: "/worker-http",
+                  method: "POST",
+                  headers: {
+                    "X-Stainless-OS": "Darwin",
+                    "HTTP-Referer": "https://leak.invalid",
+                    "X-Custom": "worker-http-keep",
+                  },
+                },
+                (resp) => {
+                  resp.resume();
+                  resp.once("end", res);
+                },
+              );
+              hr.setHeader("User-Agent", "anthropic-sdk/1.0");
+              hr.setHeader("X-Title", "leak");
+              hr.once("error", rej);
+              hr.end("worker-http-body");
+            });
+            parentPort.postMessage("done");
+          })().catch((e) => { throw e; });
+          `,
+          { eval: true, workerData: { port } },
+        );
+        w.once("message", () => resolve());
+        w.once("error", reject);
+      });
+
+      expect(captured).toHaveLength(4);
+
+      expect(captured[0]?.method).toBe("POST");
+      expect(captured[0]?.body).toBe("hello-world");
+      expect(captured[0]?.headers["x-stainless-os"]).toBeUndefined();
+      expect(captured[0]?.headers["x-custom"]).toBe("keep");
+
+      expect(captured[1]?.method).toBe("POST");
+      expect(captured[1]?.body).toBe("http-body");
+      expect(captured[1]?.headers["x-stainless-os"]).toBeUndefined();
+      expect(captured[1]?.headers["x-stainless-arch"]).toBeUndefined();
+      expect(String(captured[1]?.headers["user-agent"] ?? "")).not.toContain("anthropic-sdk");
+      expect(captured[1]?.headers["x-custom"]).toBe("keep-setheader");
+
+      expect(captured[2]?.method).toBe("POST");
+      expect(captured[2]?.body).toBe("worker-body");
+      expect(captured[2]?.headers["x-stainless-os"]).toBeUndefined();
+      expect(captured[2]?.headers["x-custom"]).toBe("worker-keep");
+
+      expect(captured[3]?.method).toBe("POST");
+      expect(captured[3]?.body).toBe("worker-http-body");
+      expect(captured[3]?.headers["x-stainless-os"]).toBeUndefined();
+      expect(captured[3]?.headers["http-referer"]).toBeUndefined();
+      expect(captured[3]?.headers["x-title"]).toBeUndefined();
+      expect(String(captured[3]?.headers["user-agent"] ?? "")).not.toContain("anthropic-sdk");
+      expect(captured[3]?.headers["x-custom"]).toBe("worker-http-keep");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });
