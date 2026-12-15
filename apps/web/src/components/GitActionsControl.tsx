@@ -1,7 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { sourceControlInstallHintText } from "@t3tools/client-runtime/contract-labels";
 import { msg, T, useGT, useMessages, Var, select } from "gt-react";
-import { m, type MessageResolver } from "../i18n/messages";
+import { m } from "../i18n/messages";
 import { changeRequestTermKind } from "./pullRequest/changeRequestTerm";
 import { ThreadDetailsControl } from "./chat/ThreadDetailsControl";
 import { useAtomMount, useAtomValue } from "@effect/atom-react";
@@ -20,12 +19,10 @@ import {
 import type {
   GitStackedAction,
   SourceControlCloneProtocol,
-  SourceControlProviderDiscoveryItem,
   SourceControlPublishRepositoryResult,
   SourceControlRepositoryVisibility,
   VcsStatusResult,
 } from "@t3tools/contracts";
-import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
 import { memo, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { useDeadlinePassed } from "../hooks/useDeadline";
@@ -132,6 +129,7 @@ import {
 } from "./chat/threadDetailsPanelStyles";
 import { getSourceControlPresentation, sourceControlIcon } from "~/sourceControlPresentation";
 import {
+  buildAddProjectRemoteSourceReadiness,
   isSourceControlProviderOffered,
   type OfferedSourceControlProviders,
 } from "@t3tools/client-runtime/operations/projects";
@@ -251,40 +249,6 @@ function publishProviderOption(provider: SourceControlProviderKind) {
     PUBLISH_PROVIDER_OPTIONS[0] ??
     FALLBACK_PUBLISH_PROVIDER_OPTION
   );
-}
-
-function getPublishProviderReadiness(
-  input: {
-    provider: SourceControlProviderKind;
-    sourceControlProviders: ReadonlyArray<SourceControlProviderDiscoveryItem>;
-  },
-  resolve: MessageResolver = m,
-): { readonly ready: boolean; readonly hint: string | null } {
-  const discovered = input.sourceControlProviders.find(
-    (provider) => provider.kind === input.provider,
-  );
-  if (!discovered) {
-    return {
-      ready: false,
-      hint: resolve(
-        msg("Provider status unavailable. Open Settings -> Source control & issues and rescan."),
-      ),
-    };
-  }
-  if (discovered.status !== "available") {
-    return { ready: false, hint: sourceControlInstallHintText(discovered.installHint, resolve) };
-  }
-  if (discovered.auth.status === "unauthenticated") {
-    return {
-      ready: false,
-      hint:
-        Option.getOrNull(discovered.auth.detail) ??
-        resolve(
-          msg`${{ provider: discovered.label }} is not authenticated. Open Settings -> Source control & issues for setup guidance.`,
-        ),
-    };
-  }
-  return { ready: true, hint: null };
 }
 
 const COMMIT_DIALOG_TITLE = msg("Commit changes");
@@ -466,7 +430,6 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
   const gt = useGT();
   const messages = useMessages();
   const openLink = useOpenLink(props.threadRef);
-  const navigate = useNavigate();
   const sourceControlDiscovery = useEnvironmentQuery(
     props.environmentId === null
       ? null
@@ -499,21 +462,10 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
   for (const provider of sourceControlDiscovery.data?.sourceControlProviders ?? []) {
     publishAccountByProvider.set(provider.kind, Option.getOrNull(provider.auth.account));
   }
-  const publishSourceControlProviders = sourceControlDiscovery.data?.sourceControlProviders ?? [];
-  const publishReadinessByProvider = new Map(
-    PUBLISH_PROVIDER_OPTIONS.map((option) => [
-      option.value,
-      getPublishProviderReadiness(
-        {
-          provider: option.value,
-          sourceControlProviders: publishSourceControlProviders,
-        },
-        messages,
-      ),
-    ]),
+  const publishProviderReadiness = buildAddProjectRemoteSourceReadiness(
+    sourceControlDiscovery.data ?? null,
+    messages,
   );
-  const publishProviderReadiness = (provider: SourceControlProviderKind) =>
-    publishReadinessByProvider.get(provider) ?? { ready: false, hint: null };
   const offeredPublishProviderOptions = PUBLISH_PROVIDER_OPTIONS.filter((option) =>
     isSourceControlProviderOffered(props.offeredProviders, option.value),
   );
@@ -627,11 +579,6 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
     }
   };
 
-  const openSourceControlSettings = () => {
-    handleOpenChange(false);
-    void navigate({ to: "/settings/source-control" });
-  };
-
   return (
     <Dialog open={props.open} onOpenChange={handleOpenChange}>
       <WizardPopup>
@@ -671,6 +618,8 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                 const readiness = publishProviderReadiness(option.value);
                 const isSelected = publishProvider === option.value && readiness.ready;
                 if (!readiness.ready) {
+                  const setupHint =
+                    readiness.hint ?? gt`Set up the provider CLI on the selected computer.`;
                   return (
                     <div
                       key={option.value}
@@ -688,16 +637,17 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                             onClick={(event) => {
                               event.preventDefault();
                               event.stopPropagation();
-                              openSourceControlSettings();
+                              toastManager.add({
+                                type: "info",
+                                title: gt`Setup required`,
+                                description: setupHint,
+                              });
                             }}
                           >
                             <T>Setup Required</T>
                           </Button>
                         }
-                        label={
-                          readiness.hint ??
-                          gt`Open Settings -> Source control & issues to configure this provider.`
-                        }
+                        label={setupHint}
                         align="end"
                       />
                     </div>

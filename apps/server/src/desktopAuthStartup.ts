@@ -13,15 +13,19 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import { layerApiBodyLimit, layerDesktopReadinessProofRoute } from "./desktopStartupHttp.ts";
+import * as MetadataHttp from "./environment/metadataHttp.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import type { BackendHandler } from "./server.ts";
 
-class DesktopAuthApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.auth) {}
+class DesktopAuthApi extends HttpApi.make("environment")
+  .add(EnvironmentHttpApi.groups.auth)
+  .add(EnvironmentHttpApi.groups.metadata) {}
 
 const routes = Layer.merge(
   HttpApiBuilder.layer(DesktopAuthApi).pipe(
+    Layer.provide(MetadataHttp.layer),
     Layer.provide(AuthHttp.layer),
     Layer.provide(AuthHttp.layerAuthenticatedAuth),
     Layer.provide(layerApiBodyLimit),

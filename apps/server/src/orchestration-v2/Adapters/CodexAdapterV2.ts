@@ -99,9 +99,9 @@ import type {
   ResolvedMcpServer,
   RuntimeMode,
 } from "@t3tools/contracts";
-import * as CodexClient from "effect-codex-app-server/client";
+import type * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
-import * as CodexSchema from "effect-codex-app-server/schema";
+import type * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -853,18 +853,7 @@ function webSearchPatterns(item: CodexWebSearchItem): ReadonlyArray<string> {
   }
 }
 
-const decodeTurnApprovalPolicy = Schema.decodeUnknownEffect(
-  Schema.Union([CodexSchema.V2TurnStartParams__AskForApproval, Schema.Null]),
-);
-const decodeTurnSandboxPolicy = Schema.decodeUnknownEffect(
-  Schema.Union([CodexSchema.V2TurnStartParams__SandboxPolicy, Schema.Null]),
-);
-const decodeTurnReasoningEffort = Schema.decodeUnknownEffect(
-  Schema.Union([CodexSchema.V2TurnStartParams__ReasoningEffort, Schema.Null]),
-);
-
 type CodexTurnStartParams = typeof CodexClient.V2TurnStartParams.Type;
-const decodeCodexTurnStartParams = Schema.decodeUnknownEffect(CodexClient.V2TurnStartParams);
 const isProviderMcpSignInError = Schema.is(ProviderMcpSignInError);
 const isProviderAdapterRuntimeRequestResponseError = Schema.is(
   ProviderAdapter.ProviderAdapterRuntimeRequestResponseError,
@@ -920,8 +909,6 @@ function codexRuntimeModeTurnDefaults(runtimeMode: RuntimeMode): {
   }
 }
 
-const isCodexCyberAccessProgram = Schema.is(CodexSchema.V2TurnStartParams__CyberAccessProgram);
-
 function codexCyberAccess(
   models: ReadonlyArray<ServerProviderModel>,
   model: string,
@@ -965,6 +952,13 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     /** The user's `model_reasoning_summary` from the Codex config, when set. */
     readonly configuredReasoningSummary?: CodexSchema.V2TurnStartParams__ReasoningSummary;
   }) {
+    const {
+      decodeTurnApprovalPolicy,
+      decodeTurnSandboxPolicy,
+      decodeTurnReasoningEffort,
+      decodeCodexTurnStartParams,
+      isCodexCyberAccessProgram,
+    } = yield* Effect.promise(() => import("../../provider/CodexProtocol.ts"));
     const runtimeModeDefaults = codexRuntimeModeTurnDefaults(input.runtimePolicy.runtimeMode);
     const approvalPolicy =
       input.runtimePolicy.approvalPolicy === undefined
@@ -1175,18 +1169,19 @@ class CodexGoalObjectiveTooLongError extends Schema.TaggedError<CodexGoalObjecti
   }
 }
 
-function validateCodexGoalObjective(objective: string) {
+const validateCodexGoalObjective = Effect.fnUntraced(function* (objective: string) {
+  const { MAX_THREAD_GOAL_OBJECTIVE_CHARS } = yield* Effect.promise(
+    () => import("../../provider/CodexProtocol.ts"),
+  );
   let length = 0;
   for (const _ of objective) length++;
-  return length > CodexSchema.MAX_THREAD_GOAL_OBJECTIVE_CHARS
-    ? Effect.fail(
-        new CodexGoalObjectiveTooLongError({
-          length,
-          limit: CodexSchema.MAX_THREAD_GOAL_OBJECTIVE_CHARS,
-        }),
-      )
-    : Effect.void;
-}
+  if (length > MAX_THREAD_GOAL_OBJECTIVE_CHARS) {
+    return yield* new CodexGoalObjectiveTooLongError({
+      length,
+      limit: MAX_THREAD_GOAL_OBJECTIVE_CHARS,
+    });
+  }
+});
 
 type CodexThreadGoal = CodexSchema.V2ThreadGoalUpdatedNotification["goal"];
 
@@ -2112,6 +2107,7 @@ export const layerAppServerClientFactory: Layer.Layer<
 
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
+        const clientModule = yield* Effect.promise(() => import("../../provider/CodexProtocol.ts"));
         const scope = yield* Scope.Scope;
         const environment = {
           ...codexAppServerEnvironment(input.environment),
@@ -2160,8 +2156,8 @@ export const layerAppServerClientFactory: Layer.Layer<
                 logOutgoing: true,
                 logger: protocolLogger,
               };
-        const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
-        return yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+        const context = yield* Layer.build(clientModule.layerChildProcess(handle, clientOptions));
+        return yield* Effect.service(clientModule.CodexAppServerClient).pipe(
           Effect.provide(context),
         );
       }),

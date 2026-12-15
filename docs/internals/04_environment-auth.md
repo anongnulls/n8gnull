@@ -5,6 +5,16 @@ owns the work, even if it reaches that environment over an SSH tunnel. The permi
 there determine what the client can do. For reporting instructions, see
 [SECURITY.md](../../SECURITY.md).
 
+## Discovery before pairing
+
+The discovery endpoint returns the persistent environment ID, a short label derived from that
+ID, the server and protocol versions, the database migration number when available, and the
+flags needed to pair and resume a workspace. Clients use the ID to check that an address
+still points to the selected environment. Anyone able to reach the endpoint can read this
+information. The response omits the computer name, custom display name, operating system,
+hardware and installation paths. An authenticated workspace receives the full environment
+description.
+
 ## Scoped sessions and delegation
 
 - **Pairing.** The server intersects the requested permissions with the pairing grant. An exchange
@@ -44,10 +54,9 @@ limits the maximum runtime mode for that client. An MCP session has a distinct a
 what a client may do, including which operations require a thread. A tool list alone gives an
 incomplete picture of those permissions.
 
-[Peer links](./05_remote.md#peer-links) use MCP access between environments. The receiving
-environment controls the link. Creating a client pairing through a link requires full access
-on the link, permission to delegate on the requesting side and approval under the receiving
-environment's policy. See [peer pairing](../../apps/server/src/peer/PeerClientPairing.ts).
+[Peer links](./05_remote.md#peer-links) are disabled. The server refuses link registrations,
+pairing codes for links, and previously issued link sessions. It can remove stored credentials
+locally without contacting another server.
 
 The [guest sharing service](../../apps/server/src/guest/GuestShareService.ts) has no configured
 sharing hostname in this build. Use client pairing to connect another device. A guest share

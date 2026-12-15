@@ -170,8 +170,8 @@ it("seeds relocated cache entries without allowing writes into shipped resources
   }
 });
 
-it.each(["app"])(
-  "generates %s.asar cache with the consumer engine and falls back after damage",
+it.each(["app", "native"])(
+  "generates %s cache with the consumer engine and falls back after damage",
   async (archive) => {
     const { spawnSync } = await import("node:child_process");
     const helper = new URL("./server-compile-cache.ts", import.meta.url).href;
@@ -194,33 +194,47 @@ it.each(["app"])(
     };
     try {
       const producer = NodePath.join(root, "producer", "resources");
-      const consumer = NodePath.join(root, "relocated", "resources");
-      const relative = `${archive}.asar/apps/server/dist/binCli-fixture.mjs`;
+      const native = archive === "native";
+      const consumer = NodePath.join(root, "relocated", "Contents", "Resources");
+      const relative = native
+        ? "server/binServeFastPath-fixture.mjs"
+        : "app.asar/apps/server/dist/binCli-fixture.mjs";
+      const entry = NodePath.join(consumer, native ? "server/bin.mjs" : relative);
       NodeFS.mkdirSync(NodePath.dirname(NodePath.join(producer, relative)), { recursive: true });
       NodeFS.writeFileSync(
         NodePath.join(producer, relative),
         "export const answer = 42; export const loadServer = () => import('./server-fixture.mjs');",
       );
+      if (native) {
+        for (const name of ["serverStartup", "desktopAuthStartup"]) {
+          NodeFS.writeFileSync(
+            NodePath.join(producer, "server", `${name}-fixture.mjs`),
+            "export {};",
+          );
+        }
+      }
       NodeFS.writeFileSync(
-        NodePath.join(producer, `${archive}.asar/apps/server/dist/server-fixture.mjs`),
+        NodePath.join(producer, NodePath.dirname(relative), "server-fixture.mjs"),
         "export const answer = 43;",
       );
       run(
-        `import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(producer)});`,
+        `import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(producer)}, ${native});`,
       );
       NodeFS.cpSync(producer, consumer, { recursive: true });
       const consume = (home: string, appImage = false) =>
         run(
-          `if (${appImage}) process.env.APPIMAGE = "fixture"; import {enablePreparedServerCache} from ${JSON.stringify(helper)}; import {pathToFileURL} from 'node:url'; if(!enablePreparedServerCache(${JSON.stringify(NodePath.join(consumer, relative))},${JSON.stringify(NodePath.join(root, home))})) throw Error('cache disabled'); const m = await import(pathToFileURL(${JSON.stringify(NodePath.join(consumer, relative))}).href); if(m.answer!==42 || (await m.loadServer()).answer!==43) throw Error('source fallback failed');`,
+          `if (${appImage}) process.env.APPIMAGE = "fixture"; import {enablePreparedServerCache} from ${JSON.stringify(helper)}; import {pathToFileURL} from 'node:url'; if(!enablePreparedServerCache(${JSON.stringify(entry)},${JSON.stringify(NodePath.join(root, home))})) throw Error('cache disabled'); const m = await import(pathToFileURL(${JSON.stringify(NodePath.join(consumer, relative))}).href); if(m.answer!==42 || (await m.loadServer()).answer!==43) throw Error('source fallback failed');`,
         );
       const prepared = NodePath.join(consumer, "server-compile-cache");
       NodeFS.chmodSync(prepared, 0o555);
       try {
         const first = consume("first-user");
-        expect(first).toMatch(/binCli-fixture\.mjs was accepted/);
+        expect(first).toContain(`${NodePath.basename(relative)} was accepted`);
         expect(first).toMatch(/server-fixture\.mjs was accepted/);
-        expect(consume("appimage-user", true)).toContain("was accepted");
-        expect(NodeFS.readdirSync(NodePath.join(root, "appimage-user", "server"))).toEqual([]);
+        if (!native) {
+          expect(consume("appimage-user", true)).toContain("was accepted");
+          expect(NodeFS.readdirSync(NodePath.join(root, "appimage-user", "server"))).toEqual([]);
+        }
       } finally {
         NodeFS.chmodSync(prepared, 0o755);
       }

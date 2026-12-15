@@ -289,6 +289,7 @@ function LinkRequestDialog(props: {
     setBusy(true);
     setError(null);
     const input = await prepareAnswer();
+    setPairingCode("");
     const result =
       input === null ? null : await answer({ environmentId: props.environmentId, input });
     inFlight.current = false;
@@ -414,7 +415,8 @@ function LinkRequestDialog(props: {
                           onChange={(event) => setPairingCode(event.target.value)}
                           placeholder={gt`Paste the code`}
                           disabled={busy}
-                          autoComplete="one-time-code"
+                          type="password"
+                          autoComplete="off"
                           nativeInput
                           spellCheck={false}
                         />

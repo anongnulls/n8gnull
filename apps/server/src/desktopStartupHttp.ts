@@ -40,13 +40,17 @@ export const layerDesktopReadinessProofRoute = HttpRouter.add(
   }),
 );
 
-// Only desktop bootstrap calls can complete before command readiness. Keep WebSockets,
+// Desktop bootstrap and public discovery can complete before command readiness. Keep WebSockets,
 // any upgrade, and every workspace or administrative route behind the command gate.
 export function isDesktopStartupRequest(
   request: Pick<HttpServerRequest.HttpServerRequest, "method" | "url" | "headers">,
+  backendAvailable = false,
 ) {
   if (request.headers.upgrade) return false;
   const path = request.url.split("?", 1)[0];
+  // Keep discovery available while the main router finishes command recovery.
+  if (request.method === "GET" && path === "/.well-known/t3/environment") return true;
+  if (backendAvailable) return false;
   return (
     (request.method === "POST" && path === "/oauth/token") ||
     (request.method === "GET" &&

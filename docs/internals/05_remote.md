@@ -1,7 +1,7 @@
 # Remote environments
 
 A **route** tells a client how to reach a server. A **session** determines what the client
-can do there. A **peer link** lets one server act on another on behalf of an agent. Start with
+can do there. Server-to-server peer links are disabled. Start with
 [environment authentication](./04_environment-auth.md) for permissions and revocation.
 
 ## Choosing a route
@@ -37,22 +37,12 @@ repository still has its own environment, grants and threads.
 
 ## Peer links
 
-A [peer link](../../apps/server/src/peer/PeerLinks.ts) lets one environment's agents use the
-target's MCP endpoint. The receiving environment grants access and controls renewal and
-revocation. Linking A to B allows requests in that direction. Adding an address for B to the
-client's own catalog is a separate action.
+[Peer links](../../apps/server/src/peer/PeerLinks.ts) are disabled in this build. You can
+still pair a client with a server and use an approved local MCP client.
 
-- [Forwarding](../../apps/server/src/peer/PeerForwarding.ts) carries the caller's mode limits
-  to the target, which applies them alongside the link's grant. Callers share a link session,
-  so forwarded requests use caller-specific namespaces for idempotency keys.
-- [Thread origin rules](../../apps/server/src/mcp/linkOrigin.ts) associate linked threads and
-  derived work with their originating link. Below full access, a link can change only its own
-  threads. Project changes, settings, scheduled tasks and further links have additional
-  restrictions. Worktree requests remain subject to the
-  [command approvals](./04_environment-auth.md#worktree-layout).
-- [PeerThreadRelay](../../apps/server/src/peer/PeerThreadRelay.ts) forwards a read-only thread
-  stream using the normal thread format. This service is for linked environments. The server
-  disables cloud relay operations.
+Run `n8gnull environment list` to see saved link records without contacting their hosts.
+To remove a record and its local credential, run `n8gnull environment unlink <id>`.
+Revoke the old session on the other server separately. Unlinking sends no network request.
 
 ## Pairing from a browser
 

@@ -33,6 +33,7 @@ import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { HttpServerRequest } from "effect/http";
 
+import { LegacyPeerCredentials, LINKED_ENVIRONMENTS_OFF } from "../peer/peerProtocol.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
@@ -267,7 +268,9 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const digester = yield* Digest.Digest;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
-  const linksDisabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
+  const linksDisabled = (yield* LegacyPeerCredentials)
+    ? managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments")
+    : LINKED_ENVIRONMENTS_OFF;
   const signer = yield* PayloadSigner.fromSecret(
     yield* secretStore.getOrCreateRandom(SIGNING_SECRET_NAME, 32).pipe(Effect.orDie),
   );
@@ -294,6 +297,7 @@ const make = Effect.gen(function* () {
     if (Option.isNone(json)) return undefined;
     return Option.getOrUndefined(
       decodeClientIdPayload(json.value).pipe(
+        Option.filter((payload) => payload.p !== 1 || linksDisabled === undefined),
         Option.map((payload) => ({
           clientId,
           name: payload.n,

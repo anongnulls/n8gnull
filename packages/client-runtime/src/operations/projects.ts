@@ -10,6 +10,8 @@ import type {
   SourceControlDiscoveryResult,
   SourceControlRepositoryInfo,
 } from "@t3tools/contracts";
+import { repositoryUrlFromPagePath } from "@t3tools/source-control-core/shared/definition";
+import { parseUrl } from "@t3tools/shared/url";
 import { FilesystemBrowseError, SourceControlProviderKind } from "@t3tools/contracts";
 import {
   cloneUrlProtocol,
@@ -184,10 +186,30 @@ export function githubIncompleteOwnerRepositoryMessage(
   return resolve(msg("Enter the full owner/repository name."));
 }
 
+// Parse explicit browser links locally, without registering a host or choosing one for a path.
+function localRepositoryPage(value: string): string | null {
+  const url = parseUrl(value);
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return null;
+  switch (url.hostname) {
+    case "github.com":
+    case "git.cafe":
+    case "staging.git.cafe":
+      return repositoryUrlFromPagePath(url, /^\/([^/]+\/[^/]+)\/(?:tree|blob)\/[^/]/u);
+    case "bitbucket.org":
+      return repositoryUrlFromPagePath(url, /^\/([^/]+\/[^/]+)\/src\/[^/]/u);
+    default:
+      // GitLab's /-/ marker also appears on self-hosted instances. Keep explicit clone URLs.
+      if (url.pathname.replace(/\/$/u, "").endsWith(".git")) return null;
+      return repositoryUrlFromPagePath(url, /^\/([^/]+(?:\/[^/]+)+)\/-\/(?:tree|blob)\/[^/]/u);
+  }
+}
+
 export function normalizePastedCloneUrl(input: string): string {
   const trimmed = input.trim();
   if (REPOSITORY_SHORTHAND.test(trimmed)) return defaultHostCloneUrl(trimmed) ?? trimmed;
-  return sourceControlClients.repositoryUrlFromPage(trimmed) ?? trimmed;
+  return (
+    sourceControlClients.repositoryUrlFromPage(trimmed) ?? localRepositoryPage(trimmed) ?? trimmed
+  );
 }
 
 export function getDefaultCloneUrl(
@@ -231,7 +253,7 @@ export function sortAddProjectProviderSources(
 
 const READY: AddProjectRemoteSourceReadinessEntry = { ready: true, hint: null };
 const UNAVAILABLE_HINT = msg(
-  "Provider status unavailable. Open Source Control settings and rescan.",
+  "Provider status unavailable. Check that the provider CLI is installed on the selected computer.",
 );
 
 export function buildAddProjectRemoteSourceReadiness(
@@ -246,16 +268,23 @@ export function buildAddProjectRemoteSourceReadiness(
     const provider = providerByKind.get(source);
     if (!provider) return { ready: false, hint: resolve(UNAVAILABLE_HINT) };
     if (provider.status !== "available") {
-      return { ready: false, hint: sourceControlInstallHintText(provider.installHint, resolve) };
+      return {
+        ready: false,
+        hint: /settings/i.test(provider.installHint)
+          ? resolve(msg("Configure the provider on the selected computer before retrying."))
+          : sourceControlInstallHintText(provider.installHint, resolve),
+      };
     }
     if (provider.auth.status === "unauthenticated") {
+      const detail = Option.getOrNull(provider.auth.detail);
       return {
         ready: false,
         hint:
-          Option.getOrNull(provider.auth.detail) ??
-          resolve(
-            msg`${{ provider: provider.label }} is not authenticated. Open Source Control settings for setup guidance.`,
-          ),
+          detail && !/settings/i.test(detail)
+            ? detail
+            : resolve(
+                msg`${{ provider: provider.label }} is not authenticated. Sign in with its CLI on the selected computer.`,
+              ),
       };
     }
     return READY;

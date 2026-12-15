@@ -227,13 +227,11 @@ const environmentLinkCommand = Command.make("link", {
     Flag.atLeast(0),
   ),
   pairingCode: Flag.String("pairing-code").pipe(
-    Flag.withDescription("A pairing code from the other environment (`n8gnull pair` there)."),
+    Flag.withDescription("Legacy option. Do not supply a pairing code."),
     Flag.optional,
   ),
   from: Flag.String("from").pipe(
-    Flag.withDescription(
-      "Link several environments: a file with one `<url> <pairing-code>` per line, or - for stdin. Environments already linked are left as they are.",
-    ),
+    Flag.withDescription("Read legacy entries from a file or stdin. Linking remains disabled."),
     Flag.optional,
   ),
   access: Flag.Literals("access", AuthMcpClientAccess.literals).pipe(
@@ -243,9 +241,7 @@ const environmentLinkCommand = Command.make("link", {
     Flag.withDefault("approval-required" as const),
   ),
 }).pipe(
-  Command.withDescription(
-    "Link another n8gnull environment, so agents here can work there. It shows up there under Authorized clients in Settings → Sharing & access, where it can be revoked.",
-  ),
+  Command.withDescription("Peer linking is disabled. Do not supply credentials."),
   Command.withHandler((flags) =>
     Effect.gen(function* () {
       if (Option.isSome(flags.from)) {
@@ -263,7 +259,7 @@ const environmentLinkCommand = Command.make("link", {
       }
       if (Option.isNone(flags.url) || Option.isNone(flags.pairingCode)) {
         return yield* new EnvironmentLinkUsageError({
-          detail: "Give an address and --pairing-code, or --from <file>.",
+          detail: "Peer linking is unavailable in this build.",
         });
       }
       const url = flags.url.value;
@@ -286,7 +282,7 @@ const environmentLinkCommand = Command.make("link", {
 );
 
 const environmentListCommand = Command.make("list", { ...authLocationFlags, json: jsonFlag }).pipe(
-  Command.withDescription("List linked environments and whether each answers now."),
+  Command.withDescription("List locally saved links without contacting any environment."),
   Command.withHandler((flags) =>
     runWithPeerLinks(
       flags,
@@ -308,7 +304,7 @@ const environmentUnlinkCommand = Command.make("unlink", {
   ),
 }).pipe(
   Command.withDescription(
-    "Forget a linked environment here, and end its session there when that environment answers.",
+    "Forget a saved link and delete its local credentials without contacting the environment.",
   ),
   Command.withHandler((flags) =>
     runWithPeerLinks(flags, (links) =>
@@ -319,7 +315,7 @@ const environmentUnlinkCommand = Command.make("unlink", {
             ? `No linked environment ${flags.environmentId}.\n`
             : endedThere
               ? `Forgot ${flags.environmentId} and ended its session there.\n`
-              : `Forgot ${flags.environmentId}. It did not answer, so revoke it in that environment's Sharing & access to end its session there.\n`,
+              : `Forgot ${flags.environmentId}. No remote request was sent. Revoke the session separately on the other environment.\n`,
         );
       }),
     ),
@@ -395,7 +391,7 @@ const environmentNameCommand = Command.make("name", {
 
 export const environmentCommand = Command.make("environment").pipe(
   Command.withDescription(
-    "Name this environment, or link other n8gnull environments so agents here can work there.",
+    "Name this environment, list saved peer links or remove a saved link.",
   ),
   Command.withSubcommands([
     environmentNameCommand,

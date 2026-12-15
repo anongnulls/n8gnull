@@ -31,6 +31,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   descriptorOf,
   layerLinkingEnvironment,
+  linkTo,
   servePeer,
   type ServedPeer,
 } from "./PeerLinks.testkit.ts";
@@ -145,7 +146,7 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
       });
       // B lists the link under A's name, where it can be revoked.
       expect((yield* linkedSessions(b)).map((session) => session.client.label)).toEqual([
-        "T3 Code · Laptop",
+        "n8gnull · Laptop",
       ]);
       expect(
         (yield* a.links.list).map(({ environmentId, status }) => [environmentId, status]),
@@ -154,8 +155,8 @@ it.effect("links with a pairing code, and the peer holds its agents to the limit
       // The caller's limits narrow the link's access; they never widen it.
       expect(
         yield* probe(a, { runtimeMode: "approval-required", interactionMode: "plan" }),
-      ).toEqual({ caller: "T3 Code · Laptop", modes: "approval-required/plan" });
-      expect(yield* probe(a)).toEqual({ caller: "T3 Code · Laptop", modes: "auto/default" });
+      ).toEqual({ caller: "n8gnull · Laptop", modes: "approval-required/plan" });
+      expect(yield* probe(a)).toEqual({ caller: "n8gnull · Laptop", modes: "auto/default" });
 
       // A refusal keeps the peer's reason.
       const notFound = yield* probe(a, undefined, "refuse").pipe(Effect.flip);
@@ -192,10 +193,10 @@ it.effect("the peer names a linked environment by its current name after it is r
         })).credential,
         access: "auto",
       });
-      expect((yield* probe(a)).caller).toBe("T3 Code · Laptop");
+      expect((yield* probe(a)).caller).toBe("n8gnull · Laptop");
 
       renamable.label = "Desk";
-      expect((yield* probe(a)).caller).toBe("T3 Code · Desk");
+      expect((yield* probe(a)).caller).toBe("n8gnull · Desk");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
@@ -634,6 +635,72 @@ it.effect(
         expect(
           yield* a.links.link({ url: b.url, pairingCode: renewal.credential, access: "auto" }),
         ).toMatchObject({ urls: [b.url] });
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "the local server lists and forgets a legacy link without probing it or reading its token",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveB(box);
+        const legacy = yield* Layer.build(layerLinkingEnvironment(laptop));
+        const prior = Context.get(legacy, PeerLinks.PeerLinks);
+        yield* linkTo(prior, b);
+        expect(yield* Ref.get(b.probes)).toBeGreaterThan(0);
+        expect(yield* b.linkedSessions).toHaveLength(1);
+        yield* Ref.set(b.probes, 0);
+        yield* Ref.set(b.bearers, []);
+        const sql = Context.get(legacy, SqlClient.SqlClient);
+        const store = Context.get(legacy, ServerSecretStore.ServerSecretStore);
+        const [row] = yield* sql<{
+          secret_name: string;
+        }>`SELECT secret_name FROM peer_environment_links`;
+        expect(Option.isSome(yield* store.get(row!.secret_name))).toBe(true);
+        const production = yield* PeerLinks.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ServerSecretStore.ServerSecretStore, {
+              ...store,
+              get: () => Effect.die("unexpected token read"),
+            }),
+          ),
+          Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+          Layer.build,
+        );
+        const links = Context.get(production, PeerLinks.PeerLinks);
+        const input = { url: b.url, pairingCode: "unused", access: "auto" as const };
+        expect(yield* links.enabled).toBe(false);
+        expect(yield* links.link(input).pipe(Effect.flip)).toMatchObject({ reason: "disabled" });
+        expect(yield* links.linkUnlessLinked(input).pipe(Effect.flip)).toMatchObject({
+          reason: "disabled",
+        });
+        expect(yield* links.resolve(box.environmentId).pipe(Effect.flip)).toMatchObject({
+          reason: "disabled",
+        });
+        expect(yield* links.list).toMatchObject([
+          {
+            environmentId: box.environmentId,
+            urls: [],
+            status: "unreachable",
+            lastError: PeerLinks.LINKED_ENVIRONMENTS_OFF,
+          },
+        ]);
+        expect(yield* links.names).toEqual([]);
+        expect(Option.isNone(yield* links.get(box.environmentId))).toBe(true);
+        expect(yield* links.unlink(box.environmentId)).toEqual({
+          removed: true,
+          endedThere: false,
+        });
+        expect(yield* links.unlink(box.environmentId)).toEqual({
+          removed: false,
+          endedThere: false,
+        });
+        expect(yield* links.list).toEqual([]);
+        expect(Option.isNone(yield* store.get(row!.secret_name))).toBe(true);
+        expect(yield* Ref.get(b.probes)).toBe(0);
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+        expect(yield* b.linkedSessions).toHaveLength(1);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

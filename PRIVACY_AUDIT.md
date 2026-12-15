@@ -32,6 +32,10 @@ The [Node guard](packages/shared/src/security/egressFirewall.ts) restricts cover
 
 `ERR_N8GNULL_EGRESS_BLOCKED` indicates a rejected request. A rejection still means a request was attempted. Application checks cover selected APIs. Native code, subprocesses and services reached through a local proxy can make their own connections. A local model can also invoke a network tool. Use a separate OS account or virtual machine when a task needs stronger isolation.
 
+### Saved peer links
+
+Peer linking is unavailable in n8gnull. The server rejects peer registration, peer pairing and saved peer sessions. Ordinary authorized local MCP clients can still connect. Run `n8gnull environment list` to inspect old link labels and IDs without contacting their hosts. Run `n8gnull environment unlink <environment-id>` to delete the local record and its stored credential. Revoke any remote session separately on the other machine.
+
 ### Codex account selection
 
 The server rejects legacy managed Codex tasks because their account helper is unavailable. A saved profile can still appear in the account list. To use the native client, select **Use existing CLI** in the Codex provider settings if your policy allows it. Review the provider home and the signed-in account before sending a task. Switching profiles can change which conversations and local settings are available. Live task and resume checks remain open.

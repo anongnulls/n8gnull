@@ -45,7 +45,9 @@ export function seedPreparedCache(prepared: string, active: string, runtime: str
         typeof entry?.module !== "string" ||
         typeof entry?.file !== "string" ||
         !/^[a-f0-9]{8}$/.test(entry.file) ||
-        !/^(app|server)\.asar(?:\.unpacked)?\/apps\/server\/dist\/[^/\\]+\.mjs$/.test(entry.module)
+        !/^(?:(?:app|server)\.asar(?:\.unpacked)?\/apps\/server\/dist|server)\/[^/\\]+\.mjs$/.test(
+          entry.module,
+        )
       )
         return false;
       const source = NodePath.join(prepared, entry.file);
@@ -69,8 +71,13 @@ export function seedPreparedCache(prepared: string, active: string, runtime: str
 export function enablePreparedServerCache(entry: string, cacheRoot: string): boolean {
   try {
     const archive = entry.match(/^(.*[\\/](?:app|server)\.asar(?:\.unpacked)?)[\\/]/)?.[1];
-    if (!archive) return false;
-    const resources = NodeFS.realpathSync(NodePath.dirname(archive));
+    const native = /[\\/]Contents[\\/]Resources[\\/]server[\\/]bin\.mjs$/.test(entry);
+    if (!archive && !native) return false;
+    const resources = NodeFS.realpathSync(
+      archive && !native
+        ? NodePath.dirname(archive)
+        : NodePath.resolve(NodePath.dirname(entry), ".."),
+    );
     // Keep different installations and builds separate without reading or copying their source files.
     const prepared = NodePath.join(resources, "server-compile-cache");
     if (process.env.APPIMAGE && !NodeFS.existsSync(NodePath.join(prepared, "manifest.json")))
@@ -141,7 +148,10 @@ export function enablePreparedServerCache(entry: string, cacheRoot: string): boo
   }
 }
 
-export async function generatePreparedServerCache(resourcesInput: string): Promise<void> {
+export async function generatePreparedServerCache(
+  resourcesInput: string,
+  native = false,
+): Promise<void> {
   const resources = NodeFS.realpathSync(resourcesInput);
   const prepared = NodePath.join(resources, "server-compile-cache");
   const archive = NodeFS.existsSync(
@@ -151,21 +161,25 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
     : NodeFS.existsSync(NodePath.join(resources, "server.asar"))
       ? "server.asar"
       : "app.asar";
-  const dist = NodePath.join(resources, archive, "apps/server/dist");
+  const folder = native ? "server" : `${archive}/apps/server/dist`;
+  const dist = NodePath.join(resources, folder);
   NodeFS.mkdirSync(prepared, { recursive: true });
   const result = NodeModule.enableCompileCache({ directory: prepared, portable: true });
   if (result.status !== NodeModule.constants.compileCacheStatus.ENABLED)
     throw new Error("Cannot enable release compile cache");
   const files = NodeFS.readdirSync(dist);
-  const cli = files.find((file) => /^binCli-.*\.mjs$/.test(file));
-  if (!cli) throw new Error("Missing bundled server CLI");
-  const servers = files.filter((file) => /^server-.*\.mjs$/.test(file));
-  if (servers.length > 1) throw new Error("Ambiguous bundled server entry");
-  const server = servers[0];
-  if (!server) throw new Error("Missing bundled server entry");
-  await import(NodeURL.pathToFileURL(NodePath.join(dist, cli)).href);
-  // The CLI loads the server dynamically; importing its declarative layers does not launch them.
-  await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
+  // These entry points import declarative layers without launching the server.
+  const prefixes = native
+    ? ["binServeFastPath", "serverStartup", "desktopAuthStartup", "server"]
+    : ["binCli", "server"];
+  const modules = prefixes.map((prefix) => {
+    const matches = files.filter((file) => file.startsWith(`${prefix}-`) && file.endsWith(".mjs"));
+    if (matches.length !== 1) throw new Error(`Expected one bundled ${prefix} entry`);
+    return matches[0]!;
+  });
+  for (const file of modules) {
+    await import(NodeURL.pathToFileURL(NodePath.join(dist, file)).href);
+  }
   NodeModule.flushCompileCache();
   const active = NodeModule.getCompileCacheDir()!;
   const entries = files
@@ -174,9 +188,9 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
       const key = cacheKey(active, NodePath.join(dist, file));
       if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
       NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
-      return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
+      return [{ module: `${folder}/${file}`, file: key }];
     });
-  if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
+  if (!modules.every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
     throw new Error("Packaged engine cache key format is unsupported");
   NodeFS.writeFileSync(
     NodePath.join(prepared, "manifest.json"),

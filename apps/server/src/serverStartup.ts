@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Own the listener and the desktop readiness channel.
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
@@ -123,8 +124,7 @@ export const runServer = Layer.launch(
       let exchange: Deferred.Deferred<void> | undefined;
       const route = Effect.gen(function* () {
         const request = yield* HttpServerRequest.HttpServerRequest;
-        const early =
-          desktop && isDesktopStartupRequest(request) && !(yield* Deferred.isDone(backend));
+        const early = desktop && isDesktopStartupRequest(request, yield* Deferred.isDone(backend));
         if (!early) return yield* yield* Deferred.await(backend);
         if (request.method !== "POST" || exchange) return yield* yield* Deferred.await(auth);
         const finished = yield* Deferred.make<void>();
@@ -149,7 +149,11 @@ export const runServer = Layer.launch(
             Effect.gen(function* () {
               // The import occupies the event loop. Let an in-flight desktop token
               // exchange finish first, with a bound even if its client stalls.
-              if (exchange) yield* Deferred.await(exchange).pipe(Effect.timeoutOption("30 millis"));
+              if (exchange) {
+                yield* Deferred.await(exchange).pipe(Effect.timeoutOption("30 millis"));
+                // Allow the token response to flush before evaluating the backend graph.
+                yield* Effect.promise(() => NodeTimersPromises.setImmediate());
+              }
               const { layerBackend } = yield* Effect.promise(() => import("./server.ts"));
               return layerBackend(ownership, backend);
             }),

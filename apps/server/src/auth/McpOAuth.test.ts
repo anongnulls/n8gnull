@@ -89,7 +89,8 @@ const makeLayerRoutes = (
   );
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-const ORIGIN = "https://box.example.ts.net";
+// A forwarded scheme is untrusted. The test server receives a direct HTTP request.
+const ORIGIN = "http://box.example.ts.net";
 const REDIRECT = "http://localhost/callback";
 const verifier = "a".repeat(43) + "-verifier-for-tests";
 const challenge = "DeB41nTVkPwpbbYecrnqtVq7VXLezustdHAK4SWt13c";
@@ -731,47 +732,60 @@ it.live("an app approval code approves only an app sign-in, at its own level", (
   ),
 );
 
-it.effect(
-  "sends an app sign-in on the linked tunnel to the hosted app, and a link to its own page",
-  () =>
-    Effect.gen(function* () {
-      const handoff = (tunnelHostname: string, peerLink = false) =>
-        withRoutes(
-          (handler) =>
-            Effect.gen(function* () {
-              const registered = yield* handler(
-                at("/oauth/mcp/register", {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: encodeJson({
-                    client_name: "Agent",
-                    redirect_uris: [REDIRECT],
-                    token_endpoint_auth_method: "none",
-                    ...(peerLink ? { software_id: MCP_PEER_LINK_SOFTWARE_ID } : {}),
-                  }),
+it.effect("handles ordinary app sign-in and refuses peer registration on the same tunnel", () =>
+  Effect.gen(function* () {
+    const handoff = (tunnelHostname: string) =>
+      withRoutes(
+        (handler) =>
+          Effect.gen(function* () {
+            const registered = yield* handler(
+              at("/oauth/mcp/register", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: encodeJson({
+                  client_name: "Agent",
+                  redirect_uris: [REDIRECT],
+                  token_endpoint_auth_method: "none",
                 }),
-              ).pipe(Effect.flatMap(json<{ client_id: string }>));
-              const query = new URLSearchParams(
-                authorizeParams(registered.client_id, "http://localhost:51234/callback"),
-              );
-              const response = yield* handler(at(`/oauth/mcp/authorize?${query}`));
-              return { location: response.headers.get("location")!, query: query.toString() };
+              }),
+            ).pipe(Effect.flatMap(json<{ client_id: string }>));
+            const query = new URLSearchParams(
+              authorizeParams(registered.client_id, "http://localhost:51234/callback"),
+            );
+            const response = yield* handler(at(`/oauth/mcp/authorize?${query}`));
+            return { location: response.headers.get("location")!, query: query.toString() };
+          }),
+        { ...notLinked, linked: true, cloudUserId: "user_1", tunnelHostname },
+      );
+
+    const onTunnel = yield* handoff("box.example.ts.net");
+    expect(onTunnel.location).toBe(`/connect-agent?${onTunnel.query}`);
+
+    const elsewhere = yield* handoff("other.t3coderelay.com");
+    expect(elsewhere.location).toBe(`/connect-agent?${elsewhere.query}`);
+    yield* withRoutes(
+      (handler) =>
+        Effect.gen(function* () {
+          const response = yield* handler(
+            at("/oauth/mcp/register", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: encodeJson({
+                client_name: "Legacy peer",
+                redirect_uris: [REDIRECT],
+                token_endpoint_auth_method: "none",
+                software_id: MCP_PEER_LINK_SOFTWARE_ID,
+              }),
             }),
-          { ...notLinked, linked: true, cloudUserId: "user_1", tunnelHostname },
-        );
-
-      const onTunnel = yield* handoff("box.example.ts.net");
-      const hosted = new URL(onTunnel.location);
-      expect(`${hosted.origin}${hosted.pathname}`).toBe("https://app.t3.codes/approve-agent");
-      expect(hosted.searchParams.get("environment")).toEqual(expect.any(String));
-      hosted.searchParams.delete("environment");
-      expect(hosted.searchParams.toString()).toBe(onTunnel.query);
-
-      const elsewhere = yield* handoff("other.t3coderelay.com");
-      expect(elsewhere.location).toBe(`/connect-agent?${elsewhere.query}`);
-      const peerLink = yield* handoff("box.example.ts.net", true);
-      expect(peerLink.location).toBe(`/connect-agent?${peerLink.query}`);
-    }),
+          );
+          expect(response.status).toBe(400);
+          expect(yield* json<{ error: string }>(response)).toMatchObject({
+            error: "invalid_client_metadata",
+          });
+        }),
+      { ...notLinked, linked: true, cloudUserId: "user_1", tunnelHostname: "box.example.ts.net" },
+    );
+  }),
 );
 
 it.live("one-click approves only access the browser session holds the scopes for", () =>

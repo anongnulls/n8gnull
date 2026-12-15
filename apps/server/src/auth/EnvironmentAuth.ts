@@ -42,6 +42,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
+import { LegacyPeerCredentials, LINKED_ENVIRONMENTS_OFF } from "../peer/peerProtocol.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
@@ -849,6 +850,7 @@ function isBrowserOriginAllowed(
 
 /** @public */
 export const make = Effect.gen(function* () {
+  const legacyPeer = yield* LegacyPeerCredentials;
   const policy = yield* EnvironmentAuthPolicy.EnvironmentAuthPolicy;
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
@@ -1460,25 +1462,32 @@ export const make = Effect.gen(function* () {
     input,
     proofKeyThumbprint,
   ) =>
-    createPairingLink({
-      ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
-      scopes: input?.access
-        ? mcpClientScopes(input.access)
-        : (input?.scopes ?? AuthStandardClientScopes),
-      subject:
-        input?.purpose === "peer-link" && input.access
-          ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
-          : "one-time-token",
-      ...(input?.label ? { label: input.label } : {}),
-      ...(input?.access && input.purpose !== "peer-link" ? { mcpApproval: input.access } : {}),
-    }).pipe(
-      Effect.map((issued) => ({
-        ...toPairingCredential(issued),
-        ...(input?.access ? { access: input.access } : {}),
-        ...(input?.access && input.purpose === "peer-link" ? { purpose: input.purpose } : {}),
-      })),
-      Effect.withSpan("EnvironmentAuth.issuePairingCredential"),
-    );
+    !legacyPeer && input?.purpose === "peer-link"
+      ? Effect.fail(
+          new ManagedLimits.ManagedPolicyRefusedError({
+            organization: "This build",
+            action: "peer pairing",
+          }),
+        )
+      : createPairingLink({
+          ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
+          scopes: input?.access
+            ? mcpClientScopes(input.access)
+            : (input?.scopes ?? AuthStandardClientScopes),
+          subject:
+            input?.purpose === "peer-link" && input.access
+              ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
+              : "one-time-token",
+          ...(input?.label ? { label: input.label } : {}),
+          ...(input?.access && input.purpose !== "peer-link" ? { mcpApproval: input.access } : {}),
+        }).pipe(
+          Effect.map((issued) => ({
+            ...toPairingCredential(issued),
+            ...(input?.access ? { access: input.access } : {}),
+            ...(input?.access && input.purpose === "peer-link" ? { purpose: input.purpose } : {}),
+          })),
+          Effect.withSpan("EnvironmentAuth.issuePairingCredential"),
+        );
 
   const issueStartupPairingCredential: EnvironmentAuth["Service"]["issueStartupPairingCredential"] =
     () => {
@@ -1700,6 +1709,10 @@ export const make = Effect.gen(function* () {
       mapSessionVerificationErrors,
       Effect.flatMap(
         Effect.fnUntraced(function* (session) {
+          if (session.peerLink && !legacyPeer)
+            return yield* new ServerAuthInvalidCredentialError({
+              diagnostic: LINKED_ENVIRONMENTS_OFF,
+            });
           if (session.subject !== MCP_CLIENT_SUBJECT || session.method !== "bearer-access-token") {
             return yield* new ServerAuthInvalidCredentialError({
               diagnostic: "Only MCP client sessions are accepted here.",
@@ -1743,6 +1756,10 @@ export const make = Effect.gen(function* () {
   });
 
   const issueMcpClientSession: EnvironmentAuth["Service"]["issueMcpClientSession"] = (input) => {
+    if (input.peerLink && !legacyPeer)
+      return Effect.fail(
+        new ServerAuthInvalidCredentialError({ diagnostic: LINKED_ENVIRONMENTS_OFF }),
+      );
     const issue = sessions
       .issue({
         subject: MCP_CLIENT_SUBJECT,
@@ -1773,25 +1790,27 @@ export const make = Effect.gen(function* () {
     access,
     peerLink = false,
   ) =>
-    resolveBootstrapGrant(code.trim(), {
-      requiredScopes: mcpClientScopes(access),
-      allowedSubject: `${peerLink ? PEER_LINK_PAIRING_SUBJECT_PREFIX : MCP_APPROVAL_SUBJECT_PREFIX}${access}`,
-    }).pipe(
-      Effect.catchTags({
-        ServerAuthInvalidCredentialError: () =>
-          Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" })),
-        ServerAuthConnectApprovalPendingError: () =>
-          Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" })),
-        ServerAuthScopeNotGrantedError: () =>
-          Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "insufficient_scope" })),
-      }),
-      Effect.flatMap((grant) =>
-        grant.method !== "one-time-token" && grant.method !== "reusable-dev-token"
-          ? Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "not_a_pairing_code" }))
-          : Effect.succeed(mcpApprovalLevel(grant.subject) ?? access),
-      ),
-      Effect.withSpan("EnvironmentAuth.consumeMcpApprovalCode"),
-    );
+    peerLink && !legacyPeer
+      ? Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" }))
+      : resolveBootstrapGrant(code.trim(), {
+          requiredScopes: mcpClientScopes(access),
+          allowedSubject: `${peerLink ? PEER_LINK_PAIRING_SUBJECT_PREFIX : MCP_APPROVAL_SUBJECT_PREFIX}${access}`,
+        }).pipe(
+          Effect.catchTags({
+            ServerAuthInvalidCredentialError: () =>
+              Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" })),
+            ServerAuthConnectApprovalPendingError: () =>
+              Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "unknown_or_used" })),
+            ServerAuthScopeNotGrantedError: () =>
+              Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "insufficient_scope" })),
+          }),
+          Effect.flatMap((grant) =>
+            grant.method !== "one-time-token" && grant.method !== "reusable-dev-token"
+              ? Effect.fail(new ServerAuthMcpApprovalCodeError({ reason: "not_a_pairing_code" }))
+              : Effect.succeed(mcpApprovalLevel(grant.subject) ?? access),
+          ),
+          Effect.withSpan("EnvironmentAuth.consumeMcpApprovalCode"),
+        );
 
   yield* revokePairedClientsThePolicyDisallows(managedPolicy, {
     sessions,

@@ -213,6 +213,7 @@ export function McpConsent({
           : resolveApprovalDecision({ code: pairingCode, access, details });
     if (decision === null) return;
     setPending(choice);
+    setPairingCode("");
     setErrorMessage("");
     const answer = await transport.decide(authorization, decision);
     if (answer.kind === "redirect" && followRedirect(answer.url)) return;
@@ -341,7 +342,8 @@ export function McpConsent({
             <Input
               id="connect-agent-pairing-code"
               autoCapitalize="none"
-              autoComplete="one-time-code"
+              type="password"
+              autoComplete="off"
               autoCorrect="off"
               disabled={pending !== null}
               nativeInput

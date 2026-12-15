@@ -250,6 +250,7 @@ export function AddEnvironmentDialog({
       return;
     }
 
+    setSavedBackendPairingCode("");
     const expected = routeTarget ?? prefill;
     const result = await connectPairing({
       ...remotePairingInput,
@@ -442,6 +443,10 @@ export function AddEnvironmentDialog({
             <T>Pairing code</T>
           </span>
           <Input
+            type="password"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="none"
             value={savedBackendPairingCode}
             onChange={(event) => setSavedBackendPairingCode(event.target.value)}
             placeholder={gt`PAIRCODE`}

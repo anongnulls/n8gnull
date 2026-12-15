@@ -21,6 +21,10 @@ static void strip_untrusted_env(void) {
   static const char *const kBlocked[] = {
       "ELECTRON_RUN_AS_NODE",
       "NODE_OPTIONS",
+      /* Enable the private profile cache only after the packaged entry is running. */
+      "NODE_COMPILE_CACHE",
+      "NODE_COMPILE_CACHE_PORTABLE",
+      "NODE_COMPILE_CACHE_READONLY",
       "NODE_INSPECT",
       "NODE_INSPECT_BRK",
       "NODE_DEBUG",

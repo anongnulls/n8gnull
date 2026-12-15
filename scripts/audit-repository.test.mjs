@@ -158,6 +158,13 @@ NodeTest.test("explicit actions match a complete quoted URL and the owning file"
   NodeAssert.equal(maskActions(code, "src/other.ts", actions), code);
   const extra = JSON.stringify(url + "/other");
   NodeAssert.equal(maskActions(extra, "src/usage.ts", actions), extra);
+  const quota = [{ path: "apps/server/src/usage/cliproxyApi.ts", url }];
+  const compiled = "dist/cliproxyApi-AB_cd-13.mjs";
+  NodeAssert.equal(maskActions(code, compiled, quota, true), '""');
+  NodeAssert.equal(maskActions(extra, compiled, quota, true), extra);
+  NodeAssert.equal(maskActions(code, compiled, actions, true), code);
+  NodeAssert.equal(maskActions(code, "dist/runtimeLayer-AB_cd-13.mjs", quota, true), code);
+  NodeAssert.equal(maskActions(code, "server-compile-cache/abcd1234", quota, true), code);
 });
 
 

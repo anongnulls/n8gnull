@@ -18,8 +18,8 @@ import * as Scope from "effect/Scope";
 import * as Types from "effect/Types";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import * as CodexClient from "effect-codex-app-server/client";
-import * as CodexSchema from "effect-codex-app-server/schema";
+import type * as CodexClient from "effect-codex-app-server/client";
+import type * as CodexSchema from "effect-codex-app-server/schema";
 import * as CodexErrors from "effect-codex-app-server/errors";
 
 import type {
@@ -678,6 +678,7 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   readonly accountOnly?: boolean | undefined;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const clientModule = yield* Effect.promise(() => import("./CodexProtocol.ts"));
   const environment = yield* codexProcessEnvironment(
     input.accountOnly ? { ...input, offlineGitGuard: true } : input,
   );
@@ -706,8 +707,8 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
           }),
       ),
     );
-  const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
-  const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+  const clientContext = yield* Layer.build(clientModule.layerChildProcess(child));
+  const client = yield* Effect.service(clientModule.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
   );
   const initialize = yield* client.request("initialize", buildCodexInitializeParams());

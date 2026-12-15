@@ -161,6 +161,7 @@ import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as Observability from "./observability/Observability.ts";
 import * as HeapSnapshot from "./observability/HeapSnapshot.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
+import * as MetadataHttp from "./environment/metadataHttp.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as DirectEndpoints from "./environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
@@ -785,27 +786,28 @@ const disabledCloudRoute = () =>
 const layerDisabledConnectHttp = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "connect",
-  Effect.fnUntraced(function* (handlers) {
-    return handlers
-      .handle("linkProof", disabledCloudRoute)
-      .handle("relayConfig", disabledCloudRoute)
-      .handle("linkState", () =>
-        Effect.succeed({
-          linked: false,
-          cloudUserId: null,
-          relayUrl: null,
-          relayIssuer: null,
-          publishAgentActivity: false,
-          linkableHere: false,
-        }),
-      )
-      .handle("checkReachability", disabledCloudRoute)
-      .handle("unlink", disabledCloudRoute)
-      .handle("preferences", disabledCloudRoute)
-      .handle("liveActivityPreference", disabledCloudRoute)
-      .handle("health", disabledCloudRoute)
-      .handle("t3MintCredential", disabledCloudRoute);
-  }),
+  (handlers) =>
+    Effect.succeed(
+      handlers
+        .handle("linkProof", disabledCloudRoute)
+        .handle("relayConfig", disabledCloudRoute)
+        .handle("linkState", () =>
+          Effect.succeed({
+            linked: false,
+            cloudUserId: null,
+            relayUrl: null,
+            relayIssuer: null,
+            publishAgentActivity: false,
+            linkableHere: false,
+          }),
+        )
+        .handle("checkReachability", disabledCloudRoute)
+        .handle("unlink", disabledCloudRoute)
+        .handle("preferences", disabledCloudRoute)
+        .handle("liveActivityPreference", disabledCloudRoute)
+        .handle("health", disabledCloudRoute)
+        .handle("t3MintCredential", disabledCloudRoute),
+    ),
 );
 
 const layerMakeRoutes = Layer.mergeAll(
@@ -819,7 +821,7 @@ const layerMakeRoutes = Layer.mergeAll(
       Layer.provide(PullRequestHttp.layer),
       Layer.provide(ProjectHttp.layer),
       Layer.provide(speechHttpApiLayer),
-      Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
+      Layer.provide(MetadataHttp.layer),
       Layer.provide(WebhookRoute.layer.pipe(Layer.provide(RelayDeliveryProof.layer))),
       Layer.provide(AuthHttp.layerAuthenticatedAuth),
       Layer.provide(ServerHttp.layerApiBodyLimit),

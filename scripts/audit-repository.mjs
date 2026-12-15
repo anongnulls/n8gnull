@@ -600,7 +600,8 @@ export function maskActions(source, rel, actions, compiled = false) {
     if (compiled) {
       // The bundler folds the two install URL constants into template literals.
       const installer = owner.endsWith("/antigravityCliRelease.ts");
-      const chunk = installer ? /\/server-[\w-]+\.mjs$/ : /\/runtimeLayer-[\w-]+\.mjs$/;
+      if (!installer && owner !== "apps/server/src/usage/cliproxyApi.ts") continue;
+      const chunk = installer ? /\/server-[\w-]+\.mjs$/ : /\/cliproxyApi-[\w-]+\.mjs$/;
       if (!chunk.test(rel)) continue;
       if (installer) {
         const suffix = url.endsWith("/manifests") ? /\/\$\{[\w$]+\}\.json\x60/ : /\/\$\{[\w$]+\.version\}-\x60/;

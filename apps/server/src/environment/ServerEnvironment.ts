@@ -5,7 +5,6 @@ import {
   type ExecutionEnvironmentDescriptor,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { MAX_SOCKET_ACK_WINDOW } from "@t3tools/shared/socketFrameParts";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -26,6 +25,7 @@ import * as ServerConfig from "../config.ts";
 import { databaseMigrationHead } from "../persistence/databaseMigrationHead.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { discoveryCapabilities } from "./discovery.ts";
 import { resolveServerEnvironmentLabel } from "./ServerEnvironmentLabel.ts";
 import { detectServerEnvironmentMachineKind } from "./ServerEnvironmentMachine.ts";
 
@@ -226,11 +226,8 @@ export const make = Effect.gen(function* () {
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     ...(databaseMigration === undefined ? {} : { databaseMigration }),
     capabilities: {
-      repositoryIdentity: true,
-      connectionProbe: true,
+      ...discoveryCapabilities,
       attachmentUploads: true,
-      accessTokenRenewal: true,
-      sessionKeyPairing: true,
       questionAttachments: true,
       fileAttachments: { maxUploadBytes: PROVIDER_SEND_TURN_MAX_FILE_BYTES },
       pullRequests: false,
@@ -306,23 +303,12 @@ export const make = Effect.gen(function* () {
       ...(serverSelfUpdate === "boot-service" ? { serverUpdateStaging: true } : {}),
       ...(desktopAppUpdate ? { desktopAppUpdate: true, desktopAppChannelSwitch: true } : {}),
       serverBrowser: false,
-      peerLinks: true,
       threadGroups: true,
-      mcpModeLimitHeader: true,
-      linkFence: true,
-      linkThreadStream: true,
-      linkClientPairing: true,
-      linkPairingForLink: true,
       threadImport: true,
-      runScopedThreadWait: true,
       mcpApprovalCodes: true,
-      peerLinkPairingCodes: true,
       mcpHostedApproval: true,
-      shellThreadFamilies: true,
-      shellOlderSettled: true,
       htmlPreviewTheme: true,
       agentFeedback: false,
-      wsAckWindow: MAX_SOCKET_ACK_WINDOW,
     },
   };
 

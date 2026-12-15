@@ -2,7 +2,11 @@ import type { RepositoryIdentity, SourceControlProviderError } from "@t3tools/co
 import { parseGitRemoteHost } from "@t3tools/source-control-core/shared/definition";
 import { repositoryPathFromRemoteUrl } from "@t3tools/source-control-core/server/SourceControlProvider";
 import { withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
-import { canonicalRepositoryPath, normalizeGitRemoteUrl } from "@t3tools/shared/git";
+import {
+  canonicalRepositoryPath,
+  normalizeGitRemoteUrl,
+  parseGitRemoteRepository,
+} from "@t3tools/shared/git";
 import { isSshRemoteUrl } from "@t3tools/shared/sourceControl";
 import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
@@ -75,6 +79,21 @@ function parseConfiguredRemoteUrls(config: string): Map<string, string> {
   return urls;
 }
 
+// A local insteadOf mirror has no shared identity. Keep the configured web
+// repository even when forge adapters are disabled. The canonical key drops
+// ports, queries and fragments, so do not infer a match if any could matter.
+function isMirroredWebRemote(configured: string, fetched: string): boolean {
+  if (!isLocalRemoteUrl(fetched) || !/^https?:\/\//iu.test(configured)) return false;
+  const url = URL.parse(configured);
+  return (
+    url !== null &&
+    !url.port &&
+    !url.search &&
+    !url.hash &&
+    parseGitRemoteRepository(configured) !== null
+  );
+}
+
 function parseRemoteFetchUrls(
   stdout: string,
   configuredUrls: ReadonlyMap<string, string>,
@@ -89,8 +108,9 @@ function parseRemoteFetchUrls(
     const configuredUrl = configuredUrls.get(remoteName);
     const remoteUrl =
       configuredUrl !== undefined &&
-      isRecognizedRemote(configuredUrl) &&
-      !(isInsteadOfShorthand(configuredUrl) && isRecognizedRemote(fetchUrl))
+      (isMirroredWebRemote(configuredUrl, fetchUrl) ||
+        (isRecognizedRemote(configuredUrl) &&
+          !(isInsteadOfShorthand(configuredUrl) && isRecognizedRemote(fetchUrl))))
         ? configuredUrl
         : fetchUrl;
     if (

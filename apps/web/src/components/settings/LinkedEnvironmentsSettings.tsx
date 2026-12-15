@@ -445,6 +445,7 @@ export function LinkEnvironmentDialog({
             prefilledAddress && prefill?.saved ? [url, ...alternateUrls] : null,
           );
     const code = through === null ? await resolvePairingCode() : null;
+    setPairingCode("");
     const result =
       through !== null
         ? throughInput === null
@@ -618,11 +619,12 @@ export function LinkEnvironmentDialog({
                   onChange={(event) => setPairingCode(event.target.value)}
                   placeholder={
                     machine === null
-                      ? gt`From Privacy & Security there, or n8gnull auth pairing create`
+                      ? gt`Paste the code from Privacy & Security on the other computer`
                       : gt`Paste the code`
                   }
                   disabled={busy}
-                  autoComplete="one-time-code"
+                  type="password"
+                  autoComplete="off"
                   nativeInput
                   spellCheck={false}
                 />

@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import { Option } from "effect";
+import { EnvironmentId, ProjectId, SourceControlProviderKind } from "@t3tools/contracts";
 
 import {
+  buildAddProjectRemoteSourceReadiness,
+  defaultHostCloneUrl,
   findExistingAddProject,
   getCloneDestinationForPickedFolder,
   getCloneDestinationPath,
@@ -14,13 +17,37 @@ import {
 import type { EnvironmentProject } from "../state/models.ts";
 
 describe("add project shared logic", () => {
-  it("routes owner/repository shorthand to GitHub over HTTPS", () => {
-    expect(normalizePastedCloneUrl("imputnet/helium")).toBe(
-      "https://github.com/imputnet/helium.git",
-    );
-    expect(normalizePastedCloneUrl("  pingdotgg/t3code  ")).toBe(
-      "https://github.com/pingdotgg/t3code.git",
-    );
+  it("explains CLI setup without linking a removed settings page", () => {
+    const github = SourceControlProviderKind.make("github");
+    const gitlab = SourceControlProviderKind.make("gitlab");
+    const readiness = buildAddProjectRemoteSourceReadiness({
+      versionControlSystems: [],
+      sourceControlProviders: [
+        {
+          kind: github,
+          label: "GitHub",
+          status: "available",
+          version: Option.none(),
+          installHint: "Install the GitHub CLI.",
+          detail: Option.none(),
+          auth: {
+            status: "unauthenticated",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.some("Open Source Control settings."),
+          },
+        },
+      ],
+    });
+    expect(readiness(github).hint).toContain("Sign in with its CLI");
+    expect(readiness(gitlab).hint).toContain("provider CLI");
+    expect(readiness("url").ready).toBe(true);
+  });
+
+  it("keeps relative paths local because this fork has no default source host", () => {
+    expect(defaultHostCloneUrl("imputnet/helium")).toBeNull();
+    expect(normalizePastedCloneUrl("imputnet/helium")).toBe("imputnet/helium");
+    expect(normalizePastedCloneUrl("  pingdotgg/t3code  ")).toBe("pingdotgg/t3code");
   });
 
   it("keeps explicit clone URLs and local paths unchanged", () => {
@@ -33,7 +60,10 @@ describe("add project shared logic", () => {
     expect(normalizePastedCloneUrl("group/subgroup/project")).toBe("group/subgroup/project");
     expect(normalizePastedCloneUrl("/srv/git/repo.git")).toBe("/srv/git/repo.git");
     for (const gitlabProject of [
+      "https://github.com.invalid/acme/tools/tree/main",
       "https://gitlab.com/acme/tools/src/branch/worker.git",
+      "ssh://github.com/acme/tools/tree/main",
+      "https://gitlab.example.test/acme/tools/-/tree/worker.git",
       "https://scm.example.test/acme/tools/src/branch/worker.git",
       "https://scm.example.test/acme/tools/src/branch/worker",
       "https://scm.example.test/team/repo/src/branch/main/-/README.md",
@@ -56,6 +86,9 @@ describe("add project shared logic", () => {
       expect(cloneUrl).not.toContain(pageRoute);
       expect(getCloneDirectoryName(cloneUrl)).toBe(repository);
     }
+    expect(
+      normalizePastedCloneUrl("https://github.com:8443/acme/tools/blob/dev/file?raw=1#L8"),
+    ).toBe("https://github.com:8443/acme/tools");
     expect(
       normalizePastedCloneUrl("https://alice:example@bitbucket.org/workspace/repo/src/master/"),
     ).toBe("https://alice:example@bitbucket.org/workspace/repo");

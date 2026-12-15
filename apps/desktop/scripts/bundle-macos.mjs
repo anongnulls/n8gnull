@@ -343,6 +343,52 @@ for (const bin of nestedBins) {
     stdio: "pipe",
   });
 }
+// V8 stores source URLs in bytecode. Generate from an anonymous staging directory
+// under the bundled runtime so developer paths do not enter the signed cache.
+const cacheHome = NodeFS.mkdtempSync("/tmp/n8gnull-cache-");
+try {
+  const dist = NodePath.join(cacheHome, "server");
+  NodeFS.mkdirSync(dist);
+  for (const file of NodeFS.readdirSync(resServerDir)) {
+    if (file.endsWith(".mjs"))
+      NodeFS.copyFileSync(NodePath.join(resServerDir, file), NodePath.join(dist, file));
+  }
+  NodeFS.symlinkSync(
+    NodePath.join(resServerDir, "node_modules"),
+    NodePath.join(dist, "node_modules"),
+  );
+  const generator = NodeURL.pathToFileURL(
+    NodePath.join(repoRoot, "scripts/lib/server-compile-cache.ts"),
+  );
+  NodeChildProcess.execFileSync(
+    NodePath.join(helpersDir, "node"),
+    [
+      "--input-type=module",
+      "-e",
+      "const { generatePreparedServerCache } = await import(process.argv[1]); await generatePreparedServerCache(process.cwd(), true);",
+      generator.href,
+    ],
+    {
+      cwd: cacheHome,
+      env: {
+        HOME: cacheHome,
+        TMPDIR: cacheHome,
+        CFFIXED_USER_HOME: cacheHome,
+        N8GNULL_HOME: cacheHome,
+        N8GNULL_STRICT_EGRESS: "1",
+        PATH: "/usr/bin:/bin",
+      },
+      stdio: "inherit",
+    },
+  );
+  NodeFS.cpSync(
+    NodePath.join(cacheHome, "server-compile-cache"),
+    NodePath.join(resDir, "server-compile-cache"),
+    { recursive: true },
+  );
+} finally {
+  NodeFS.rmSync(cacheHome, { recursive: true, force: true });
+}
 NodeChildProcess.execFileSync("codesign", ["--force", "--deep", "--sign", signIdentity, appDir], {
   stdio: "inherit",
 });

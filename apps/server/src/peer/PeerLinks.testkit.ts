@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as HttpClient from "effect/http/HttpClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
@@ -24,16 +25,20 @@ import * as AuthHttp from "../auth/http.ts";
 import * as McpOAuth from "../auth/McpOAuth.ts";
 import * as McpOAuthHttp from "../auth/mcpOAuthHttp.ts";
 import type * as SqlClient from "effect/sql/SqlClient";
+import * as SessionStore from "../auth/SessionStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CloudLink from "../cloud/CloudLink.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import * as ServerHttp from "../http.ts";
+import * as MetadataHttp from "../environment/metadataHttp.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as PeerHttp from "./http.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
+import * as LegacyPeer from "./LegacyPeer.testkit.ts";
+import * as PeerNameLookup from "./PeerNameLookup.ts";
+import { LegacyPeerCredentials } from "./peerProtocol.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -62,8 +67,9 @@ export const descriptorOf = (
 });
 
 /** An environment's own sessions and pairing links, on a database and secret store of its own. */
-export const layerEnvironmentAuth = (prefix: string) =>
+export const layerEnvironmentAuth = (prefix: string, legacy = true) =>
   EnvironmentAuth.layer.pipe(
+    Layer.provideMerge(legacy ? Layer.succeed(LegacyPeerCredentials, true) : Layer.empty),
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerSettings.layerTest()),
     Layer.provide(Sqlite.layerMemory),
@@ -85,6 +91,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
   tools: Layer.Layer<never, E, R>,
   /** More of its HTTP routes, whose handlers get the same auth and settings. */
   routes: Layer.Layer<never, E2, R2> = Layer.empty,
+  legacy = true,
 ) =>
   Effect.gen(function* () {
     const descriptor = yield* Ref.make(initial);
@@ -97,7 +104,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
       getEnvironmentId: Ref.get(descriptor).pipe(Effect.map((current) => current.environmentId)),
       getDescriptor: Ref.get(descriptor),
     });
-    const authContext = yield* Layer.build(layerEnvironmentAuth("t3-peer-link-peer-"));
+    const authContext = yield* Layer.build(layerEnvironmentAuth("t3-peer-link-peer-", legacy));
     const layerRecordBearers = HttpRouter.middleware(
       (httpEffect) =>
         Effect.gen(function* () {
@@ -138,7 +145,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
           ),
         ),
         Layer.provide(PeerHttp.layer.pipe(Layer.provide(PeerClientPairing.layerIssuer))),
-        Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
+        Layer.provide(MetadataHttp.layerMetadata(Ref.get(descriptor))),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
       McpHttpServer.layerMcpTransport(tools).pipe(
@@ -171,6 +178,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
     return {
       url,
       auth,
+      sessions: Context.get(authContext, SessionStore.SessionStore),
       settings: Context.get(authContext, ServerSettings.ServerSettingsService),
       descriptor,
       bearers,
@@ -193,6 +201,36 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
 
 export type ServedPeer = Effect.Success<ReturnType<typeof servePeer>>;
 
+// Never resolve a synthetic fixture name with the system resolver.
+const loopbackHttp = Layer.effect(
+  HttpClient.HttpClient,
+  Effect.gen(function* () {
+    const client = yield* HttpClient.HttpClient;
+    const resolver = yield* PeerNameLookup.Resolver;
+    const names = resolver && PeerNameLookup.make(resolver, Date.now);
+    return HttpClient.transform(client, (response) =>
+      Effect.gen(function* () {
+        const fetch = yield* FetchHttpClient.Fetch;
+        const localFetch: typeof fetch = async (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          if (url.hostname !== "127.0.0.1") {
+            if (!names) throw new Error("Unconfigured peer fixture");
+            const address = await new Promise<string>((resolve, reject) =>
+              names.lookup(url.hostname, {}, (error, value) =>
+                error ? reject(error) : resolve(typeof value === "string" ? value : ""),
+              ),
+            );
+            if (address !== "127.0.0.1") throw new Error("Peer fixture must use loopback");
+            url.hostname = address;
+          }
+          return fetch(url, { ...init, redirect: "manual" });
+        };
+        return yield* Effect.provideService(response, FetchHttpClient.Fetch, localFetch);
+      }),
+    );
+  }),
+).pipe(Layer.provide(FetchHttpClient.layer));
+
 /**
  * The environment that links: its own database and secret store, reaching
  * peers over plain HTTP. Provide it to anything built on its links.
@@ -207,13 +245,13 @@ export const layerLinkingEnvironment = <E = never>(
   settings = ServerSettings.layerTest(),
 ) =>
   PeerMcpClient.layer.pipe(
-    Layer.provideMerge(PeerLinks.layer),
+    Layer.provideMerge(LegacyPeer.layer),
     Layer.provideMerge(settings),
     Layer.provideMerge(database),
     Layer.provideMerge(secrets),
-    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(loopbackHttp),
     // Peers here are served on 127.0.0.1, so only `localhost` stands for this machine.
-    Layer.provide(Layer.succeed(PeerLinks.LoopbackHost, (host) => host === "localhost")),
+    Layer.provide(Layer.succeed(LegacyPeer.LoopbackHost, (host) => host === "localhost")),
     // Services that act for this environment, such as delegation, name it too.
     Layer.provideMerge(
       Layer.succeed(ServerEnvironment.ServerEnvironment, {

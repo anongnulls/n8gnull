@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 
+import { LegacyPeerCredentials } from "../peer/peerProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -480,7 +481,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         // Renewed links still end 30 days after their last use.
         yield* TestClock.adjust("30 days");
         expect(yield* use(used)).toBe("refused");
-      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" })),
+        Effect.provideService(LegacyPeerCredentials, true),
+      ),
     );
 
     it.effect("preserves pairing grants after rejecting scopes they do not grant", () =>
@@ -608,7 +612,10 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         expect(
           yield* serverAuth.consumeMcpApprovalCode(pairing.credential, "approval-required", true),
         ).toBe("approval-required");
-      }).pipe(Effect.provide(layerEnvironmentAuth())),
+      }).pipe(
+        Effect.provide(layerEnvironmentAuth()),
+        Effect.provideService(LegacyPeerCredentials, true),
+      ),
     );
 
     it.effect("narrows seeded desktop grants to the requested scopes", () =>

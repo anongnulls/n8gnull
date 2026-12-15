@@ -19,6 +19,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
@@ -248,6 +249,51 @@ it.effect("a linked environment from before link pairing is never asked for one"
         ),
       ).toMatchObject({ type: "unsupported", reason: "version" });
       expect(yield* Ref.get(b.bearers)).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("refuses legacy link credentials and accepts ordinary local MCP sessions", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* servePeer(box, Layer.empty, Layer.empty, false);
+      const client = {
+        label: "Local agent",
+        access: "full-access" as const,
+        client: { deviceType: "bot" as const },
+      };
+      const ordinary = yield* b.auth.issueMcpClientSession({ ...client, peerLink: false });
+      const old = yield* b.sessions.issue({
+        subject: "mcp-client",
+        method: "bearer-access-token",
+        peerLink: true,
+        client: client.client,
+        scopes: AuthStandardClientScopes,
+      });
+      const verify = (token: string) =>
+        b.auth.authenticateMcpClient(
+          HttpServerRequest.fromWeb(
+            new Request(`${b.url}/mcp`, { headers: { authorization: `Bearer ${token}` } }),
+          ),
+        );
+      expect(yield* verify(ordinary.token)).toMatchObject({
+        peerLink: false,
+        sessionId: ordinary.sessionId,
+      });
+      expect(yield* verify(old.token).pipe(Effect.flip)).toMatchObject({
+        _tag: "ServerAuthInvalidCredentialError",
+      });
+      expect(yield* askBox(b, old.token)).toBe(401);
+      expect(yield* askBox(b, ordinary.token)).toBe(403);
+      expect(
+        yield* b.auth.issueMcpClientSession({ ...client, peerLink: true }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "ServerAuthInvalidCredentialError" });
+      expect(
+        yield* b.auth
+          .issuePairingCredential({ access: "auto", purpose: "peer-link" })
+          .pipe(Effect.flip),
+      ).toMatchObject({ _tag: "ManagedPolicyRefusedError" });
+      expect(yield* b.auth.listPairingLinks()).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

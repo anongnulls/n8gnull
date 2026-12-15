@@ -511,12 +511,18 @@ describe("browser trace export", () => {
 });
 
 describe("desktop readiness proof", () => {
-  it("only routes bootstrap, session and readiness requests ahead of command startup", () => {
-    const allowed = (method: string, path: string, headers?: Record<string, string>) =>
+  it("only routes bootstrap, discovery, session and readiness requests ahead of command startup", () => {
+    const allowed = (
+      method: string,
+      path: string,
+      headers?: Record<string, string>,
+      backendAvailable = false,
+    ) =>
       isDesktopStartupRequest(
         HttpServerRequest.fromWeb(
           new Request(`http://127.0.0.1${path}`, { method, headers: headers ?? {} }),
         ),
+        backendAvailable,
       );
     expect(allowed("GET", `${DESKTOP_READINESS_PROOF_PATH}?challenge=fixture`)).toBe(true);
     expect(allowed("POST", "/oauth/token")).toBe(true);
@@ -528,8 +534,14 @@ describe("desktop readiness proof", () => {
     expect(allowed("POST", "/api/auth/browser-session")).toBe(false);
     expect(allowed("POST", "/api/auth/websocket-ticket")).toBe(false);
     expect(allowed("POST", "/api/auth/pairing-token")).toBe(false);
-    expect(allowed("GET", "/.well-known/t3/environment")).toBe(false);
+    expect(allowed("GET", "/.well-known/t3/environment")).toBe(true);
+    expect(allowed("POST", "/.well-known/t3/environment")).toBe(false);
+    expect(allowed("GET", "/.well-known/t3/environment", { Upgrade: "websocket" })).toBe(false);
+    expect(allowed("GET", "/.well-known/t3/environment/other")).toBe(false);
     expect(allowed("GET", "/ws")).toBe(false);
+    expect(allowed("GET", "/.well-known/t3/environment", {}, true)).toBe(true);
+    expect(allowed("GET", "/api/auth/session", {}, true)).toBe(false);
+    expect(allowed("POST", "/oauth/token", {}, true)).toBe(false);
   });
 
   // Request handlers read these from the app's own context.

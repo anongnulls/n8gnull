@@ -3,7 +3,6 @@ import * as Mime from "effect/http/Mime";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  EnvironmentHttpApi,
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
 } from "@t3tools/contracts";
 import { getEgressFirewallStats } from "@t3tools/shared/security/egressFirewall";
@@ -51,7 +50,6 @@ import {
   HttpServerRequest,
   HttpServerRespondable,
 } from "effect/http";
-import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type { OtlpTracer } from "effect/observability";
 
 import * as ServerConfig from "./config.ts";
@@ -67,12 +65,10 @@ import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { isDirectRouteRequest } from "./auth/utils.ts";
 import {
-  annotateEnvironmentRequest,
   failEnvironmentScopeRequired,
   failEnvironmentAuthInvalid,
   failEnvironmentInternal,
 } from "./auth/http.ts";
-import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import { matchesIfNoneMatch, weakFileEtag } from "./httpConditional.ts";
 import { allowLongUpload } from "./httpResponseErrorGuard.ts";
 import { requestUrl } from "./requestUrl.ts";
@@ -474,21 +470,6 @@ export const authenticateRawRouteWithScope =
       return yield* failEnvironmentScopeRequired(scope);
     }
   });
-
-export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
-  EnvironmentHttpApi,
-  "metadata",
-  Effect.fnUntraced(function* (handlers) {
-    const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
-    return handlers.handle(
-      "descriptor",
-      Effect.fn("environment.metadata.descriptor")(function* (args) {
-        yield* annotateEnvironmentRequest(args.endpoint.identifier);
-        return yield* serverEnvironment.getDescriptor;
-      }),
-    );
-  }),
-);
 
 class DecodeOtlpTraceRecordsError extends Schema.TaggedError<DecodeOtlpTraceRecordsError>()(
   "DecodeOtlpTraceRecordsError",

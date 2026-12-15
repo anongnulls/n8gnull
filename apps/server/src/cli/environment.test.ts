@@ -36,7 +36,7 @@ const serveMachine = (descriptor: ExecutionEnvironmentDescriptor) =>
     ),
   );
 
-it.effect("links a file of environments, reports each line, and fails when one did not link", () =>
+it.effect("refuses every legacy batch entry without sending or printing its credentials", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -78,39 +78,21 @@ it.effect("links a file of environments, reports each line, and fails when one d
       });
 
       const failed = yield* link(file).pipe(Effect.flip);
-      expect(failed).toMatchObject({ _tag: "EnvironmentLinkBatchError", failed: 1, total: 3 });
+      expect(failed).toMatchObject({ _tag: "EnvironmentLinkBatchError", failed: 3, total: 3 });
       const report = (yield* reports).at(-1) ?? "";
-      expect(report).toContain(`${one.url}: linked VM 1 (environment-vm-1) with auto access`);
-      expect(report).toContain(`${two.url}: code refused: `);
-      expect(report).toContain(`${three.url}: linked VM 3 (environment-vm-3) with auto access`);
-      expect(report).toContain("2 of 3 linked.");
-      // A pairing code is never printed, whether it worked or not.
-      expect(report).not.toContain(firstCode);
-      expect(report).not.toContain("not-a-code");
-      expect((yield* one.linkedSessions).length).toBe(1);
-      expect(yield* two.linkedSessions).toEqual([]);
-      expect((yield* three.linkedSessions).length).toBe(1);
-
-      // Retrying the whole file links the failure and leaves the linked ones alone,
-      // their codes unused: the first is spent and the third was never valid.
-      const retry = NodePath.join(baseDir, "retry.txt");
-      yield* fs.writeFileString(
-        retry,
-        `${one.url} ${firstCode}\n${two.url} ${yield* codeFor(two)}\n${three.url} never-valid\n`,
+      for (const peer of [one, two, three]) {
+        expect(report).toContain(
+          `${peer.url}: failed: Linked environments are unavailable in this build.`,
+        );
+        expect(yield* peer.linkedSessions).toEqual([]);
+      }
+      expect(report).toContain("0 of 3 linked.");
+      for (const code of [firstCode, thirdCode, "not-a-code"]) expect(report).not.toContain(code);
+      yield* link("~/fleet.txt").pipe(
+        Effect.provideService(HostProcess.HomeDirectory, baseDir),
+        Effect.flip,
       );
-      yield* link("~/retry.txt").pipe(Effect.provideService(HostProcess.HomeDirectory, baseDir));
-      const retried = (yield* reports).at(-1) ?? "";
-      expect(retried).toContain(
-        `${one.url}: already linked as VM 1 (environment-vm-1), left as it is`,
-      );
-      expect(retried).toContain(`${two.url}: linked VM 2 (environment-vm-2) with auto access`);
-      expect(retried).toContain(
-        `${three.url}: already linked as VM 3 (environment-vm-3), left as it is`,
-      );
-      expect(retried).toContain("3 of 3 linked.");
-      expect((yield* one.linkedSessions).length).toBe(1);
-      expect((yield* two.linkedSessions).length).toBe(1);
-      expect((yield* three.linkedSessions).length).toBe(1);
+      expect((yield* reports).at(-1)).toBe(report);
 
       // An address may carry credentials; a result line names only its origin.
       const withSecrets = (url: string) =>
@@ -130,9 +112,9 @@ it.effect("links a file of environments, reports each line, and fails when one d
       );
       yield* link(secrets).pipe(Effect.flip);
       const redacted = (yield* reports).at(-1) ?? "";
-      expect(redacted).toContain(`${new URL(one.url).origin}: already linked as VM 1`);
-      expect(redacted).toContain("http://192.168.1.20:3773: unreachable: ");
-      expect(redacted).toContain("line 3: unreachable: ");
+      expect(redacted).toContain(`${new URL(one.url).origin}: failed: `);
+      expect(redacted).toContain("http://192.168.1.20:3773: failed: ");
+      expect(redacted).toContain("line 3: failed: ");
       expect(redacted).not.toMatch(/alice|hunter2|s3cret/);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),

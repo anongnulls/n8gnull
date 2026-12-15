@@ -189,7 +189,7 @@ it("stops the worker process when idle and starts a new one on the next lookup",
   }
 });
 
-it("leaves a name to the proxy when the request goes through one", async () => {
+it("uses the guarded fetch directly, ignoring a supplied proxy and resolver", async () => {
   const proxy = NodeHttp.createServer((request, response) => {
     response.end(`proxied ${request.url}`);
   });
@@ -212,15 +212,11 @@ it("leaves a name to the proxy when the request goes through one", async () => {
   });
   try {
     const response = await peers.fetch(
-      "http://peer.tailnet.example:3773/.well-known/t3/environment",
+      `http://127.0.0.1:${(proxy.address() as NodeNet.AddressInfo).port}/local`,
     );
-    expect(await response.text()).toBe(
-      "proxied http://peer.tailnet.example:3773/.well-known/t3/environment",
-    );
+    expect(await response.text()).toBe("proxied /local");
+    expect(peers.fetch).toBe(globalThis.fetch);
     expect(lookedUp).toEqual([]);
-    // A name the proxy settings exclude is still looked up here, through the gate.
-    await expect(peers.fetch("http://direct.example:3773/")).rejects.toThrow();
-    expect(lookedUp).toEqual(["direct.example"]);
   } finally {
     await peers.close();
     await new Promise((resolve) => proxy.close(resolve));

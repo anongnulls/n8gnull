@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import {
   CommandId,
   type OrchestrationV2Run,
@@ -39,6 +40,23 @@ import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+// Older projection rows omit fields that OrchestrationV2ProviderThread defaults on
+// read. Compare those defaults without dropping unknown fields or relying on updatedAt.
+function sameProviderThread(stored: string, expected: string): boolean {
+  const withDefaults = (json: string) => ({
+    pendingBackgroundTasks: [],
+    contextUsage: null,
+    nativeMetadata: null,
+    goal: null,
+    ...(JSON.parse(json) as Record<string, unknown>),
+  });
+  try {
+    return NodeUtil.isDeepStrictEqual(withDefaults(stored), withDefaults(expected));
+  } catch {
+    return false;
+  }
+}
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
   "EventSinkWriteError",
@@ -703,12 +721,17 @@ const layerBase: Layer.Layer<
       readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
       expectedJson: string,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      equivalent?: (stored: string, expected: string) => boolean,
     ) =>
       commitThenPublish(
         projectedThreadIds(events),
         Effect.gen(function* () {
           const rows = yield* readStoredPayload;
-          if (rows[0]?.payload_json !== expectedJson) {
+          const stored = rows[0]?.payload_json;
+          if (
+            stored === undefined ||
+            (stored !== expectedJson && !equivalent?.(stored, expectedJson))
+          ) {
             return {
               committed: false as const,
               storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -743,6 +766,7 @@ const layerBase: Layer.Layer<
         `,
         expectedJson,
         input.events,
+        sameProviderThread,
       );
     });
 

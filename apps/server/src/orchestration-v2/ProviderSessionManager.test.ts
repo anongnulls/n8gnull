@@ -2586,9 +2586,9 @@ it.effect("ProviderSessionManagerV2 honors a project browser-access opt-out", ()
   }),
 );
 
-it.effect(
-  "ProviderSessionManagerV2 fills MCP servers' environment variables and leaves out one that isn't set",
-  () =>
+it.effect.each([false, true])(
+  "ProviderSessionManagerV2 expands only set MCP variables with ambient auth enabled: %s",
+  (allowAmbient) =>
     Effect.gen(function* () {
       const captured = yield* runBrowserAccessScenario({
         enableAgentBrowserAccess: true,
@@ -2615,10 +2615,17 @@ it.effect(
           },
         },
       }).pipe(
-        Effect.provideService(HostProcess.Environment, { LINEAR_TOKEN: "lin-123" }),
+        Effect.provideService(HostProcess.Environment, {
+          LINEAR_TOKEN: "lin-123",
+          ...(allowAmbient ? { N8GNULL_ALLOW_AMBIENT_AUTH: "1" } : {}),
+        }),
         // No login shell to read on Windows, so only the environment counts.
         Effect.provideService(HostProcess.Platform, "win32"),
       );
+      if (!allowAmbient) {
+        assert.deepEqual(captured?.tools?.servers, []);
+        return;
+      }
       assert.deepEqual(captured?.tools?.servers, [
         {
           name: "linear",
@@ -3294,6 +3301,44 @@ it.effect.each(["detach", "stream failure", "provider stop", "early close"] as c
       yield* effect.pipe(
         Effect.provide(
           layerTest({ state, idleTimeoutMs: 60_000, capabilities: ExclusiveCapabilities }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "retries roster cleanup without overwriting a concurrent task at the same timestamp",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const beforeUnchangedWrite = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      const effect = Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const { threadId, providerSessionId, providerThreads, writeProviderThread, rosters } =
+          yield* openSessionWithBackgroundCommand("provider-session-manager-roster-race");
+        const current = providerThreads[0]!;
+        // The persisted record omits the nullable metadata that the projection defaults on read.
+        yield* Ref.set(
+          beforeUnchangedWrite,
+          writeProviderThread({
+            ...current,
+            pendingBackgroundTasks: [
+              ...current.pendingBackgroundTasks,
+              { taskId: "replacement", kind: "command", description: "build" },
+            ],
+          }).pipe(Effect.orDie),
+        );
+        yield* manager.detach({ providerSessionId, threadId, detail: "Workspace changed." });
+        assert.deepStrictEqual(yield* rosters, [["replacement"], ["dev-server"]]);
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            beforeUnchangedWrite,
+            capabilities: ExclusiveCapabilities,
+          }),
         ),
       );
     }),

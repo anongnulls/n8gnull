@@ -42,19 +42,19 @@ export function PairingRouteSurface({
 }) {
   const gt = useGT();
   const messages = useMessages();
-  const [autoPairToken] = useState(peekPairingTokenFromUrl);
-  const [credential, setCredential] = useState(autoPairToken ?? "");
+  const [credential, setCredential] = useState("");
   const [errorMessage, setErrorMessage] = useState(initialErrorMessage ?? "");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const autoSubmitAttemptedRef = useRef(false);
 
   const submitCredential = async (nextCredential: string) => {
     setIsSubmitting(true);
+    setCredential("");
     setErrorMessage("");
 
     const submitError = await submitServerAuthCredential(nextCredential).then(
       () => null,
-      (error) => errorMessageFromUnknown(error),
+      () => gt`Pairing failed. Check the token or request a new one and try again.`,
     );
 
     setIsSubmitting(false);
@@ -80,6 +80,7 @@ export function PairingRouteSurface({
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- strips the pairing token from the URL and submits it once when the route carries one
   useEffect(() => {
+    const autoPairToken = peekPairingTokenFromUrl();
     if (!autoPairToken || autoSubmitAttemptedRef.current) {
       return;
     }
@@ -87,7 +88,7 @@ export function PairingRouteSurface({
     autoSubmitAttemptedRef.current = true;
     stripPairingTokenFromUrl();
     autoSubmit(autoPairToken);
-  }, [autoPairToken]);
+  }, []);
 
   return (
     <StandalonePage>
@@ -104,6 +105,7 @@ export function PairingRouteSurface({
           </label>
           <Input
             id="pairing-token"
+            type="password"
             autoCapitalize="none"
             autoComplete="off"
             autoCorrect="off"

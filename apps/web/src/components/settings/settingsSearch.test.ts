@@ -4,6 +4,7 @@ import { mFallback, type Msg } from "gt-react";
 import {
   filterAvailableSettingsSearchItems,
   getSettingsSearchTargetScope,
+  movedSettingsPath,
   isSettingsSearchScopeAvailable,
   searchSettings,
   settingsNavGroups,
@@ -42,6 +43,28 @@ const ITEMS: ReadonlyArray<SettingsSearchItem> = [
     to: "/settings/general",
   },
 ];
+
+describe("movedSettingsPath", () => {
+  it.each([
+    "/settings/devices",
+    "/settings/voice",
+    "/settings/source-control",
+    "/settings/secrets",
+    "/settings/snap-shot",
+  ])("keeps stripped settings out of direct links and navigation for %s", (path) => {
+    expect(movedSettingsPath(path, "")).toBe("/settings/general");
+    expect(movedSettingsPath(path.toUpperCase() + "/", "")).toBe("/settings/general");
+    expect(settingsNavGroups(true, true).flatMap((group) => group.paths)).not.toContain(path);
+  });
+
+  it("avoids a redirect loop for stripped anchors and retains valid destinations", () => {
+    const anchor = "source-control-writing-style";
+    expect(movedSettingsPath("/settings/source-control", anchor)).toBe("/settings/general");
+    expect(movedSettingsPath("/settings/general", anchor)).toBeNull();
+    expect(movedSettingsPath("/settings/source-control", "about")).toBe("/settings/about");
+    expect(movedSettingsPath("/settings/storage", "")).toBe("/settings/maintenance");
+  });
+});
 
 describe("searchSettings", () => {
   it("matches titles, sections, and remembered setting details", () => {

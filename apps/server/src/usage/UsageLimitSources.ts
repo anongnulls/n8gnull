@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { hubRoutes } from "@t3tools/shared/usageLimits";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -28,7 +29,6 @@ import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { resolveSettingsSecrets } from "../secrets/settingsSecretValue.ts";
 import * as Settings from "../serverSettings.ts";
 import { windowLimitsModel } from "../provider/claudeUsageLimits.ts";
-import { makeCliproxyApi } from "./cliproxyApi.ts";
 
 const decodeHttpQuotaJson = Schema.decodeUnknownEffect(Schema.fromJsonString(HttpQuotaResponse));
 const decodeHttpQuotaResponse = Effect.fn("UsageLimitSources.decodeHttpQuotaResponse")(function* (
@@ -165,8 +165,16 @@ function missingManagementKey(config: UsageLimitSourceConfig): string {
 
 /** @public */
 export const make = Effect.gen(function* () {
-  const api = yield* makeCliproxyApi;
   const http = yield* HttpClient.HttpClient;
+  const digest = yield* Digest.Digest;
+  // Defer provider-specific quota code until a configured source needs it.
+  const loadApi = yield* Effect.cached(
+    Effect.promise(() => import("./cliproxyApi.ts")).pipe(
+      Effect.flatMap((module) => module.makeCliproxyApi),
+      Effect.provideService(HttpClient.HttpClient, http),
+      Effect.provideService(Digest.Digest, digest),
+    ),
+  );
   const settingsService = yield* Settings.ServerSettingsService;
   const secrets = yield* SecretResolver.SecretResolver;
   const readManagementKey = Effect.fn("UsageLimitSources.readManagementKey")(function* (
@@ -244,6 +252,7 @@ export const make = Effect.gen(function* () {
     if (managementKey.length === 0) {
       return { ...base, accounts: [], error: missingManagementKey(config) };
     }
+    const api = yield* loadApi;
     const accounts = yield* api
       .readAccounts({ url: config.url, managementKey }, accountId)
       .pipe(Effect.result);
@@ -306,6 +315,7 @@ export const make = Effect.gen(function* () {
     if (managementKey.length === 0) {
       return yield* new UsageLimitSourceError({ detail: missingManagementKey(config) });
     }
+    const api = yield* loadApi;
     const result = yield* api.consume(
       { url: config.url, managementKey },
       input.accountId,
