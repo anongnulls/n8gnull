@@ -87,3 +87,8 @@ To audit network behavior in your own environment:
 - Verify your packet capture or OS firewall logger sees a known test request before relying on zero-traffic readings.
 - Exercise cold start, warm restart, idle time, and a sample task with your chosen provider CLI, comparing direct native CLI traffic against traffic initiated through `n8gnull`.
 - Keep raw captures and session files private; report discrepancies with minimal synthetic reproductions via [SECURITY.md](SECURITY.md).
+
+## Checking a clean checkout
+
+Before installing dependencies, run `node scripts/audit-privacy.ts --allow-missing-dist`.
+This mode checks the source, pinned binary hashes and a combined SHA-256 digest of the package manifests, workspace configuration, lockfile and stripping policy. It rejects partial installations and build directories. Review any changes to those inputs before updating the digest in the audit script. Run `just check` after installation to validate the dependency graph, installed licenses, rendered icons, generated assets, compiled outputs and runtime controls.

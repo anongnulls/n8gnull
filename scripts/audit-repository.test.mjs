@@ -1,4 +1,5 @@
 import * as NodeAssert from "node:assert/strict";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -490,4 +491,32 @@ NodeTest.test("the native license inventory follows the copied libraries without
   validateNativeNotices(notices, ["libb.dylib", "liba.dylib"]);
   NodeAssert.throws(() => validateNativeNotices(notices, ["liba.dylib"]), /inventory differs/);
   NodeAssert.throws(() => validateNativeNotices(standalone, ["liba.dylib"]), /inventory differs/);
+});
+
+NodeTest.test("a clean checkout verifies dependency inputs and rejects partial builds", (t) => {
+  const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "audit-source-"));
+  t.after(() => NodeFS.rmSync(dir, { recursive: true, force: true }));
+  const root = NodePath.resolve(import.meta.dirname, "..");
+  NodeChildProcess.execFileSync("git", ["clone", "-q", "--local", "--no-tags", root, dir]);
+  const run = (...args) =>
+    NodeChildProcess.spawnSync(process.execPath, ["scripts/audit-privacy.ts", ...args], {
+      cwd: dir, encoding: "utf8",
+    });
+  const clean = run("--allow-missing-dist");
+  NodeAssert.equal(clean.status, 0, clean.stderr);
+  NodeAssert.match(clean.stdout, /Verified pinned dependency inputs/);
+  const refuses = (pattern, ...args) => {
+    const result = run(...args);
+    NodeAssert.notEqual(result.status, 0);
+    NodeAssert.match(result.stderr, pattern);
+  };
+  refuses(/Missing installation/);
+  for (const partial of ["apps/server/node_modules", "apps/web/dist"]) {
+    const path = NodePath.join(dir, partial);
+    NodeFS.mkdirSync(path);
+    refuses(/Partial installation or build/, "--allow-missing-dist");
+    NodeFS.rmdirSync(path);
+  }
+  NodeFS.appendFileSync(NodePath.join(dir, "pnpm-lock.yaml"), "\n# changed\n");
+  refuses(/Dependency inputs changed/, "--allow-missing-dist");
 });
