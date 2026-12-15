@@ -2958,6 +2958,7 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
   ) =>
     Effect.gen(function* () {
       const runner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner;
+      const configDir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
       return yield* runner.open({
         threadId: ThreadId.make("thread-claude-mcp-channel"),
         providerSessionId: ProviderSessionId.make("provider-session-claude-mcp-channel"),
@@ -2968,7 +2969,11 @@ describe("ClaudeAdapterV2 MCP credential channel", () => {
             title: "Existing T3 title",
             resume: false,
             cwd: null,
-            environment: { PATH: "/usr/bin" },
+            environment: {
+              PATH: "/usr/bin",
+              HOME: NodePath.join(configDir, "home"),
+              CLAUDE_CONFIG_DIR: NodeFS.realpathSync(configDir),
+            },
             mcpServers: { "0-local": t3McpServer },
           }),
           pathToClaudeCodeExecutable: "/opt/claude/cli.js",

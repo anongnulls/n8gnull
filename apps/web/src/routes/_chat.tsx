@@ -1,6 +1,8 @@
 import { Outlet, createFileRoute, redirect } from "@tanstack/react-router";
+import { Suspense } from "react";
 
-import { ThreadRouteView } from "../components/ThreadRouteView";
+import { LazyThreadRouteView, preloadThreadRouteView } from "../components/LazyThreadRouteView";
+import { getClientSettings } from "../hooks/useSettings";
 import { GlobalVoiceInputIndicator } from "../components/chat/GlobalVoiceInputIndicator";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { SidebarInset } from "../components/ui/sidebar";
@@ -14,11 +16,13 @@ function ChatRouteLayout() {
   const { shownTarget, modalOpen } = useShownThreadRouteTarget();
   return (
     <>
-      {shownTarget?.kind === "server" && !modalOpen ? (
-        <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
-      ) : null}
       {shownTarget ? (
-        <ThreadRouteView target={shownTarget} background={modalOpen} />
+        <Suspense fallback={<SidebarInset className="h-dvh" />}>
+          {shownTarget.kind === "server" && !modalOpen ? (
+            <ThreadLinkPrompt threadRef={shownTarget.threadRef} />
+          ) : null}
+          <LazyThreadRouteView target={shownTarget} background={modalOpen} />
+        </Suspense>
       ) : modalOpen ? (
         <SidebarInset className="h-dvh" />
       ) : (
@@ -37,6 +41,11 @@ export const Route = createFileRoute("/_chat")({
       context.authGateState.status !== "hosted-static"
     ) {
       throw redirect({ to: "/pair", replace: true });
+    }
+    // Returning workspaces can open a draft or restore a thread from the home route.
+    // First-run users go through the normal workspace gate without downloading the editor.
+    if (location.pathname === "/" && getClientSettings().onboardingCompletedAt !== null) {
+      preloadThreadRouteView();
     }
     return { appModalPage: isAppModalPage(location.pathname) };
   },

@@ -70,6 +70,20 @@ const writeClaudeSession = Effect.fnUntraced(function* (
   return projectDir;
 });
 
+// The macOS keychain guard must see a real, test-owned home distinct from
+// the parent process. Use the same profile for the history worker and CLI.
+function fixtureEnvironment(configDir: string): NodeJS.ProcessEnv {
+  const directory = NodeFS.realpathSync(configDir);
+  const home = NodePath.join(directory, "home");
+  NodeFS.mkdirSync(home, { recursive: true, mode: 0o700 });
+  return {
+    HOME: home,
+    USERPROFILE: home,
+    CLAUDE_CONFIG_DIR: directory,
+    PATH: [NodePath.dirname(process.execPath), "/usr/bin", "/bin"].join(NodePath.delimiter),
+  };
+}
+
 const forkRunnerLayer = layerQueryRunner.pipe(
   Layer.provide(PortScanner.layerTest),
   Layer.provide(Layer.succeed(ProviderEventLoggers, { native: undefined, canonical: undefined })),
@@ -92,7 +106,7 @@ it.effect("forks a session stored under the instance's own CLAUDE_CONFIG_DIR", (
       const forked = yield* runner.forkSession({
         sessionId: FORK_SESSION_ID,
         options: { dir: "/repo" },
-        environment: { ...process.env, CLAUDE_CONFIG_DIR: configDir },
+        environment: fixtureEnvironment(configDir),
         threadId: ThreadId.make("thread-fork-config-dir"),
         providerSessionId: ProviderSessionId.make("session-fork-config-dir"),
       });
@@ -127,30 +141,33 @@ const realQueryRunner = layerQueryRunner.pipe(
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-const resumedMcpQueryInput = {
-  threadId: ThreadId.make("thread-restart-registration"),
-  providerSessionId: ProviderSessionId.make("session-restart-registration"),
-  options: {
-    resume: FORK_SESSION_ID,
-    model: "claude-sonnet-4-6",
-    tools: [],
-    permissionMode: "default",
-    mcpServers: {
-      "t3-code": {
-        type: "http",
-        url: "http://localhost:3773/mcp",
-        headers: { Authorization: "Bearer test-mcp-credential" },
+const makeResumedMcpQueryInput = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const configDir = yield* fs.makeTempDirectoryScoped({ prefix: "claude-query-profile-" });
+  return {
+    threadId: ThreadId.make("thread-restart-registration"),
+    providerSessionId: ProviderSessionId.make("session-restart-registration"),
+    options: {
+      env: fixtureEnvironment(configDir),
+      resume: FORK_SESSION_ID,
+      model: "claude-sonnet-4-6",
+      tools: [],
+      permissionMode: "default",
+      mcpServers: {
+        "t3-code": {
+          type: "http",
+          url: "http://localhost:3773/mcp",
+          headers: { Authorization: "Bearer test-mcp-credential" },
+        },
       },
     },
-  },
-} satisfies ClaudeAgentSdkQueryOpenInput;
+  } satisfies ClaudeAgentSdkQueryOpenInput;
+}).pipe(Effect.provide(NodeServices.layer));
 
 it.effect("resumes a session whose history exceeds the status-probe output limit", () =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const configDir = yield* fileSystem.makeTempDirectoryScoped({
-      prefix: "t3-claude-large-history-",
-    });
+    const resumedMcpQueryInput = yield* makeResumedMcpQueryInput;
+    const configDir = resumedMcpQueryInput.options.env.CLAUDE_CONFIG_DIR!;
     yield* writeClaudeSession(configDir, [
       sessionEntry("aaaaaaaa-0000-4000-8000-000000000001", null, {
         role: "user",
@@ -166,7 +183,7 @@ it.effect("resumes a session whose history exceeds the status-probe output limit
     const session = yield* runner.open({
       ...resumedMcpQueryInput,
       resume: true,
-      options: { ...options, cwd: "/repo", env: { ...process.env, CLAUDE_CONFIG_DIR: configDir } },
+      options: { ...options, cwd: "/repo" },
     });
     yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
     assert.equal(querySpy.mock.calls.length, 1);
@@ -208,6 +225,7 @@ it.effect("reopens a stalled MCP registration before delivering the resumed prom
     });
     yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
     const runner = yield* ClaudeAgentSdkQueryRunner;
+    const resumedMcpQueryInput = yield* makeResumedMcpQueryInput;
     const opening = yield* runner.open(resumedMcpQueryInput).pipe(Effect.forkChild);
     yield* Effect.promise(() => registrationStarted.promise);
     yield* TestClock.adjust("90 seconds");
@@ -259,6 +277,7 @@ it.effect.each([
     );
     yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
     const runner = yield* ClaudeAgentSdkQueryRunner;
+    const resumedMcpQueryInput = yield* makeResumedMcpQueryInput;
     const { mcpServers: _mcpServers, ...options } = resumedMcpQueryInput.options;
     const session = yield* runner.open({ ...resumedMcpQueryInput, options });
     yield* Effect.addFinalizer(() => session.close.pipe(Effect.orDie));
@@ -293,6 +312,7 @@ it.effect.each([["times out a CLI that never boots", "5 minutes", false]] as con
       });
       yield* Effect.addFinalizer(() => Effect.sync(() => querySpy.mockRestore()));
       const runner = yield* ClaudeAgentSdkQueryRunner;
+      const resumedMcpQueryInput = yield* makeResumedMcpQueryInput;
       const { resume, ...options } = resumedMcpQueryInput.options;
       const opening = yield* runner
         .open({ ...resumedMcpQueryInput, options: { ...options, sessionId: resume } })
@@ -334,11 +354,7 @@ const openFakeCli = (cli: string) =>
       providerSessionId: ProviderSessionId.make("session-fake-cli"),
       options: {
         sessionId: "native-session-fake-cli",
-        env: {
-          HOME: NodePath.join(NodePath.dirname(cli), "home"),
-          CLAUDE_CONFIG_DIR: NodePath.dirname(cli),
-          PATH: "/usr/bin:/bin",
-        },
+        env: fixtureEnvironment(NodePath.dirname(cli)),
         model: "claude-sonnet-4-6",
         tools: [],
         permissionMode: "default",
@@ -436,11 +452,18 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
       const cli = fakeClaudeCli(
         [
           'dir=$(dirname "$0")',
-          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'sleep 600 > "$1/alive" & echo $! > "$1/leftover.pid"' sh "$dir"`,
+          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'node "$1/leftover.cjs" & echo $! > "$1/leftover.pid"' sh "$dir"`,
           "cat > /dev/null",
         ].join("\n"),
       );
       const dir = NodePath.dirname(cli);
+      // macOS hides the launch environment of system binaries such as /bin/sleep.
+      // Signal readiness after exec so the orphan has its own CLI marker when we close.
+      NodeFS.writeFileSync(
+        NodePath.join(dir, "leftover.cjs"),
+        `require("node:fs").openSync(require("node:path").join(__dirname, "alive"), "w");
+setTimeout(() => {}, 600_000);`,
+      );
       NodeChildProcess.execFileSync("mkfifo", [NodePath.join(dir, "alive")]);
       yield* Effect.addFinalizer(() =>
         Effect.sync(() => {
@@ -640,7 +663,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         command: cli,
         args: [],
         cwd: dir,
-        env: process.env,
+        env: fixtureEnvironment(dir),
         // @effect-diagnostics-next-line abortControllerInEffect:off - This crash fixture closes pipes itself; aborting on test teardown raises an unrelated process error.
         signal: new AbortController().signal,
       }) as NodeChildProcess.ChildProcess;
@@ -682,7 +705,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
                 command: cli,
                 args: [],
                 cwd,
-                env: process.env,
+                env: fixtureEnvironment(dir),
                 signal: new AbortController().signal,
               }).once("exit", resolve),
             ),

@@ -290,7 +290,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
                   ? Effect.fail(error)
                   : readOrganizationId.pipe(
                       Effect.flatMap((workspaceId) =>
-                        workspaceId === capabilities.workspaceId
+                        // Missing identity is not evidence that the CLI is still
+                        // signed into the account from the previous successful probe.
+                        workspaceId?.trim() && workspaceId === capabilities.workspaceId
                           ? Effect.succeed({
                               _tag: "fallback" as const,
                               capabilities: withoutUsage(capabilities),
