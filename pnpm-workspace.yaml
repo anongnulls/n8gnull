@@ -73,6 +73,7 @@ catalog:
   unified: 11.0.5
 
 overrides:
+  "semver@^6": 6.3.2
   "@legendapp/list>react-native": "-"
   "@redis/client>@opentelemetry/api": "-"
   "vitest>@opentelemetry/api": "-"
