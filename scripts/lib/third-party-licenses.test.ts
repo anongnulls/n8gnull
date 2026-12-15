@@ -100,6 +100,26 @@ describe("third-party license generation", () => {
     });
   });
 
+  it("includes peers installed alongside external runtime packages", async () => {
+    const fixture = await createFixture();
+    await writeJson(fixture.appManifest, { dependencies: { "node-pty": "1.0.0" } });
+    const external = NodePath.join(fixture.root, "node_modules", "node-pty");
+    await writeJson(NodePath.join(external, "package.json"), {
+      name: "node-pty",
+      version: "1.0.0",
+      license: "MIT",
+      main: "index.js",
+      peerDependencies: { "demo-dependency": "1.2.3" },
+    });
+    await NodeFSP.writeFile(NodePath.join(external, "index.js"), "export {};\n");
+    await NodeFSP.writeFile(NodePath.join(external, "LICENSE"), "External MIT license text");
+    const { entries } = await generateThirdPartyLicenseManifest({
+      configFile: fixture.configFile,
+      packageManifests: [{ bundle: "server", path: fixture.appManifest }],
+    });
+    expect(entries.map((entry) => entry.name)).toEqual(["demo-dependency", "node-pty"]);
+  });
+
   it("fails when a production package has no distributable notice text", async () => {
     const fixture = await createFixture();
     await NodeFSP.rm(NodePath.join(fixture.dependencyRoot, "LICENSE"));

@@ -137,7 +137,11 @@ describe("uiStateStore persistence", () => {
       defaultAdvertisedEndpointKey: "desktop-core:lan:http",
     });
 
+    localStorageStub.setItem("codething:renderer-state:v4", "unchanged");
+    localStorageStub.setItem("t3code:renderer-state:v8", "unchanged");
     persistState(state);
+    expect(localStorageStub.getItem("codething:renderer-state:v4")).toBe("unchanged");
+    expect(localStorageStub.getItem("t3code:renderer-state:v8")).toBe("unchanged");
 
     const persisted = JSON.parse(
       localStorageStub.getItem(PERSISTED_STATE_KEY) ?? "{}",

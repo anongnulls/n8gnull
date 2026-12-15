@@ -494,7 +494,7 @@ const stageServerTarball = Effect.fn("stageServerTarball")(function* (input: {
       version: serverPackageJson.version,
       private: true,
       type: "module",
-      license: serverPackageJson.license,
+      license: "MIT AND OFL-1.1 AND CC-BY-4.0",
       repository: serverPackageJson.repository,
       bin: {
         n8gnull: "./bin/n8gnull",

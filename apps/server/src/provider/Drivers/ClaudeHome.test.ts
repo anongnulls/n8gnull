@@ -22,10 +22,70 @@ import {
 
 it.layer(NodeServices.layer)("ClaudeHome", (it) => {
   describe("Claude home resolution", () => {
+    it.effect("uses one macOS credential identity for setup and task through a profile alias", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const profile = path.join(root, "profile");
+        const alias = path.join(root, "alias");
+        yield* fs.makeDirectory(profile);
+        yield* fs.symlink(profile, alias);
+        const host = { N8GNULL_HOME: alias, PATH: "/usr/bin:/bin" };
+        const merged = yield* mergeClaudeProcessEnvironment(
+          { homePath: "", enabled: false },
+          undefined,
+          host,
+        ).pipe(
+          Effect.provideService(HostProcess.Environment, host),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        const setup = yield* makeClaudeEnvironment({ homePath: "" }).pipe(
+          Effect.provideService(HostProcess.Environment, { ...host, N8GNULL_HOME: profile }),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        expect(setup.CLAUDE_CONFIG_DIR).toBe(path.join(profile, "providers", "claude"));
+        expect(merged.CLAUDE_CONFIG_DIR).toBe(setup.CLAUDE_CONFIG_DIR);
+        const custom = yield* makeClaudeEnvironment({ homePath: path.join(alias, "custom") }).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        expect(custom.CLAUDE_CONFIG_DIR).toBe(path.join(profile, "custom"));
+        const explicit = yield* mergeClaudeProcessEnvironment(
+          { homePath: "", enabled: false },
+          [{ name: "CLAUDE_CONFIG_DIR", value: path.join(alias, "custom"), sensitive: false }],
+          host,
+        ).pipe(
+          Effect.provideService(HostProcess.Environment, host),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+        );
+        expect(explicit.CLAUDE_CONFIG_DIR).toBe(custom.CLAUDE_CONFIG_DIR);
+      }),
+    );
+
+    it.effect("rejects redirected managed Claude state before creating credentials", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const outside = path.join(root, "outside");
+        yield* fs.makeDirectory(outside);
+        yield* fs.makeDirectory(path.join(root, "providers"));
+        yield* fs.symlink(outside, path.join(root, "providers", "claude"));
+        const result = yield* mergeClaudeProcessEnvironment(
+          { homePath: "", enabled: false },
+          undefined,
+          { N8GNULL_HOME: root },
+        ).pipe(Effect.provideService(HostProcess.Environment, { N8GNULL_HOME: root }), Effect.exit);
+        expect(result._tag).toBe("Failure");
+        expect(yield* fs.readDirectory(outside)).toEqual([]);
+      }),
+    );
+
     it.effect("isolates default and extra Claude instances under <baseDir>/providers/claude", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
-        const root = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
         const host = {
           N8GNULL_HOME: root,
           PATH: "/usr/bin:/bin",
@@ -81,7 +141,14 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         const resolved = path.resolve(NodeOS.homedir(), ".claude-work");
 
         expect(yield* resolveClaudeHomePath({ homePath })).toBe(resolved);
-        expect((yield* makeClaudeEnvironment({ homePath })).CLAUDE_CONFIG_DIR).toBe(resolved);
+        const spawnHome =
+          (yield* HostProcess.Platform) === "darwin"
+            ? path.join(
+                yield* (yield* FileSystem.FileSystem).realPath(NodeOS.homedir()),
+                ".claude-work",
+              )
+            : resolved;
+        expect((yield* makeClaudeEnvironment({ homePath })).CLAUDE_CONFIG_DIR).toBe(spawnHome);
         expect(yield* makeClaudeContinuationGroupKey({ homePath })).toBe(`claude:home:${resolved}`);
         expect(yield* makeClaudeCapabilitiesCacheKey({ binaryPath: "claude", homePath })).toBe(
           `claude\0${resolved}\0`,
@@ -92,7 +159,8 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
     it.effect("uses explicit CLAUDE_CONFIG_DIR when homePath is empty", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
-        const inherited = path.resolve("/tmp/claude-inherited");
+        const fs = yield* FileSystem.FileSystem;
+        const inherited = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
         const environment = { CLAUDE_CONFIG_DIR: inherited };
 
         expect(yield* resolveClaudeHomePath({ homePath: "" }, environment)).toBe(inherited);
@@ -119,7 +187,9 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-base-" });
-      const homePath = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-home-" });
+      const homePath = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-claude-home-" }),
+      );
       const host = {
         N8GNULL_HOME: root,
         CLAUDE_CODE_ENTRYPOINT: "claude-desktop",

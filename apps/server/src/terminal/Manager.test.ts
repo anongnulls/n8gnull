@@ -2415,6 +2415,46 @@ it.layer(
     ),
   );
 
+  it.effect.each(["codex", "antigravity", "claudeAgent"] as const)(
+    "uses the active server's tools first for %s setup, even with another profile in the environment",
+    (driver) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const { baseDir } = yield* ServerConfig.ServerConfig;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const otherProfile = path.join(baseDir, "other");
+        const setup = yield* TerminalManager.resolveProviderInstanceTerminalEnvironment({
+          deriveProviderInstanceConfigMap,
+          serverSettings,
+          path,
+          rawProviderInstanceId: "extra_setup",
+          env: undefined,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.Environment, {
+            PATH: "/usr/bin:/bin",
+            N8GNULL_HOME: otherProfile,
+          }),
+        );
+        const entries = setup.env.PATH?.split(":");
+        expect(entries?.[0]).toBe(path.join(baseDir, "tools", "bin"));
+        expect(entries).not.toContain(path.join(otherProfile, "tools", "bin"));
+        expect(entries).toContain("/usr/bin");
+        expect(setup.env.N8GNULL_HOME).toBeUndefined();
+      }).pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [ProviderInstanceId.make("extra_setup")]: {
+                driver: ProviderDriverKind.make(driver),
+                config: {},
+              },
+            },
+          }),
+        ),
+      ),
+  );
+
   it.effect("keeps CLAUDE_CONFIG_DIR isolated in setup terminals for extra Claude instances", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;

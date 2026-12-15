@@ -6,6 +6,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import { nativeNotices } from "./native-notices.mjs";
+
 const desktopDir = NodePath.resolve(
   NodePath.dirname(NodeURL.fileURLToPath(new URL(import.meta.url))),
   "..",
@@ -64,6 +66,9 @@ for (const [srcRel, dstName] of [
  */
 function bundleNode26Runtime(targetHelpersDir) {
   const realNode = NodeFS.realpathSync(process.env.N8GNULL_NODE_BIN?.trim() || process.execPath);
+  const nodeVersion = NodeChildProcess.execFileSync(realNode, ["--version"], { encoding: "utf8" }).trim();
+  if (nodeVersion !== "v26.15.0") throw new Error("Expected Node.js v26.15.0 to match NODE_LICENSE.txt");
+  const libraries = new Map();
   const destNode = NodePath.resolve(targetHelpersDir, "node");
   NodeFS.copyFileSync(realNode, destNode);
   NodeFS.chmodSync(destNode, 0o755);
@@ -113,6 +118,10 @@ function bundleNode26Runtime(targetHelpersDir) {
       const resolved = resolveDylib(dep, item.origDir);
       if (!resolved) throw new Error(`Cannot resolve bundled Node dependency: ${dep}`);
       const baseName = NodePath.basename(resolved);
+      if (libraries.has(baseName) && libraries.get(baseName) !== resolved) {
+        throw new Error(`Conflicting sources for ${baseName}`);
+      }
+      libraries.set(baseName, resolved);
       const destDylib = NodePath.join(targetHelpersDir, baseName);
       if (!NodeFS.existsSync(destDylib)) {
         NodeFS.copyFileSync(resolved, destDylib);
@@ -133,6 +142,7 @@ function bundleNode26Runtime(targetHelpersDir) {
       }
     }
   }
+  return nativeNotices(libraries, nodeVersion);
 }
 
 function stageServer() {
@@ -165,7 +175,10 @@ for (const file of [
 }
 NodeFS.copyFileSync(serverHelperBin, NodePath.resolve(helpersDir, "n8gnull-server"));
 NodeFS.chmodSync(NodePath.resolve(helpersDir, "n8gnull-server"), 0o755);
-bundleNode26Runtime(helpersDir);
+const notices = bundleNode26Runtime(helpersDir);
+for (const dir of [resDir, distDir]) {
+  NodeFS.writeFileSync(NodePath.join(dir, "NATIVE_LICENSES.txt"), notices);
+}
 NodeFS.cpSync(NodePath.join(staged, "dist"), resServerDir, {
   recursive: true,
   filter: (src) => !src.endsWith(".map"),
@@ -173,7 +186,7 @@ NodeFS.cpSync(NodePath.join(staged, "dist"), resServerDir, {
 NodeFS.cpSync(modules, NodePath.join(resServerDir, "node_modules"), { recursive: true });
 NodeFS.writeFileSync(
   NodePath.join(resServerDir, "package.json"),
-  JSON.stringify({ name: "n8gnull-server-bundle", type: "module", private: true }),
+  JSON.stringify({ name: "n8gnull-server-bundle", type: "module", private: true, license: "MIT AND OFL-1.1 AND CC-BY-4.0" }),
   "utf8",
 );
 

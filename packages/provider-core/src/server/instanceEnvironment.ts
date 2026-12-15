@@ -107,7 +107,9 @@ export const ensureIsolatedMcpServerDirectories = Effect.fnUntraced(function* (
 /**
  * Returns the isolated HOME/XDG/TMP environment overlay for a local stdio MCP server.
  */
-export function isolatedMcpServerEnvVars(paths: IsolatedMcpServerPaths): Readonly<Record<string, string>> {
+export function isolatedMcpServerEnvVars(
+  paths: IsolatedMcpServerPaths,
+): Readonly<Record<string, string>> {
   return {
     HOME: paths.home,
     USERPROFILE: paths.home,
@@ -152,6 +154,51 @@ function normalizeDriverDirectoryName(driver: string): string {
   return cleaned.length > 0 ? cleaned : "provider";
 }
 
+// Check the lexical paths first. An alias for the profile itself is fine, but a
+// redirected provider directory must never cause us to populate or chmod another home.
+function checkClaudeStatePaths(baseDir: string, root: string): void {
+  let current = NodePath.resolve(baseDir);
+  const check = (target: string) => {
+    if (NodeFS.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new Error("Claude's managed profile must not contain symbolic links to other state.");
+    }
+  };
+  for (const part of NodePath.relative(current, root).split(NodePath.sep)) {
+    current = NodePath.join(current, part);
+    check(current);
+  }
+  for (const part of [
+    "home",
+    "tmp",
+    "xdg",
+    "xdg/config",
+    "xdg/data",
+    "xdg/cache",
+    "xdg/state",
+    ".credentials.json",
+    ".claude.json",
+  ]) {
+    check(NodePath.join(root, part));
+  }
+}
+
+/** Claude Code keys macOS credentials by the config directory spelling. On first
+ * launch the final directory may still be missing. Resolve its nearest existing
+ * parent while leaving relative instance overrides relative to the child's cwd. */
+export function canonicalClaudeConfigDirectory(
+  directory: string,
+  platform: NodeJS.Platform,
+): string {
+  if (platform !== "darwin" || !NodePath.isAbsolute(directory)) return directory;
+  let parent = directory;
+  while (!NodeFS.lstatSync(parent, { throwIfNoEntry: false })) {
+    const next = NodePath.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  return NodePath.join(NodeFS.realpathSync.native(parent), NodePath.relative(parent, directory));
+}
+
 /**
  * Resolves the isolated directory tree for a provider driver instance under `<baseDir>/providers/`.
  * Default instances live at `<baseDir>/providers/<driver>/`; additional instances live at
@@ -173,6 +220,7 @@ export function resolveIsolatedProviderPaths(
         "instances",
         NodeCrypto.createHash("sha256").update(instanceId).digest("hex"),
       );
+  if (slug === "claude") checkClaudeStatePaths(baseDir, root);
   return {
     root,
     home: NodePath.join(root, "home"),
@@ -270,7 +318,7 @@ export const withVendorCliInstallPath = Effect.fnUntraced(function* (
   const directories = vendorCliInstallDirectories({
     platform,
     home: yield* HostProcess.HomeDirectory,
-    env: installEnv,
+    env: { ...(yield* HostProcess.Environment), ...installEnv },
     baseDir,
   });
   return prependPathDirectories(env, directories, platform);

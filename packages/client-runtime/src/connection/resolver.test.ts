@@ -197,7 +197,7 @@ describe("ConnectionResolver", () => {
         environmentId: ENVIRONMENT_ID,
         label: "Primary",
         httpBaseUrl: "http://127.0.0.1:3777",
-        wsBaseUrl: "ws://127.0.0.1:3777",
+        wsBaseUrl: "ws://127.0.0.1:3777?clientDevice=old&clientOwner=old",
       });
 
       expect(yield* broker.prepare(catalogEntry(target))).toEqual({

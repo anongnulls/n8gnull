@@ -363,6 +363,19 @@
       "includeInBundles": [
         "desktop"
       ]
+    },
+    {
+      "bundles": [
+        "web"
+      ],
+      "license": "CC-BY-4.0 AND OFL-1.1 AND Unicode-3.0",
+      "name": "Embedded data in @pierre/words (HTML named characters, STIX Two Math metrics and East Asian Width ranges)",
+      "sourceUrl": "https://github.com/pierrecomputer/pierre",
+      "noticeFiles": [
+        "scripts/licenses/caniuse-lite.LICENSE",
+        "scripts/licenses/STIXTwoMath-OFL.txt",
+        "scripts/licenses/Unicode-3.0.txt"
+      ]
     }
   ],
   "packageOverrides": [
@@ -1005,6 +1018,11 @@
           ]
         }
       ]
+    },
+    {
+      "name": "@pierre/words",
+      "license": "Apache-2.0 AND CC-BY-4.0 AND OFL-1.1 AND Unicode-3.0",
+      "noticePreamble": "The renderer uses Apache-2.0. Embedded WHATWG character references, STIX Two Math metrics and Unicode East Asian Width ranges have separate terms listed in the embedded data notices."
     }
   ]
 }

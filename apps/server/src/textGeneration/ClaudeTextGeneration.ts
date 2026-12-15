@@ -59,6 +59,24 @@ const CLAUDE_INVESTIGATION_ALLOWED = [
 // Denies override allows; block git --output/-o because allowed trailing args can otherwise write anywhere.
 const CLAUDE_INVESTIGATION_DENIED = ["Bash(git * --output*)", "Bash(git * -o *)"].join(",");
 
+// Settings can supply model and endpoint options. They must not redirect
+// the executable or change the isolated login selected by the provider.
+const CLAUDE_PROFILE_ENV = new Set([
+  "HOME",
+  "USERPROFILE",
+  "USER",
+  "LOGNAME",
+  "CLAUDE_CONFIG_DIR",
+  "PATH",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CACHE_HOME",
+  "TMP",
+  "TEMP",
+  "TMPDIR",
+]);
+
 // Credentials belong in the selected process environment. Never serialize
 // arbitrary settings to a CLI argument or a temporary settings file.
 function writerSettings(
@@ -70,7 +88,8 @@ function writerSettings(
     sources.flatMap((source) =>
       Predicate.isObject(source?.env)
         ? Object.entries(source.env).filter(
-            (entry): entry is [string, string] => typeof entry[1] === "string",
+            (entry): entry is [string, string] =>
+              typeof entry[1] === "string" && !CLAUDE_PROFILE_ENV.has(entry[0].toUpperCase()),
           )
         : [],
     ),
@@ -383,6 +402,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       }
       const command = ChildProcess.make(spawnCommand.command, spawnCommand.args, {
         env: childEnvironment,
+        extendEnv: false,
         cwd: workingDirectory,
         shell: spawnCommand.shell,
         stdin: {

@@ -309,9 +309,9 @@ function snapshotStorage(): Storage | undefined {
 
 type ListAnswerStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
 
-const LIST_SCOPE_INDEX_KEY = "t3.pullRequests.listScopes";
-const LIST_SCOPE_KEY_PREFIX = "t3.pullRequests.listScope:";
-const LEGACY_SNAPSHOT_KEY_PREFIX = "t3.pullRequests.list:";
+const LIST_SCOPE_INDEX_KEY = "n8gnull:pullRequests.listScopes";
+const LIST_SCOPE_KEY_PREFIX = "n8gnull:pullRequests.listScope:";
+const LEGACY_SNAPSHOT_KEY_PREFIX = "n8gnull:pullRequests.list:";
 const LIST_ANSWER_MAX_ENTRIES = 99;
 /**
  * A scope holds a page of rows per environment, so only the scopes visited most recently are
@@ -401,7 +401,10 @@ export function rememberPullRequestListAnswer(
       decodeListScopeIndex(storage.getItem(LIST_SCOPE_INDEX_KEY)),
       () => [],
     );
-    const kept = [key, ...index.filter((held) => held !== key)];
+    const kept = [
+      key,
+      ...index.filter((held) => held !== key && held.startsWith(LIST_SCOPE_KEY_PREFIX)),
+    ];
     for (const evicted of kept.slice(LIST_SCOPE_MAX_KEPT)) storage.removeItem(evicted);
     storage.setItem(key, encoded.value);
     storage.setItem(LIST_SCOPE_INDEX_KEY, JSON.stringify(kept.slice(0, LIST_SCOPE_MAX_KEPT)));

@@ -3,6 +3,8 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { officeFontCatalog, officeFontFiles } from "./lib/office-font-notices.mjs";
+
 const root = NodePath.resolve(import.meta.dirname, "..");
 const verbs = {
   install: "install",
@@ -177,6 +179,49 @@ export function validateServerChunks(chunks) {
   requireThat(external, "missing external SDK import in server build");
 }
 
+const wordsLicense = "Apache-2.0 AND CC-BY-4.0 AND OFL-1.1 AND Unicode-3.0";
+
+export function validateOfficeNotices(dirs, required, catalog = officeFontCatalog(), load = read) {
+  const aggregate = load("THIRD_PARTY_LICENSES.txt").replace(/\r\n/g, "\n");
+  for (const [face, { notices }] of catalog) {
+    for (const notice of notices) {
+      validateFont(face, notice);
+      requireThat(aggregate.includes(notice), "missing Office license in third-party notices " + face);
+    }
+  }
+  for (const dir of dirs) {
+    const licenseFile = NodePath.posix.join(NodePath.posix.dirname(dir), "third-party-licenses.json");
+    const { entries } = JSON.parse(load(licenseFile));
+    const renderer = entries.filter((entry) => entry.name === "@pierre/words");
+    requireThat(renderer.length === 1 && renderer[0].license === wordsLicense,
+      "missing renderer data licenses in " + licenseFile);
+    for (const [file, expected] of officeFontFiles(NodePath.resolve(root, dir), catalog)) {
+      const path = dir + "/" + file;
+      if (!dir.startsWith("release/")) requireThat(required.includes(path), "missing notice requirement " + path);
+      requireThat(load(path) === expected, "stale or empty Office notice " + path);
+    }
+  }
+}
+
+export function checkPackageNotices(notices) {
+  const identities = new Set(
+    Array.from(notices.matchAll(/^([^\s]+@[^\s]+) \[[^\n]+\]\nBundles: /gm), (match) => match[1]),
+  );
+  return (file, contents) => {
+    if (!/(?:^|\/)node_modules\/(?:@[^/]+\/)?[^/]+\/package\.json$/.test(file)) return;
+    const { name, version } = JSON.parse(contents);
+    requireThat(name && version && identities.has(name + "@" + version), "missing package notice for " + file);
+  };
+}
+
+export function validateNativeNotices(notices, files) {
+  const dylibs = files.filter((file) => file.endsWith(".dylib")).sort();
+  const listed = Array.from(notices.matchAll(/^Library: (.+)$/gm), (match) => match[1]).sort();
+  requireThat(notices.startsWith("Node.js v26.15.0 — see NODE_LICENSE.txt") &&
+    notices.includes("Additional dynamic libraries: " + dylibs.length + "\n") &&
+    JSON.stringify(listed) === JSON.stringify(dylibs), "native license inventory differs from app");
+}
+
 export function validateNoticeCopies(files, dir, load = read) {
   const names = new Map();
   if (!dir.endsWith("/assets")) {
@@ -250,6 +295,15 @@ export function validateMetadata(contract, strip, stubs) {
     strings(strip.requiredDistNotices, "requiredDistNotices", 1);
     strip.requiredDistNotices.forEach((entry) => localPath(entry));
   }
+  for (const notice of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", "LICENSE.md", "NOTICE.md",
+    "STIXTwoMath-OFL.txt", "Unicode-3.0.txt"]) {
+    requireThat(strip.requiredDistNotices?.includes("apps/web/deps/words/dist/" + notice),
+      "missing renderer notice requirement " + notice);
+  }
+  requireThat(strip.allowedWeakCopyleft?.some((entry) => entry.package === "@pierre/words" &&
+    entry.scope === "runtime" &&
+    entry.license === wordsLicense),
+    "missing renderer data registration");
   if (Object.hasOwn(strip, "pinnedBinaryDigests")) {
     record(strip.pinnedBinaryDigests, "pinnedBinaryDigests");
     for (const [rel, sha] of Object.entries(strip.pinnedBinaryDigests)) {

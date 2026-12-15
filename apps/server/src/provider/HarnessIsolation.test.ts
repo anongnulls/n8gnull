@@ -227,7 +227,9 @@ describe("Harness home and ambient-auth sentinel isolation", () => {
         Effect.provideService(HostProcess.Environment, { ...hostEnv, N8GNULL_HOME: forkHome }),
         Effect.provideService(HostProcess.Platform, "darwin"),
       );
-      expect(claudeEnv.CLAUDE_CONFIG_DIR).toBe(path.join(forkHome, "providers", "claude"));
+      expect(claudeEnv.CLAUDE_CONFIG_DIR).toBe(
+        yield* fs.realPath(path.join(forkHome, "providers", "claude")),
+      );
       expect(claudeEnv.HOME).toBe(path.join(forkHome, "providers", "claude", "home"));
       expect(claudeEnv.USER).toBe("sentinel-user");
       expect(claudeEnv.ANTHROPIC_API_KEY).toBeUndefined();

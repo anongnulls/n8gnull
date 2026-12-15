@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import { expect } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { mergeClaudeProcessEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import { processProbeSource } from "../testUtils/processProbe.ts";
 import {
   SYNTHETIC_CLAUDE_CAPABLE_MODEL,
@@ -98,17 +99,15 @@ function withFakeClaudeEnv<A, E, R>(
       FAKE_CLAUDE_EXPECTED_ENV: JSON.stringify(input.expectedEnv),
       FAKE_CLAUDE_CONFIG_DIR_MUST_BE: input.configDirMustBe,
     };
+    const config = decodeClaudeSettings(input.claudeConfig ?? {});
     const environment: NodeJS.ProcessEnv = {
-      ...Object.fromEntries(
-        Object.entries(hostEnv).filter(([name]) => !name.startsWith("FAKE_CLAUDE_")),
-      ),
+      ...(yield* mergeClaudeProcessEnvironment(config, undefined, hostEnv)),
       ...Object.fromEntries(
         Object.entries(fakeClaudeEnv).filter(([, value]) => value !== undefined),
       ),
       PATH: `${binDir}${pathDelimiter}${hostEnv.PATH ?? ""}`,
     };
 
-    const config = decodeClaudeSettings(input.claudeConfig ?? {});
     const textGeneration = yield* makeClaudeTextGeneration(
       config,
       environment,
@@ -147,8 +146,9 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
         }),
       );
       const settingsLog = path.join(root, "settings.json");
+      const hostHome = yield* HostProcess.HomeDirectory;
       const launchSettings = JSON.stringify({
-        env: { SHARED: "launch" },
+        env: { SHARED: "launch", CLAUDE_CONFIG_DIR: "/other-profile", HOME: hostHome },
         permissions: { allow: ["Bash(npm test:*)"], deny: ["Read(./keys/**)"] },
       });
       yield* withFakeClaudeEnv(
@@ -160,6 +160,8 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           expectedTools: "Read,Grep,Glob,Bash",
           settingsLog,
           expectedEnv: { ENDPOINT: "user", SHARED: "launch" },
+          configDirMustBe:
+            (yield* HostProcess.Platform) === "darwin" ? yield* fs.realPath(home) : home,
           claudeConfig: { homePath: home, launchArgs: `--settings '${launchSettings}'` },
         },
         (textGeneration) =>

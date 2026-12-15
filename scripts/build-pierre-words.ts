@@ -8,6 +8,14 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 const words = NodePath.resolve(import.meta.dirname, "../apps/web/deps/words");
+const repo = NodePath.resolve(import.meta.dirname, "..");
+// Retain the renderer's own Apache license and data attribution alongside
+// the enclosing distribution's notices, including in standalone WASM builds.
+const notices = [
+  "LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt",
+  "apps/web/deps/words/LICENSE.md", "apps/web/deps/words/NOTICE.md",
+  "scripts/licenses/STIXTwoMath-OFL.txt", "scripts/licenses/Unicode-3.0.txt",
+];
 const sourceCommit = "7c04b7f185a34ab3fd80aec53e7e6b9fb780619d";
 const hashes = {
   "LICENSE.md": "13d92be18d5ceac526f33cc96b6902a14d168f3e1d4b16be738f0fa70da7fe98",
@@ -40,9 +48,19 @@ function rebuild(): void {
     ],
     options,
   );
+  for (const file of notices) {
+    NodeFS.copyFileSync(NodePath.join(repo, file), NodePath.join(words, "dist", NodePath.basename(file)));
+  }
 }
 
 function verify(): void {
+  for (const file of notices) {
+    const copy = NodePath.join(words, "dist", NodePath.basename(file));
+    const source = NodeFS.readFileSync(NodePath.join(repo, file));
+    if (!source.length || !NodeFS.lstatSync(copy).isFile() || !source.equals(NodeFS.readFileSync(copy))) {
+      throw new Error("Missing or stale renderer notice " + file);
+    }
+  }
   const pkg = JSON.parse(NodeFS.readFileSync(NodePath.join(words, "package.json"), "utf8"));
   if (
     pkg.name !== "@pierre/words" ||

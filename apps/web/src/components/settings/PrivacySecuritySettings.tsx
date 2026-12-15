@@ -148,6 +148,112 @@ const VAULT_MODE_LABELS: Record<string, string> = {
 
 const isGrantTier = Schema.is(CookieGrantTier);
 
+// Earlier releases shared these keys with other apps on the same origin. Only
+// read them on request. Never rehydrate a store, attachment, command or grant.
+function reviewEarlierPrompts(): string[] {
+  const prompts: string[] = [];
+  for (const key of [
+    "t3code:prompt-stash:v2",
+    "t3code:prompt-stash:v1",
+    "t3code:composer-drafts:v1",
+  ]) {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) continue;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || !("state" in parsed)) continue;
+      const state = parsed.state;
+      if (!state || typeof state !== "object") continue;
+      const entries: unknown[] =
+        "entries" in state && Array.isArray(state.entries) ? state.entries : [];
+      const drafts = "draftsByThreadKey" in state ? state.draftsByThreadKey : null;
+      const values: unknown[] = drafts && typeof drafts === "object" ? Object.values(drafts) : [];
+      for (const item of [...entries, ...values]) {
+        if (
+          item &&
+          typeof item === "object" &&
+          "prompt" in item &&
+          typeof item.prompt === "string" &&
+          item.prompt.trim()
+        ) {
+          prompts.push(item.prompt);
+        }
+      }
+    } catch {
+      // A damaged record must not block recovery from the other stores.
+    }
+  }
+  return prompts;
+}
+
+function EarlierPromptText() {
+  const [review, setReview] = useState<{ prompts: string[]; index: number } | "blocked" | null>(
+    null,
+  );
+  const showing = review !== null;
+  const toggleReview = () => {
+    if (showing) return setReview(null);
+    try {
+      setReview({ prompts: reviewEarlierPrompts(), index: 0 });
+    } catch {
+      setReview("blocked");
+    }
+  };
+  return (
+    <SettingsSection id="privacy-earlier-prompts" title="Local prompt recovery">
+      <SettingsRow
+        title="Earlier stashes and drafts"
+        description="Earlier versions shared storage with other apps at this address. Only review your own data. Copy text without changing originals. Attachments and permissions stay separate."
+        control={
+          <Button size="sm" variant="outline" onClick={toggleReview} aria-expanded={showing}>
+            {showing ? "Hide text" : "Review text"}
+          </Button>
+        }
+      />
+      {review === "blocked" ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          Browser storage is unavailable.
+        </p>
+      ) : review && review.prompts.length === 0 ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          No earlier prompt text found at this address.
+        </p>
+      ) : review ? (
+        <div className="flex flex-col gap-2 pb-3">
+          <textarea
+            readOnly
+            spellCheck={false}
+            aria-label="Earlier prompt text"
+            className="min-h-32 resize-y rounded-md bg-muted p-3 text-sm text-foreground"
+            value={review.prompts[review.index]}
+          />
+          <div className="flex items-center justify-end gap-3">
+            <span className="text-sm text-muted-foreground" aria-live="polite">
+              {review.index + 1} of {review.prompts.length}
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={review.index === 0}
+              onClick={() => setReview({ ...review, index: review.index - 1 })}
+            >
+              Previous
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={review.index + 1 === review.prompts.length}
+              onClick={() => setReview({ ...review, index: review.index + 1 })}
+            >
+              Next
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </SettingsSection>
+  );
+}
+
 export function PrivacySecuritySettings() {
   const environment = usePrimaryEnvironment();
   const canEdit = useEnvironmentScope(
@@ -657,6 +763,7 @@ function PrivacyPanel({ connected, canEdit }: { connected: boolean; canEdit: boo
           description="The server can read the key from a local file with owner-only permissions, Linux systemd credentials or a supplied file descriptor."
         />
       </SettingsSection>
+      <EarlierPromptText />
     </SettingsPageContainer>
   );
 }

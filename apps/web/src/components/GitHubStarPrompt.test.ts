@@ -231,7 +231,7 @@ vi.mock("@t3tools/client-runtime/state/runtime", () => ({
 
 const environmentId = EnvironmentId.make("environment-1");
 const IDLE_MS = 30_000;
-const DISMISSED_KEY = "t3code:github-star-prompt:dismissed";
+const DISMISSED_KEY = "n8gnull:github-star-prompt:dismissed";
 
 function setEnvironment(id: EnvironmentId, state: Partial<MockEnvState> = {}) {
   const next: MockEnvState = {
@@ -324,7 +324,7 @@ function setup({
   clientSettingsState.listeners.clear();
   clientSettingsState.hydrationListeners.clear();
 
-  const store = new Map<string, string>([["t3code:github-star-prompt:sent", String(sent)]]);
+  const store = new Map<string, string>([["n8gnull:github-star-prompt:sent", String(sent)]]);
   if (localDismissed) store.set(DISMISSED_KEY, "true");
   vi.stubGlobal("document", {
     hasFocus: () => page.focused,

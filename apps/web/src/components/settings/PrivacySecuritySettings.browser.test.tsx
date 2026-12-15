@@ -219,3 +219,34 @@ describe("Privacy and security settings", () => {
     }
   });
 });
+
+it("reviews earlier prompt text only on request and never writes back", async () => {
+  connection.connected = false;
+  using server = mockServer();
+  const prior = "t3code:prompt-stash:v2";
+  const drafts = "t3code:composer-drafts:v1";
+  const stash = JSON.stringify({
+    state: { entries: [{ prompt: "Earlier prompt", files: ["ignored"] }] },
+  });
+  const draft = JSON.stringify({
+    state: { draftsByThreadKey: { a: { prompt: "Earlier draft" } } },
+  });
+  using reads = vi
+    .spyOn(Storage.prototype, "getItem")
+    .mockImplementation((key) => (key === prior ? stash : key === drafts ? draft : null));
+  using writes = vi.spyOn(Storage.prototype, "setItem");
+  using removes = vi.spyOn(Storage.prototype, "removeItem");
+  await using screen = await render(<PrivacySecuritySettings />);
+  expect(reads.mock.calls.some(([key]) => key.startsWith("t3code:"))).toBe(false);
+  await screen.getByRole("button", { name: "Review text" }).click();
+  const text = screen.getByRole("textbox", { name: "Earlier prompt text" });
+  await expect.element(text).toHaveValue("Earlier prompt");
+  await screen.getByRole("button", { name: "Next", exact: true }).click();
+  await expect.element(text).toHaveValue("Earlier draft");
+  await screen.getByRole("button", { name: "Hide text" }).click();
+  await expect.element(text).not.toBeInTheDocument();
+  expect(
+    [...writes.mock.calls, ...removes.mock.calls].some(([key]) => key.startsWith("t3code:")),
+  ).toBe(false);
+  expect(server.request).not.toHaveBeenCalled();
+});

@@ -3,7 +3,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { resetBrowserHistoryForTests, useBrowserHistoryStore } from "./browserHistoryStore";
 import { randomUUID } from "./lib/utils";
 
-const storageKey = "t3code:browser-history:v1";
+const storageKey = "n8gnull:browser-history:v1";
 const oldEntry = { url: "http://example.test/removed", lastVisitedAt: 1 };
 const otherEntry = { url: "http://example.test/other", lastVisitedAt: 2 };
 const page = { url: "http://localhost:3000/page", lastVisitedAt: 3, title: "Page" };
@@ -106,6 +106,25 @@ async function resetHistoryFixture() {
   await deleteHistoryDatabase();
   resetBrowserHistoryForTests();
 }
+
+it("opens only the app's own history database and ignores shared legacy keys", async () => {
+  await resetHistoryFixture();
+  const prior = "t3code:browser-history:v1";
+  const snapshot = JSON.stringify({ state: { byProjectKey: { a: [page] } }, version: 1 });
+  localStorage.setItem(prior, snapshot);
+  try {
+    using opened = vi.spyOn(IDBFactory.prototype, "open");
+    const fresh = await openHistoryDocument();
+    fresh.getState().recordVisit("b", otherEntry.url, otherEntry.lastVisitedAt);
+    await vi.waitFor(() => expect(opened).toHaveBeenCalledWith(storageKey, 1));
+    expect(opened.mock.calls.some(([name]) => name === prior)).toBe(false);
+    expect(fresh.getState().byProjectKey.a).toBeUndefined();
+    expect(localStorage.getItem(prior)).toBe(snapshot);
+  } finally {
+    localStorage.removeItem(prior);
+    await resetHistoryFixture();
+  }
+});
 
 it("moves the legacy snapshot into the shared database", async () => {
   await resetHistoryFixture();

@@ -30,6 +30,8 @@ const TEST_DIRS = [
 ];
 
 const EXPLICIT_TEST_FILES = [
+  "packages/client-runtime/src/authorization/remote.test.ts",
+  "packages/client-runtime/src/connection/resolver.test.ts",
   "packages/ssh/src/auth.test.ts",
   "packages/ssh/src/command.test.ts",
   "packages/ssh/src/config.test.ts",
@@ -67,6 +69,11 @@ const EXPLICIT_TEST_FILES = [
   "apps/server/src/provider/ProviderRegistry.test.ts",
   "apps/server/src/terminal/Manager.test.ts",
   "apps/web/src/onboarding/providerReadiness.logic.test.ts",
+  "apps/web/src/browserHistoryStore.test.ts",
+  "apps/web/src/browserStorageIsolation.test.ts",
+  "apps/web/src/themeBoot.test.ts",
+  "apps/web/src/uiStateStore.test.ts",
+  "apps/web/src/lib/backgroundActivityReporter.test.ts",
   "apps/web/src/worktreeLayoutApproval.test.ts",
   "apps/web/src/lib/bootError.test.ts",
   "apps/web/src/components/settings/settingsSearch.test.ts",

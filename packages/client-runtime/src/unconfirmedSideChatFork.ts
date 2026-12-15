@@ -31,7 +31,7 @@ export const sideChatHasStarted = (shell: {
 export function makeUnconfirmedSideChatForks(storage: () => UnconfirmedSideChatForkStorage) {
   const written = new Map<string, UnconfirmedSideChatFork | null>();
   const keyOf = (parent: ScopedThreadRef) =>
-    `t3code.side-chat-unconfirmed-fork.${parent.environmentId}.${parent.threadId}`;
+    `n8gnull:side-chat-unconfirmed-fork.${parent.environmentId}.${parent.threadId}`;
 
   const write = (parent: ScopedThreadRef, fork: UnconfirmedSideChatFork | null) => {
     const key = keyOf(parent);

@@ -7,7 +7,7 @@ const DEFAULT_HIDDEN_ENTRIES: typeof HiddenNavigationEntries.Type = [];
 
 export function useHiddenNavigationEntries() {
   return useLocalStorage(
-    "t3code.hiddenNavigationEntries",
+    "n8gnull:hiddenNavigationEntries",
     DEFAULT_HIDDEN_ENTRIES,
     HiddenNavigationEntries,
   );

@@ -2103,7 +2103,14 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     return yield* new TerminalProviderInstanceNotFoundError({ providerInstanceId });
   }
 
-  let resolved = yield* mergeProviderInstanceEnvironment(instance.environment, input.env ?? {});
+  const hostEnvironment = yield* HostProcess.Environment;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const baseDir =
+    Option.getOrUndefined(serverConfig)?.baseDir ??
+    resolveDefaultN8gnullBaseDir(yield* HostProcess.HomeDirectory, hostEnvironment);
+  let resolved = yield* mergeProviderInstanceEnvironment(instance.environment, input.env ?? {}, {
+    baseDir,
+  });
   let vendorCli = instance.driver === "antigravity";
   const extraUnset: Array<string> = [];
   if (instance.driver === "codex") {
@@ -2123,20 +2130,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
     }
   } else if (instance.driver === "claudeAgent") {
     vendorCli = true;
-    const config = decodeClaudeSettings(instance.config ?? {});
-    if (Option.isSome(config)) {
-      resolved = yield* makeClaudeEnvironment(config.value, resolved, providerInstanceId).pipe(
-        Effect.provideService(Path.Path, input.path),
-      );
-    }
     const platform = yield* HostProcess.Platform;
-    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-    const baseDir =
-      Option.getOrUndefined(serverConfig)?.baseDir ??
-      resolveDefaultN8gnullBaseDir(
-        yield* HostProcess.HomeDirectory,
-        yield* HostProcess.Environment,
-      );
     const isDefault = providerInstanceId === "claudeAgent" || providerInstanceId === "claude";
     const isolatedPaths = resolveIsolatedProviderPaths(
       baseDir,
@@ -2152,7 +2146,6 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
       ...resolved,
       HOME: keychainHome,
       USERPROFILE: keychainHome,
-      CLAUDE_CONFIG_DIR: resolved.CLAUDE_CONFIG_DIR?.trim() || isolatedPaths.root,
       XDG_CONFIG_HOME: resolved.XDG_CONFIG_HOME?.trim() || isolatedPaths.xdgConfig,
       XDG_DATA_HOME: resolved.XDG_DATA_HOME?.trim() || isolatedPaths.xdgData,
       XDG_STATE_HOME: resolved.XDG_STATE_HOME?.trim() || isolatedPaths.xdgState,
@@ -2174,19 +2167,25 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
         });
       }
     }
+    const config = decodeClaudeSettings(instance.config ?? {});
+    resolved = yield* makeClaudeEnvironment(
+      Option.getOrElse(config, () => ({ homePath: "" })),
+      resolved,
+      providerInstanceId,
+    ).pipe(Effect.provideService(Path.Path, input.path));
   }
   if (vendorCli) {
     // A sign-in terminal must find a CLI Set up just installed; Anthropic's installer leaves PATH
     // alone. The terminal overlays this env on the host's, so start from the host PATH.
     const windows = (yield* HostProcess.Platform) === "win32";
     const isPath = (name: string) => (windows ? name.toUpperCase() === "PATH" : name === "PATH");
-    const hostEnvironment = yield* HostProcess.Environment;
     const hostPath = Object.entries(hostEnvironment).filter(([name]) => isPath(name));
     const hasPath = Object.keys(resolved).some(isPath);
     // Install folders follow the env Set up installed with (host plus instance), not the request's.
     resolved = yield* withVendorCliInstallPath(
       hasPath ? resolved : { ...Object.fromEntries(hostPath), ...resolved },
-      yield* mergeProviderInstanceEnvironment(instance.environment, hostEnvironment),
+      hostEnvironment,
+      { baseDir },
     );
   }
 

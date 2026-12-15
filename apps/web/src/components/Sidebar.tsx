@@ -402,9 +402,9 @@ const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
 
 const REVEAL_ROW_CLASS_NAME =
   "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
-const SETTLED_SHELF_EXPANDED_KEY = "t3code:sidebar:settled-expanded";
-const SNOOZED_SHELF_EXPANDED_KEY = "t3code:sidebar:snoozed-expanded";
-const WORKING_SHELF_EXPANDED_KEY = "t3code:sidebar:working-expanded";
+const SETTLED_SHELF_EXPANDED_KEY = "n8gnull:sidebar:settled-expanded";
+const SNOOZED_SHELF_EXPANDED_KEY = "n8gnull:sidebar:snoozed-expanded";
+const WORKING_SHELF_EXPANDED_KEY = "n8gnull:sidebar:working-expanded";
 
 const inboxReturns = createInboxReturnTracker();
 

@@ -67,6 +67,25 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+it("keeps history and its local fallback in the same private namespace", async () => {
+  const name = "n8gnull:browser-history:v1";
+  const open = vi.fn(() => {
+    throw new Error("IndexedDB unavailable");
+  });
+  const storage = { getItem: vi.fn(() => null), setItem: vi.fn() };
+  vi.stubGlobal("window", { localStorage: storage });
+  vi.stubGlobal("indexedDB", { open });
+  try {
+    useBrowserHistoryStore.getState().recordVisit("local", "http://localhost:3000/page", 3);
+    await vi.waitFor(() => expect(storage.setItem).toHaveBeenCalledWith(name, expect.any(String)));
+    expect(open.mock.calls).toEqual([[name, 1]]);
+    expect(storage.getItem.mock.calls).toEqual([[name]]);
+  } finally {
+    vi.unstubAllGlobals();
+    resetBrowserHistoryForTests();
+  }
+});
+
 describe("normalizeHistoryUrl", () => {
   it("normalizes bare loopback hosts to http and keeps path/query", () => {
     expect(normalizeHistoryUrl("localhost:3000/admin?tab=1")).toBe(

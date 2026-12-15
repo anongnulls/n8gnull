@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import * as NodeModule from "node:module";
 
+import { isRuntimeExternalCliDependency } from "./cli-external-packages.ts";
 import type { Plugin } from "vite-plus";
 
 const THIRD_PARTY_LICENSES_FILE_NAME = "third-party-licenses.json";
@@ -56,6 +57,7 @@ interface PackageJson {
   readonly module?: unknown;
   readonly name?: unknown;
   readonly optionalDependencies?: Readonly<Record<string, string>>;
+  readonly peerDependencies?: Readonly<Record<string, string>>;
   readonly "react-native"?: unknown;
   readonly repository?: unknown;
   readonly sass?: unknown;
@@ -505,11 +507,12 @@ async function resolveDependencyPackage(
   return null;
 }
 
-function dependencyNames(packageJson: PackageJson): ReadonlyArray<string> {
+function dependencyNames(packageJson: PackageJson, includePeers: boolean): ReadonlyArray<string> {
   return [
     ...new Set([
       ...Object.keys(packageJson.dependencies ?? {}),
       ...Object.keys(packageJson.optionalDependencies ?? {}),
+      ...Object.keys(includePeers ? (packageJson.peerDependencies ?? {}) : {}),
     ]),
   ].sort((left, right) => left.localeCompare(right));
 }
@@ -587,12 +590,14 @@ async function collectProductionDependencyPackages(
   };
   const visited = new Set<string>();
 
-  const visitManifest = async (packageJsonPath: string, bundle: string): Promise<void> => {
+  const visitManifest = async (packageJsonPath: string, bundle: string, external = false): Promise<void> => {
     const packageJson = await readPackageJson(packageJsonPath);
-    for (const dependencyName of dependencyNames(packageJson)) {
+    // The local app installs external packages with their resolved peers.
+    for (const dependencyName of dependencyNames(packageJson, external)) {
       const resolved = await resolveDependencyPackage(dependencyName, packageJsonPath);
       if (!resolved) continue;
-      const visitKey = `${bundle}:${resolved.packageRoot}`;
+      const staged = external || isRuntimeExternalCliDependency(dependencyName);
+      const visitKey = `${bundle}:${staged}:${resolved.packageRoot}`;
       if (visited.has(visitKey)) continue;
       visited.add(visitKey);
 
@@ -617,7 +622,7 @@ async function collectProductionDependencyPackages(
         }
       }
 
-      await visitManifest(dependencyPackageJsonPath, bundle);
+      await visitManifest(dependencyPackageJsonPath, bundle, staged);
     }
   };
 

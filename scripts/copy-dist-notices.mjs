@@ -3,6 +3,8 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
+import { officeFontCatalog, officeFontFiles } from "./lib/office-font-notices.mjs";
+
 const repoRoot = NodePath.resolve(import.meta.dirname, "..");
 const fontNotice = "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt";
 const notices = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", fontNotice];
@@ -22,11 +24,15 @@ for (const relTarget of targets) {
   }
 }
 
-// Keep the notice beside each emitted WOFF2, including the server's copy of the client.
+// Include each compressed Office face and the terminal fallback wherever the client ships.
+const fonts = officeFontCatalog();
 for (const assets of ["apps/server/dist/client/assets", "apps/web/dist/assets"]) {
   const dir = NodePath.join(repoRoot, assets);
   if (!NodeFS.readdirSync(dir).some((name) => /^SymbolsNerdFontMono-Regular.*\.woff2$/.test(name))) {
     throw new Error(`Missing terminal font in ${assets}`);
   }
   NodeFS.copyFileSync(NodePath.join(repoRoot, fontNotice), NodePath.join(dir, NodePath.basename(fontNotice)));
+  for (const [file, text] of officeFontFiles(dir, fonts)) {
+    NodeFS.writeFileSync(NodePath.join(dir, file), text);
+  }
 }

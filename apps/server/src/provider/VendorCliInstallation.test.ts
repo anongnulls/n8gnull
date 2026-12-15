@@ -16,6 +16,7 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerConfig from "../config.ts";
 import * as VendorCliInstallation from "./VendorCliInstallation.ts";
 
 const testLayer = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
@@ -29,11 +30,17 @@ const claudeCli = `#!/bin/sh\nprintf '%s\\n' '2.1.400 (Claude Code)'\n`;
 const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function* (script: string) {
   const fs = yield* FileSystem.FileSystem;
   const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vendor-install-" });
+  const baseDir = `${home}/custom-profile`;
+  const toolsBin = `${baseDir}/tools/bin`;
   const scriptPath = `${home}/install.sh`;
   yield* fs.writeFileString(scriptPath, script.replaceAll("$T3_TEST_HOME", home));
   const service = yield* VendorCliInstallation.make({
     scriptCommand: () => ({ command: "/bin/sh", args: [scriptPath] }),
-  }).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+  }).pipe(
+    Effect.provideService(HostProcess.HomeDirectory, home),
+    Effect.provideService(HostProcess.Environment, { N8GNULL_HOME: `${home}/other-profile` }),
+    Effect.provide(ServerConfig.layerTest(home, baseDir)),
+  );
   // Only the tools the fixtures use, so a real CLI on this machine never answers the verify.
   const tools = `${home}/tools`;
   yield* fs.makeDirectory(tools);
@@ -41,8 +48,6 @@ const makeHarness = Effect.fn("VendorCliInstallation.test.makeHarness")(function
     const target = (yield* fs.exists(`/bin/${tool}`)) ? `/bin/${tool}` : `/usr/bin/${tool}`;
     yield* fs.symlink(target, `${tools}/${tool}`);
   }
-  const baseDir = `${home}/.n8gnull`;
-  const toolsBin = `${baseDir}/tools/bin`;
   const env = yield* withVendorCliInstallPath(
     { HOME: home, PATH: tools },
     { N8GNULL_HOME: baseDir },

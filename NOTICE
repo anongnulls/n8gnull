@@ -25,11 +25,10 @@ governed by their own licenses and terms, including:
   verbatim LICENSE.md and with bundled platform binary optionalDependencies
   stripped. Locally built .app bundles that include node_modules are strictly
   for personal local use and are NOT redistributable.
-- Local Node.js runtime and linked local Homebrew runtime dynamic libraries
-  copied into n8gnull.app/Contents/Helpers/ during local macOS packaging
-  (including libnode, libicu*, libabsl_*, libcrypto/libssl, libzstd, and
-  associated system-linked dependencies; MIT / Unicode-3.0 / Apache-2.0 /
-  BSD-3-Clause). See NODE_LICENSE.txt and THIRD_PARTY_LICENSES.txt.
+- The local macOS build copies Node.js 26.15.0 and its non-system dynamic
+  libraries into Contents/Helpers/. See Contents/Resources/NODE_LICENSE.txt
+  for Node.js and NATIVE_LICENSES.txt for the exact library inventory and
+  notices from this build.
 - Zero Electron, zero Chromium, and zero LGPL libffmpeg are bundled.
 
 2. Apache-2.0 & Third-Party Attribution Propagation
@@ -39,6 +38,8 @@ governed by their own licenses and terms, including:
 - @pierre/words and @pierre/wat-tools (Apache-2.0):
   Copyright 2025 Pierre Computer Company.
   Built locally from vendored sources under apps/web/deps/words.
+  Embedded runtime tables include WHATWG HTML entities (CC-BY-4.0), Unicode
+  EastAsianWidth (Unicode-3.0), and STIX Two Math metrics (SIL OFL 1.1).
 - @pierre/diffs@1.7.0-beta.4 (Apache-2.0, modified):
   Copyright 2025 Pierre Computer Company.
   Modified via patches/@pierre__diffs@1.7.0-beta.4.patch (Apache-2.0 §4(b)

@@ -18,7 +18,7 @@ export const DEFAULT_SANS_FONT_STACK =
 export const SYSTEM_MONO_FONT_FAMILIES = 'Menlo, Monaco, Consolas, "Liberation Mono"';
 export const DEFAULT_CODE_FONT_STACK = `${SYSTEM_MONO_FONT_FAMILIES}, monospace`;
 
-export const TYPOGRAPHY_ADVANCED_STORAGE_KEY = "t3code:typography-advanced";
+export const TYPOGRAPHY_ADVANCED_STORAGE_KEY = "n8gnull:typography-advanced";
 
 export function resolveTerminalFontPreference(input: {
   readonly advanced: boolean;

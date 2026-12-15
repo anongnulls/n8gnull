@@ -23,7 +23,6 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { randomUUID } from "./utils";
 
-const CLIENT_ID_STORAGE_KEY = "t3.backgroundActivity.clientId";
 const REPORT_INTERVAL_MS = 75_000;
 // Best-effort dedupe hint; capped tightly so stalled lookups cannot push renewals past 120s.
 const GENERATION_LOOKUP_TIMEOUT_MS = 2_000;
@@ -100,18 +99,6 @@ function stableScopeKey(environmentId: EnvironmentId, scope: BackgroundScope): s
   }
 }
 
-function getClientId(): string {
-  try {
-    const existing = window.localStorage.getItem(CLIENT_ID_STORAGE_KEY);
-    if (existing) return existing;
-    const next = randomUUID();
-    window.localStorage.setItem(CLIENT_ID_STORAGE_KEY, next);
-    return next;
-  } catch {
-    return "ephemeral-browser-client";
-  }
-}
-
 function resolveClientKind(): ClientActivityReportInput["clientKind"] {
   return window.desktopBridge ? "desktop-renderer" : "web";
 }
@@ -125,6 +112,7 @@ function wasRecentlyInteracted(lastInteractionAtMs: number, observedAtMs: number
 
 function createActivityReport(
   environmentId: EnvironmentId,
+  clientId: string,
   lastInteractionAtMs: number,
   observedAtMs: number,
 ): ClientActivityReportInput {
@@ -144,7 +132,7 @@ function createActivityReport(
   }
   return {
     environmentId,
-    clientId: getClientId(),
+    clientId,
     clientKind: resolveClientKind(),
     visible: document.visibilityState === "visible",
     focused: document.hasFocus(),
@@ -242,6 +230,8 @@ export const layer = Layer.effectDiscard(
     const layerScope = yield* Effect.scope;
     const reportRequests = yield* Queue.sliding<void>(1);
     const requestReport = () => Queue.offerUnsafe(reportRequests, undefined);
+    // A lease needs a stable ID only while this renderer reports to that environment.
+    const leaseIds = new Map<EnvironmentId, string>();
     const lastSentByEnvironment = new Map<EnvironmentId, LastSentReport>();
     const inFlightByEnvironment = new Map<EnvironmentId, ReportAttempt>();
     const latestAttemptByEnvironment = new Map<EnvironmentId, ReportAttempt>();
@@ -278,6 +268,7 @@ export const layer = Layer.effectDiscard(
     const resetEnvironmentTracking = (environmentId: EnvironmentId) => {
       cancelPendingLookup(environmentId);
       cancelPendingRetry(environmentId);
+      leaseIds.delete(environmentId);
       lastSentByEnvironment.delete(environmentId);
       inFlightByEnvironment.delete(environmentId);
       latestAttemptByEnvironment.delete(environmentId);
@@ -287,6 +278,7 @@ export const layer = Layer.effectDiscard(
 
     const pruneDisabledEnvironments = (enabledIds: ReadonlySet<EnvironmentId>) => {
       const trackedIds = new Set<EnvironmentId>([
+        ...leaseIds.keys(),
         ...lastSentByEnvironment.keys(),
         ...inFlightByEnvironment.keys(),
         ...latestAttemptByEnvironment.keys(),
@@ -484,7 +476,14 @@ export const layer = Layer.effectDiscard(
           const attemptReassertEpoch = reassertEpochByEnvironment.get(environmentId) ?? 0;
           const observedAtMs = yield* Clock.currentTimeMillis;
           const observedAtNanos = yield* Clock.monotonicTimeNanos;
-          const payload = createActivityReport(environmentId, lastInteractionAtMs, observedAtMs);
+          const clientId = leaseIds.get(environmentId) ?? randomUUID();
+          leaseIds.set(environmentId, clientId);
+          const payload = createActivityReport(
+            environmentId,
+            clientId,
+            lastInteractionAtMs,
+            observedAtMs,
+          );
           if (attemptIsRetry && !payload.visible) {
             return;
           }

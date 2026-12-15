@@ -1,6 +1,7 @@
 import type { ClaudeSettings, ProviderInstanceId } from "@t3tools/contracts";
 import {
   resolveDefaultN8gnullBaseDir,
+  canonicalClaudeConfigDirectory,
   resolveIsolatedProviderPaths,
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -51,8 +52,11 @@ export const withClaudeConfigDirectory = Effect.fn("withClaudeConfigDirectory")(
   base: NodeJS.ProcessEnv,
   instanceId?: ProviderInstanceId | string,
 ): Effect.fn.Return<NodeJS.ProcessEnv, never, Path.Path> {
-  const explicit = config.homePath.trim();
-  if (!explicit && base.CLAUDE_CONFIG_DIR?.trim()) return base;
-  const directory = yield* resolveClaudeHomePath(config, base, undefined, instanceId);
-  return { ...base, CLAUDE_CONFIG_DIR: directory };
+  const instance = !config.homePath.trim() && base.CLAUDE_CONFIG_DIR?.trim();
+  const directory =
+    instance || (yield* resolveClaudeHomePath(config, undefined, undefined, instanceId));
+  return {
+    ...base,
+    CLAUDE_CONFIG_DIR: canonicalClaudeConfigDirectory(directory, yield* HostProcess.Platform),
+  };
 });

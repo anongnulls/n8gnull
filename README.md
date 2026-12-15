@@ -37,6 +37,8 @@ For full build, linking, offline and troubleshooting steps, see [docs/INSTALL.md
 
 ## First use
 
+Earlier releases shared some browser storage keys with other apps on the same origin. This release leaves those records untouched and starts with separate drafts, history, preferences and permissions. To review earlier prompt text, use the same browser profile and address, then choose Settings → Privacy & security → Local prompt recovery → Review text. Copy only your own text. Attachments and permissions are never imported.
+
 - Run `node apps/server/dist/bin.mjs` to open the browser on either platform. Add `serve` for a foreground server without a browser. Keep pairing details private.
 - Open a trusted project. Configure a provider in Settings and review its executable, sign-in method and workspace access before starting a turn. Native controls such as the desktop folder picker require the app.
 - The [driver list](apps/server/src/provider/builtInDrivers.ts) includes Codex, Claude, Grok Build (Cursor), fx, OpenCode, Antigravity, Kiro, Pi, Muse Code, and ACP Registry. Have a compatible client available. Use a local `agy` executable for Antigravity. The [Grok Build adapter](packages/provider-cursor/src/server/sdk.ts) needs a separately installed `@cursor/sdk`. Set `N8GNULL_CURSOR_SDK_PATH` to its location.

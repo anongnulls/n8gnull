@@ -142,7 +142,10 @@ const {
   auditOAuthClientIds,
   binaryExtension,
   validateSdkLock,
+  checkPackageNotices,
+  validateNativeNotices,
   validateNoticeCopies,
+  validateOfficeNotices,
   validatePackagedSdk,
   validateServerChunks,
 } = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
@@ -342,6 +345,14 @@ function checkDistText(file: string, text: string, server: boolean): void {
 }
 
 function auditCompiledDist(): void {
+  const notices = textFile("THIRD_PARTY_LICENSES.txt");
+  const checkPackage = checkPackageNotices(notices);
+  const nodeLicense = textFile("scripts/licenses/NODE_LICENSE.txt");
+  if (NodeCrypto.createHash("sha256").update(nodeLicense).digest("hex") !==
+    "0c667031e71ba29d341d07617fc2a1f435736963c5f46e0c50a95d7032f16744" ||
+    !notices.includes("nodejs@26.15.0 [MIT]") || !notices.includes(nodeLicense.trim())) {
+    throw new Error("Missing or stale Node.js 26.15.0 license");
+  }
   const entries = ["apps/server/dist/bin.mjs", "apps/server/dist/client/index.html", "apps/web/dist/index.html"];
   const roots = ["apps/server/dist", "apps/web/dist"];
   const app = "release/n8gnull.app/Contents";
@@ -359,6 +370,8 @@ function auditCompiledDist(): void {
       app + "/Resources/NOTICE",
       app + "/Resources/THIRD_PARTY_LICENSES.txt",
       app + "/Resources/NODE_LICENSE.txt",
+      app + "/Resources/NATIVE_LICENSES.txt",
+      app + "/Resources/server/package.json",
       app + "/Resources/server/bin.mjs",
       app + "/Resources/server/client/index.html",
     );
@@ -372,8 +385,26 @@ function auditCompiledDist(): void {
     for (const dir of ["apps/server/dist/client/assets", "apps/web/dist/assets", "apps/server/dist", "apps/web/dist"]) {
       validateNoticeCopies(files, dir);
     }
+    const assets = ["apps/server/dist/client/assets", "apps/web/dist/assets"];
+    if (HostProcess.Platform.defaultValue() === "darwin") {
+      const packaged = app + "/Resources/server/client/assets";
+      validateNoticeCopies(files, packaged);
+      assets.push(packaged);
+    }
+    validateOfficeNotices(assets, strip.requiredDistNotices);
     if (HostProcess.Platform.defaultValue() === "darwin") {
       validateNoticeCopies(files, app + "/Resources");
+      if (textFile(app + "/Resources/NODE_LICENSE.txt") !== nodeLicense) {
+        throw new Error("Stale Node.js license in packaged app");
+      }
+      const native = textFile(app + "/Resources/NATIVE_LICENSES.txt");
+      if (native !== textFile("apps/desktop/dist/NATIVE_LICENSES.txt")) {
+        throw new Error("Stale native library notices in packaged app");
+      }
+      validateNativeNotices(native, NodeFS.readdirSync(NodePath.join(REPO_ROOT, app, "Helpers")));
+      if (JSON.parse(textFile(app + "/Resources/server/package.json")).license !== "MIT AND OFL-1.1 AND CC-BY-4.0") {
+        throw new Error("Missing or incomplete server bundle license");
+      }
       validateNoticeCopies(files, "apps/desktop/dist");
       const sdkPath = "node_modules/@anthropic-ai/claude-agent-sdk";
       validatePackagedSdk(
@@ -415,6 +446,7 @@ function auditCompiledDist(): void {
         throw new Error("SDK platform binary found in " + file);
       }
       const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
+      if (!ALLOW_MISSING_DIST) checkPackage(file, bytes);
       const text = bytes.toString("latin1");
       if (/^apps\/server\/dist\/[^/]+\.mjs(?:\.map)?$/.test(file)) serverChunks.push([file, text]);
       checkDistText(file, text, /\/server\/(?:dist\/)?[^/]+\.mjs(?:\.map)?$/.test(file));

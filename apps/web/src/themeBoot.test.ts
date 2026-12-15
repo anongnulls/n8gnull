@@ -13,7 +13,7 @@ import {
   toCanonicalThemeColor,
 } from "./themePalette";
 
-const THEME_STORAGE_KEY = "t3code:theme";
+const THEME_STORAGE_KEY = "n8gnull:theme";
 
 const bootScript = (() => {
   const match = indexHtml.match(/<script>([\s\S]*?)<\/script>/);
@@ -140,6 +140,15 @@ const CHARCOAL_DARK_ONLY = {
 };
 
 describe("index.html boot script", () => {
+  it("ignores another app's theme and appearance mode", () => {
+    expect(
+      runBootScript({
+        storage: { "t3code:theme": "dark", "t3code:theme-appearance-mode": "dark" },
+        prefersDark: false,
+      }).isDark,
+    ).toBe(false);
+  });
+
   const parityCases: ReadonlyArray<{
     name: string;
     storage: Record<string, string>;

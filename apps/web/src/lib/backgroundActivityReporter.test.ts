@@ -78,7 +78,7 @@ describe("layer", () => {
     vi.stubGlobal("window", {
       addEventListener: windowTarget.addEventListener.bind(windowTarget),
       removeEventListener: windowTarget.removeEventListener.bind(windowTarget),
-      localStorage: { getItem: () => "client", setItem: () => undefined },
+      localStorage: { getItem: vi.fn(() => "client"), setItem: vi.fn() },
     });
     vi.stubGlobal("document", {
       addEventListener: documentTarget.addEventListener.bind(documentTarget),
@@ -287,6 +287,11 @@ describe("layer", () => {
         yield* TestClock.adjust("1 second");
         expect(reports.map((report) => report.environmentId)).toEqual([envA, envB]);
 
+        const firstId = reports[0]!.clientId;
+        expect(firstId).toBeTruthy();
+        expect(firstId).not.toEqual(reports[1]!.clientId);
+        expect(window.localStorage.getItem).not.toHaveBeenCalled();
+        expect(window.localStorage.setItem).not.toHaveBeenCalled();
         reports.length = 0;
         const release = yield* observeBackgroundActivitySubscription({
           environmentId: envA,
@@ -296,6 +301,7 @@ describe("layer", () => {
         yield* TestClock.adjust("1 second");
         expect(reports.map((report) => report.environmentId)).toEqual([envA]);
 
+        expect(reports[0]!.clientId).toBe(firstId);
         yield* release;
       }),
   );

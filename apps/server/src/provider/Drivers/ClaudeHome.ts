@@ -117,9 +117,7 @@ export const mergeClaudeProcessEnvironment = Effect.fn("mergeClaudeProcessEnviro
   });
   let environment: NodeJS.ProcessEnv = { ...isolated.env };
   // Preserve explicit homePath over instance CLAUDE_CONFIG_DIR when configured.
-  if (config.homePath.trim().length > 0) {
-    environment = yield* withClaudeConfigDirectory(config, environment, id);
-  }
+  environment = yield* withClaudeConfigDirectory(config, environment, id);
   // On macOS, Claude Code derives its Keychain account name from USER; missing USER causes
   // stored OAuth logins to read as signed out under extendEnv: false.
   if (platform === "darwin" && !environment.USER?.trim()) {
@@ -196,7 +194,6 @@ export const makeClaudeContinuationGroupKey = Effect.fn("makeClaudeContinuationG
     const resolved = yield* makeClaudeEnvironment(config, environment, instanceId);
     const home = yield* resolveClaudeHomePath(config, resolved, undefined, instanceId);
     // Two instances that reach one Claude home through a symlink share sessions, so they can resume.
-    // Only the key uses the real path: the spawn keeps the literal path, which names the Keychain login.
     const canonicalHomePath = yield* fileSystem
       .realPath(home)
       .pipe(Effect.orElseSucceed(() => home));
@@ -221,9 +218,7 @@ const SAFE_POSIX_ENV_VALUE_PATTERN = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const ABSOLUTE_CONFIG_DIR_PATTERN = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 
 function quotePosixEnvValue(value: string): string {
-  return SAFE_POSIX_ENV_VALUE_PATTERN.test(value)
-    ? value
-    : `'${value.replaceAll("'", `'"'"'`)}'`;
+  return SAFE_POSIX_ENV_VALUE_PATTERN.test(value) ? value : `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
 function formatClaudeLoginCommand(
@@ -258,11 +253,7 @@ export const claudeSignedOutMessage = (input: {
       : "Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials.";
   }
   const resolvedPlatform = input.platform ?? HostProcess.Platform.defaultValue();
-  const loginCommand = formatClaudeLoginCommand(
-    configDir,
-    resolvedPlatform,
-    input.isolatedHomeDir,
-  );
+  const loginCommand = formatClaudeLoginCommand(configDir, resolvedPlatform, input.isolatedHomeDir);
   const managedWrapperHint =
     resolvedPlatform === "darwin" && input.isolatedHomeDir?.trim()
       ? " (or `n8gnull auth claude-login` to unlock the isolated macOS keychain automatically)"

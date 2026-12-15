@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts";
 import {
   buildIsolatedHarnessEnv,
+  canonicalClaudeConfigDirectory,
   ensureIsolatedMacOsKeychainSync,
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -323,8 +324,7 @@ const claudeLoginCommand = Command.make("claude-login", {
           })
         ) {
           return yield* new ClaudeLoginCliError({
-            detail:
-              "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+            detail: "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
           });
         }
       }
@@ -334,7 +334,7 @@ const claudeLoginCommand = Command.make("claude-login", {
           ChildProcess.make(flags.binary, ["auth", "login"], {
             env: {
               ...isolated.env,
-              CLAUDE_CONFIG_DIR: isolated.paths.root,
+              CLAUDE_CONFIG_DIR: canonicalClaudeConfigDirectory(isolated.paths.root, platform),
             },
             extendEnv: false,
             stdin: "inherit",
