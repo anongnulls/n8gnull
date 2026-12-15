@@ -73,6 +73,9 @@ catalog:
   unified: 11.0.5
 
 overrides:
+  "@legendapp/list>react-native": "-"
+  "@redis/client>@opentelemetry/api": "-"
+  "vitest>@opentelemetry/api": "-"
   # n8gnull zero-dep privacy/i18n no-op overrides
   "gt-react": "file:./packages/gt-noop"
   "gt-i18n": "file:./packages/gt-noop"
