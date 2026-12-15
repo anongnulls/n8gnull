@@ -44,7 +44,9 @@ export function isHostedStaticApp(url?: URL): boolean {
     return false;
   }
 
-  const hostedOrigin = originFromUrl(configuredHostedAppUrl());
+  // The fallback link points at the local server. Only an explicit deployment
+  // origin can opt a build into static hosting here.
+  const hostedOrigin = originFromUrl(import.meta.env.VITE_HOSTED_APP_URL?.trim() ?? "");
   return hostedOrigin !== null && (url ?? new URL(window.location.href)).origin === hostedOrigin;
 }
 

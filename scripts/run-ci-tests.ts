@@ -71,6 +71,7 @@ const EXPLICIT_TEST_FILES = [
   "apps/server/src/provider/HarnessIsolation.test.ts",
   "apps/server/src/provider/ProviderRegistry.test.ts",
   "apps/server/src/terminal/Manager.test.ts",
+  "apps/web/src/hostedPairing.test.ts",
   "apps/web/src/onboarding/providerReadiness.logic.test.ts",
   "apps/web/src/browserHistoryStore.test.ts",
   "apps/web/src/browserStorageIsolation.test.ts",

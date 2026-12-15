@@ -3,12 +3,33 @@ import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import {
   buildHostedPairingUrl,
   hasHostedPairingRequest,
+  isHostedStaticApp,
   readHostedPairingRequest,
 } from "./hostedPairing";
 
 describe("hostedPairing", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+  });
+
+  it("keeps local bootstrap active at the default pairing link origin", () => {
+    vi.stubEnv("VITE_HOSTED_APP_CHANNEL", "");
+    vi.stubEnv("VITE_HOSTED_APP_URL", "");
+    vi.stubEnv("VITE_HTTP_URL", "");
+    vi.stubEnv("VITE_WS_URL", "");
+    const local = new URL("http://127.0.0.1:3773/");
+    expect(isHostedStaticApp(local)).toBe(false);
+    expect(isHostedStaticApp(new URL("http://localhost:3773/"))).toBe(false);
+    expect(isHostedStaticApp(new URL("http://127.0.0.1:4040/"))).toBe(false);
+
+    const site = new URL("https://workspace.example.org/");
+    vi.stubEnv("VITE_HOSTED_APP_URL", site.href);
+    expect(isHostedStaticApp(site)).toBe(true);
+    expect(isHostedStaticApp(local)).toBe(false);
+    vi.stubEnv("VITE_HOSTED_APP_CHANNEL", "nightly");
+    expect(isHostedStaticApp(local)).toBe(true);
+    vi.stubEnv("VITE_HTTP_URL", local.href);
+    expect(isHostedStaticApp(site)).toBe(false);
   });
 
   it("reads hosted pairing host and query token parameters", () => {
