@@ -29,6 +29,9 @@ import { isExplicitRelativePath, isNetworkPath, isWindowsAbsolutePath } from "@t
 import { normalizeSearchQuery, PATH_QUERY_PREFIX_PATTERN } from "@t3tools/shared/searchRanking";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
+import { serverInternalPaths } from "../auth/serverInternalPaths.ts";
+import * as KnownWorkspaces from "./KnownWorkspaces.ts";
+import { withVerifiedDirectory } from "./verifiedFiles.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
@@ -183,10 +186,49 @@ export const make = Effect.gen(function* () {
   };
   const vcsProcess = yield* VcsProcess.VcsProcess;
 
+  const known = yield* KnownWorkspaces.KnownWorkspaces;
+  const policy = yield* serverInternalPaths;
+  const authorizeDirectory = Effect.fn("WorkspaceEntries.authorizeDirectory")(function* (
+    directory: string,
+    partialPath = directory,
+  ) {
+    const unavailable = (cause: unknown) =>
+      new WorkspaceEntriesReadDirectoryError({ partialPath, parentPath: directory, cause });
+    if (isNetworkPath(directory)) return yield* unavailable(new Error("Network path"));
+    const real = yield* Effect.tryPromise({
+      try: () => NodeFSP.realpath(directory),
+      catch: unavailable,
+    });
+    if (policy.isInternal(real) || !(yield* known.contains(real))) {
+      return yield* unavailable(new Error("Directory unavailable"));
+    }
+    return real;
+  });
+
+  // A cached result can outlive a link or its target. Recheck the canonical
+  // destination before returning paths, metadata or matching lines.
+  const visible = Effect.fnUntraced(function* (root: string, candidate: string) {
+    const real = yield* Effect.promise(() => NodeFSP.realpath(candidate).catch(() => null));
+    if (!real || policy.isInternal(real) || isNetworkPath(real)) return false;
+    if (!KnownWorkspaces.isWithinRoot(path, real, root) && !(yield* known.contains(real)))
+      return false;
+    return yield* Effect.promise(() =>
+      NodeFSP.lstat(real).then(
+        (stat) => stat.isDirectory() || (stat.isFile() && stat.nlink === 1),
+        () => false,
+      ),
+    );
+  });
+  const filterPaths = <A extends { readonly path: string }>(
+    root: string,
+    items: ReadonlyArray<A>,
+  ) =>
+    Effect.filter(items, (item) => visible(root, path.join(root, item.path)), { concurrency: 16 });
+
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
   ): Effect.fn.Return<string, WorkspaceEntriesError> {
-    return yield* workspacePaths.normalizeWorkspaceRoot(cwd);
+    return yield* authorizeDirectory(yield* workspacePaths.normalizeWorkspaceRoot(cwd));
   });
 
   // Refreshing goes through `get`, which restarts the map's idle timer, so idleness is measured
@@ -204,8 +246,9 @@ export const make = Effect.gen(function* () {
   const refresh: WorkspaceEntries["Service"]["refresh"] = Effect.fn("WorkspaceEntries.refresh")(
     function* (cwd, mode) {
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd).pipe(
-        Effect.orElseSucceed(() => cwd),
+        Effect.orElseSucceed(() => null),
       );
+      if (!normalizedCwd) return;
       for (const variant of WorkspaceSearchIndex.WORKSPACE_SEARCH_INDEX_VARIANTS) {
         const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, variant);
         if (!(yield* RcMap.has(workspaceSearchIndexes.rcMap, indexKey))) {
@@ -252,8 +295,12 @@ export const make = Effect.gen(function* () {
       const parentPath = endsWithSeparator ? resolvedInputPath : path.dirname(resolvedInputPath);
       const prefix = endsWithSeparator ? "" : path.basename(resolvedInputPath);
 
+      const root = yield* authorizeDirectory(parentPath, input.partialPath);
       const dirents = yield* Effect.tryPromise({
-        try: () => NodeFSP.readdir(parentPath, { withFileTypes: true }),
+        try: () =>
+          withVerifiedDirectory(root, (directory) =>
+            NodeFSP.readdir(directory, { withFileTypes: true }),
+          ),
         catch: (cause) =>
           new WorkspaceEntriesReadDirectoryError({
             cwd: input.cwd,
@@ -306,9 +353,12 @@ export const make = Effect.gen(function* () {
         }
       }
 
+      const allowed = yield* Effect.filter(entries, (entry) => visible(root, entry.fullPath), {
+        concurrency: 16,
+      });
       return {
         parentPath,
-        entries: entries.toSorted((left, right) =>
+        entries: allowed.toSorted((left, right) =>
           left.name.localeCompare(right.name, undefined, { numeric: true }),
         ),
       };
@@ -327,14 +377,15 @@ export const make = Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
         return yield* searchIndex.search(normalizedQuery, input.limit, input.kind, input.imageOnly);
       }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
-      if (input.kind === "directory" || input.imageOnly) return result;
+      const filtered = { ...result, entries: yield* filterPaths(normalizedCwd, result.entries) };
+      if (input.kind === "directory" || input.imageOnly) return filtered;
       const worktreeFiles = yield* findNestedWorktreeFiles(
         normalizedCwd,
         input.query,
-        result.entries,
+        filtered.entries,
       );
-      if (worktreeFiles.length === 0) return result;
-      const entries = [...worktreeFiles, ...result.entries];
+      if (worktreeFiles.length === 0) return filtered;
+      const entries = [...(yield* filterPaths(normalizedCwd, worktreeFiles)), ...filtered.entries];
       return {
         entries: entries.slice(0, input.limit),
         truncated: result.truncated || entries.length > input.limit,
@@ -421,10 +472,11 @@ export const make = Effect.gen(function* () {
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
     const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
     markSearched(indexKey, yield* Clock.currentTimeMillis);
-    return yield* Effect.gen(function* () {
+    const result = yield* Effect.gen(function* () {
       const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
       return yield* searchIndex.searchContents(input);
     }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
+    return { ...result, matches: yield* filterPaths(normalizedCwd, result.matches) };
   });
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
@@ -448,9 +500,14 @@ export const make = Effect.gen(function* () {
                   relativePath: directoryPath,
                 })
                 .pipe(Effect.mapError(toError));
-        const { entries, throughSymlink, nestedGitRoots } = yield* Effect.tryPromise({
+        const directory = yield* authorizeDirectory(target.absolutePath, directoryPath);
+        const {
+          entries: rawEntries,
+          throughSymlink,
+          nestedGitRoots,
+        } = yield* Effect.tryPromise({
           try: async () => {
-            const root = await NodeFSP.realpath(normalizedCwd);
+            const root = normalizedCwd;
             const isSameOrInside = (parent: string, child: string) => {
               const relativeChild = path.relative(parent, child);
               return (
@@ -459,18 +516,17 @@ export const make = Effect.gen(function* () {
                 !path.isAbsolute(relativeChild)
               );
             };
-            // `filesystem:read` covers the whole OS account, so links may lead out of the
-            // root, but not onto a share: Windows signs in to it with the user's credentials.
             const isListable = (resolved: string) =>
               isSameOrInside(root, resolved)
                 ? !path.relative(root, resolved).split(path.sep).includes(".git")
                 : !isNetworkPath(resolved) && !resolved.split(path.sep).includes(".git");
-            const directory = await NodeFSP.realpath(target.absolutePath);
             const relative = path.relative(root, directory);
             if (!isListable(directory) || target.relativePath.split("/").includes(".git")) {
               throw new Error("Directory must not be a network share or inside .git.");
             }
-            const children = await NodeFSP.readdir(directory, { withFileTypes: true });
+            const children = await withVerifiedDirectory(directory, (pinned) =>
+              NodeFSP.readdir(pinned, { withFileTypes: true }),
+            );
             // Reject canonical ancestors so "Expand all folders" cannot follow a cycle.
             let visitedFolders: Promise<ReadonlyArray<string>> | undefined;
             const loadVisitedFolders = () =>
@@ -541,6 +597,7 @@ export const make = Effect.gen(function* () {
           },
           catch: toError,
         });
+        const entries = yield* filterPaths(normalizedCwd, rawEntries);
         let gitRoot = "";
         let gitPrefix = "";
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
@@ -680,10 +737,11 @@ export const make = Effect.gen(function* () {
       }
       const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
       markSearched(indexKey, yield* Clock.currentTimeMillis);
-      return yield* Effect.gen(function* () {
+      const result = yield* Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
         return yield* searchIndex.list();
       }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
+      return { ...result, entries: yield* filterPaths(normalizedCwd, result.entries) };
     },
   );
 
@@ -756,7 +814,10 @@ export const make = Effect.gen(function* () {
       ),
     );
     return {
-      files: files.filter((file) => file !== null),
+      files: yield* filterPaths(
+        normalizedCwd,
+        files.filter((file) => file !== null),
+      ),
       truncated,
     };
   });

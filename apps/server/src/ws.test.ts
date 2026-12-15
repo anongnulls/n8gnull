@@ -9,6 +9,8 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
+  AuthFilesystemWriteScope,
+  AuthPreviewOperateScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -1797,7 +1799,7 @@ it.live.each([
             new WebSocket(
               `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
               {
-                origin: "t3code://app",
+                origin: "n8gnull://app",
               },
             ),
         ),
@@ -3397,6 +3399,7 @@ it.effect(
         const exits = yield* Queue.unbounded<string>();
         const services = Layer.mergeAll(
           layerUnusedConfigRpcServices,
+          Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
           Layer.mock(TaskFolders.TaskFolders)({
             layoutCommands: () => Effect.succeed({ commands: [{ ...approval, approved: true }] }),
           }),
@@ -7020,5 +7023,141 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
       { cwd: "/repo", localOnly: false },
       { cwd: "/repo", localOnly: true },
     ]);
+  }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+const discoveryAndCloneRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      | typeof WS_METHODS.subscribeDiscoveredLocalServers
+      | typeof WS_METHODS.sourceControlCloneRepository
+    > =>
+      tag !== WS_METHODS.subscribeDiscoveredLocalServers &&
+      tag !== WS_METHODS.sourceControlCloneRepository,
+  ),
+);
+
+it.effect("uses authenticated grants and stored projects for clone and preview requests", () =>
+  Effect.gen(function* () {
+    const previewUrl = "http://localhost:4321/preview";
+    const workspaceRoot = "/workspace";
+    const browser = yield* ServerBrowser.ServerBrowser;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const exercise = Effect.fnUntraced(function* (scopes: AuthEnvironmentScope[]) {
+      const observed: unknown[] = [];
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        Layer.succeed(ServerSettings.ServerSettingsService, {
+          ...settings,
+          getSettings: settings.getSettings.pipe(
+            Effect.map((saved) => ({
+              ...saved,
+              projectSettingsFolded: true,
+              defaultProjectScripts: [
+                {
+                  id: "dev",
+                  name: "dev",
+                  command: "start",
+                  icon: "play" as const,
+                  runOnWorktreeCreate: false,
+                  previewUrl,
+                },
+              ],
+            })),
+          ),
+        }),
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          listShells: () =>
+            Effect.succeed([
+              {
+                id: ProjectId.make("preview"),
+                title: "Preview",
+                workspaceRoot,
+                defaultModelSelection: null,
+                scripts: [
+                  {
+                    id: "dev",
+                    name: "dev",
+                    command: "start",
+                    icon: "play",
+                    runOnWorktreeCreate: false,
+                    previewUrl: "http://localhost:4321/private",
+                  },
+                ],
+                createdAt: "2026-01-05T00:00:00.000Z",
+                updatedAt: "2026-01-05T00:00:00.000Z",
+              },
+            ]),
+        }),
+        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
+          cloneRepository: (input) =>
+            Effect.gen(function* () {
+              const access = yield* SourceControlRepositoryService.CloneFilesystemAccess;
+              observed.push(yield* access);
+              return { cwd: input.destinationPath, remoteUrl: input.remoteUrl!, repository: null };
+            }),
+        }),
+        Layer.mock(PortScanner.PortDiscovery)({
+          trackAgent: () => () => undefined,
+          retain: Effect.void,
+          scan: (urls) =>
+            Effect.sync(() => {
+              observed.push(urls);
+              return [];
+            }),
+          subscribe: (input) =>
+            Effect.gen(function* () {
+              observed.push(
+                Effect.isEffect(input.configuredUrls)
+                  ? yield* input.configuredUrls
+                  : input.configuredUrls,
+              );
+            }),
+        }),
+        Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      );
+      const client = yield* RpcTest.makeClient(discoveryAndCloneRpcs).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("route-grants"),
+              subject: "route-grants",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            browser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+      yield* client[WS_METHODS.sourceControlCloneRepository]({
+        destinationPath: "/workspace/repo",
+        remoteUrl: "https://example.com/demo.git",
+      });
+      yield* client[WS_METHODS.subscribeDiscoveredLocalServers]({
+        configuredUrls: [previewUrl, "http://localhost:4321/private"],
+      }).pipe(Stream.runHead);
+      return observed;
+    }, Effect.scoped);
+    const limited = [AuthOrchestrationReadScope, AuthSourceControlWriteScope];
+    assert.deepEqual(yield* exercise(limited), [[], [], []]);
+    assert.deepEqual(
+      yield* exercise([...limited, AuthFilesystemWriteScope, AuthPreviewOperateScope]),
+      [[workspaceRoot], [previewUrl], [previewUrl]],
+    );
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

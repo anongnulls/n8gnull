@@ -1,3 +1,4 @@
+import { trimEndChars } from "@t3tools/shared/String";
 import { TextGenerationError } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -38,7 +39,7 @@ function sliceWholeGraphemes(value: string, maxUnits: number): string {
 
 export function sanitizeCommitSubject(raw: string): string {
   const singleLine = raw.trim().split(/\r?\n/g)[0]?.trim() ?? "";
-  const withoutTrailingPeriod = singleLine.replace(/[.]+$/g, "").trim();
+  const withoutTrailingPeriod = trimEndChars(singleLine, ".").trim();
   if (withoutTrailingPeriod.length === 0) {
     return "Update project files";
   }

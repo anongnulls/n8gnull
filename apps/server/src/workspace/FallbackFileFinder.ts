@@ -26,6 +26,8 @@ import type {
 } from "@ff-labs/fff-node";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
+
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".turbo", ".cache", "dist", "build"]);
 const MAX_SCAN_FILES = 25_000;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
@@ -69,7 +71,10 @@ class FallbackFileFinder {
   private scanPromise: Promise<void> | null = null;
   private destroyed = false;
 
-  constructor(basePath: string) {
+  private readonly excluded: ((canonicalPath: string) => boolean) | undefined;
+
+  constructor(basePath: string, excluded?: (canonicalPath: string) => boolean) {
+    this.excluded = excluded;
     this.basePath = basePath;
     this.scanPromise = this.runScan();
   }
@@ -86,13 +91,17 @@ class FallbackFileFinder {
       const absDir = relDir === "" ? this.basePath : NodePath.join(this.basePath, relDir);
       let entries: NodeFS.Dirent[];
       try {
-        entries = await NodeFSP.readdir(absDir, { withFileTypes: true });
+        if (this.excluded?.(absDir)) continue;
+        entries = await withVerifiedDirectory(absDir, (directory) =>
+          NodeFSP.readdir(directory, { withFileTypes: true }),
+        );
       } catch {
         continue;
       }
       for (const entry of entries) {
         if (files.length >= MAX_SCAN_FILES) break;
         const name = entry.name;
+        if (this.excluded?.(NodePath.join(absDir, name))) continue;
         if (entry.isDirectory()) {
           if (SKIP_DIRS.has(name)) continue;
           const rel = relDir === "" ? name : `${relDir}/${name}`;
@@ -104,10 +113,13 @@ class FallbackFileFinder {
           let size = 0;
           let modified = 0;
           try {
-            const st = await NodeFSP.stat(NodePath.join(this.basePath, rel));
+            const st = await NodeFSP.lstat(NodePath.join(this.basePath, rel));
+            if (!st.isFile() || st.nlink !== 1) continue;
             size = st.size;
             modified = Math.floor(st.mtimeMs / 1000);
-          } catch {}
+          } catch {
+            continue;
+          }
           files.push({
             relativePath: normalizeRel(rel),
             fileName: name,
@@ -214,7 +226,8 @@ class FallbackFileFinder {
     }
 
     if (q !== "") scored.sort((a, b) => b.score - a.score);
-    const slice = scored.slice(0, pageSize);
+    const offset = options?.pageIndex ?? 0;
+    const slice = scored.slice(offset, offset + pageSize);
     return okResult({
       items: slice.map((entry) => entry.item),
       scores:
@@ -296,7 +309,16 @@ class FallbackFileFinder {
       if (file.size <= 0 || file.size > maxFileSize) continue;
       let buf: Buffer;
       try {
-        buf = await NodeFSP.readFile(NodePath.join(this.basePath, file.relativePath));
+        const name = NodePath.join(this.basePath, file.relativePath);
+        if (this.excluded?.(name)) continue;
+        const handle = await openVerifiedFile(name);
+        try {
+          const stat = await handle.stat();
+          if (!stat.isFile() || stat.size > maxFileSize) continue;
+          buf = await handle.readFile();
+        } finally {
+          await handle.close();
+        }
       } catch {
         continue;
       }
@@ -379,6 +401,9 @@ class FallbackFileFinder {
   }
 }
 
-export function createFallbackFileFinder(basePath: string): Result<FileFinderType> {
-  return okResult(new FallbackFileFinder(basePath) as unknown as FileFinderType);
+export function createFallbackFileFinder(
+  basePath: string,
+  excluded?: (canonicalPath: string) => boolean,
+): Result<FileFinderType> {
+  return okResult(new FallbackFileFinder(basePath, excluded) as unknown as FileFinderType);
 }

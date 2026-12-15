@@ -91,13 +91,13 @@ return the answer on a later call. A handler that requests input has to tolerate
 
 ## Files and asset URLs
 
-Project membership alone does not isolate a filesystem. A session with `filesystem:read` can
-read some host files outside a workspace. The
-[workspace file API](../../apps/server/src/workspace/WorkspaceFileSystem.ts) applies separate
-restrictions to server state, network paths and writes. The
-[filesystem tests](../../apps/server/src/workspace/WorkspaceFileSystem.test.ts) include reads
-outside a project and rejected writes through absolute paths, escaping links and Git directories.
-These checks apply to that API. A shell command runs with the host permissions available to it.
+The [workspace file API](../../apps/server/src/workspace/WorkspaceFileSystem.ts) and folder
+search limit `filesystem:read` to registered projects, tracked folders and eligible worktrees.
+An absolute path or a link into another registered workspace can still open that workspace’s
+files. The server excludes its secrets directory and state databases. File opens reject
+ambiguous hard links. Writes stay inside the selected workspace and exclude Git metadata.
+The [filesystem tests](../../apps/server/src/workspace/WorkspaceFileSystem.test.ts) cover alias
+changes during reads and writes. A shell command runs with the host permissions available to it.
 
 [Signed asset URLs](../../apps/server/src/assets/AssetAccess.ts) grant access to whoever holds
 the URL. A local file URL can be bound to the file's device and inode. A workspace HTML preview

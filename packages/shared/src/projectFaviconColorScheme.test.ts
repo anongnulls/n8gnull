@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveProjectFaviconColorScheme } from "./projectFaviconColorScheme.ts";
+import {
+  resolveProjectFaviconColorScheme,
+  resolveSvgColorScheme,
+} from "./projectFaviconColorScheme.ts";
 
 const svgDataUrl = (svg: string) =>
   `data:image/svg+xml;base64,${Buffer.from(svg, "utf8").toString("base64")}`;
@@ -37,5 +40,33 @@ describe("resolveProjectFaviconColorScheme", () => {
 
     expect(resolveProjectFaviconColorScheme(png, "dark")).toBe(png);
     expect(resolveProjectFaviconColorScheme(remote, "dark")).toBe(remote);
+  });
+});
+
+describe("resolveSvgColorScheme", () => {
+  it("ignores fake roots and styles in comments and handles mixed case media", () => {
+    const comment = "<!-- <svg><style>svg{color:red}</style></svg> -->";
+    const styles = '<STYLE media="(prefers-color-scheme: dark)">svg{color:blue}</STYLE>';
+    const icon = comment + "<svg>" + styles + "</svg>";
+    expect(resolveSvgColorScheme(icon, "dark")).toBe(
+      comment + '<svg color="blue"><STYLE>svg{color:blue}</STYLE></svg>',
+    );
+    expect(resolveSvgColorScheme(icon, "light")).toBe(comment + "<svg></svg>");
+  });
+
+  it("leaves markup in another attribute and CDATA intact", () => {
+    const attributes = " data-info=\" color='red'\"";
+    const style = "<style><![CDATA[:root{color:green}]]></style>";
+    expect(resolveSvgColorScheme("<svg" + attributes + ">" + style + "</svg>", "light")).toBe(
+      '<svg color="green"' + attributes + ">" + style + "</svg>",
+    );
+  });
+
+  it("does not partially rewrite nested or incomplete markup", () => {
+    const prefix = "<svg><style>svg{color:blue}</style>";
+    const incomplete = prefix + "<!--".repeat(20_000);
+    const nested = prefix + "<style><style></style></style></svg>";
+    expect(resolveSvgColorScheme(incomplete, "dark")).toBe(incomplete);
+    expect(resolveSvgColorScheme(nested, "dark")).toBe(nested);
   });
 });

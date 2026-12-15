@@ -7,6 +7,8 @@ import * as NodeStream from "@effect/platform-node/NodeStream";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
+import { openVerifiedFile } from "../workspace/verifiedFiles.ts";
+
 class MediaFileOpenError extends Schema.TaggedError<MediaFileOpenError>()("MediaFileOpenError", {
   path: Schema.String,
   cause: Schema.Defect(),
@@ -38,6 +40,38 @@ export interface OpenMediaFile {
   readonly handle: NodeFSP.FileHandle;
   readonly info: NodeFS.BigIntStats;
 }
+
+/** Icon files must stay below their authorized directory through the final open. */
+export const openIconFile = Effect.fn("openIconFile")(function* (
+  path: string,
+  identity?: { readonly device: string; readonly inode: string },
+) {
+  const handle = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => openVerifiedFile(path),
+      catch: (cause) => new MediaFileOpenError({ path, cause }),
+    }),
+    (handle) => Effect.promise(() => handle.close()),
+  );
+  const info = yield* Effect.tryPromise({
+    try: () => handle.stat({ bigint: true }),
+    catch: (cause) => new MediaFileStatError({ path, cause }),
+  });
+  if (!info.isFile() || info.ino === 0n) return null;
+  if (
+    identity &&
+    (info.dev.toString() !== identity.device || info.ino.toString() !== identity.inode)
+  ) {
+    return null;
+  }
+  return { handle, info } satisfies OpenMediaFile;
+});
+
+export const readIconFile = (path: string, file: OpenMediaFile) =>
+  Effect.tryPromise({
+    try: () => file.handle.readFile(),
+    catch: (cause) => new MediaFileReadError({ path, cause }),
+  });
 
 const realpathLikeFileSystem = (filePath: string) =>
   new Promise<string>((resolve, reject) => {

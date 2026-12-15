@@ -1089,6 +1089,42 @@ function stripMarkdownLinks(text: string): string {
   return out + text.slice(cursor);
 }
 
+// Index runs once. A closing run may be wider than its opener: the extra ticks
+// are part of the code, and we prefer the widest possible opening delimiter.
+function maskInlineCode(line: string, code: string[]): string {
+  const runs = Array.from(line.matchAll(/`+|[\u2028\u2029]/g));
+  let widest = 0;
+  const following: number[] = [];
+  for (let i = runs.length - 1; i >= 0; i--) {
+    following[i] = widest;
+    const token = runs[i]![0];
+    widest = token.startsWith("`") ? Math.max(widest, token.length) : 0;
+  }
+
+  let out = "";
+  let copied = 0;
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i]!;
+    if (!run[0].startsWith("`")) continue;
+    const size = run[0].length;
+    // A single run can also surround a nonempty string of literal backticks.
+    const within = Math.floor((size - 1) / 2);
+    const width = Math.min(size, Math.max(within, following[i]!));
+    if (width === 0) continue;
+    const start = run.index + width;
+    if (width > within) {
+      do i++;
+      while (runs[i]![0].length < width);
+    }
+    const close = runs[i]!;
+    const end = close.index + close[0].length;
+    const inner = line.slice(start, end - width);
+    out += line.slice(copied, run.index) + `\0${code.push(inner) - 1}\0`;
+    copied = end;
+  }
+  return out + line.slice(copied);
+}
+
 /**
  * The first prose sentence of a reply, as one line of plain text: headings, tables, and fenced
  * code blocks are skipped; indented text is a fallback. List marks, code, emphasis, and links read as words.
@@ -1136,10 +1172,10 @@ export function workflowOneLine(text: string): string {
     indented?.trim() ??
     "";
   const code: string[] = [];
-  const stripped = line
-    .replace(/^(?:>\s*)+/, "")
-    .replace(/^([-*]|\d+\.)\s+/, "")
-    .replace(/(`+)(.+?)\1(?!`)/g, (_, _ticks, inner: string) => `\0${code.push(inner) - 1}\0`);
+  const stripped = maskInlineCode(
+    line.replace(/^(?:>\s*)+/, "").replace(/^([-*]|\d+\.)\s+/, ""),
+    code,
+  );
   const plain = stripMarkdownLinks(stripped)
     .replace(/(?<![\p{L}\p{M}\p{N}_/])(__|_)(\S(?:.*?\S)?)\1(?![\p{L}\p{M}\p{N}_/])/gu, "$2")
     // A glob star is not an emphasis delimiter: none opens beside a path separator or as `*.ext`,

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the index swap holds Git's lock, so it runs synchronously
 import * as NodeFS from "node:fs";
+import { checkedCwdCommand } from "../process/checkedCwd.ts";
 
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -1319,14 +1320,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * Every hook Git's configuration defines, from all of its files and whatever they include.
    * Asked with hooks on and not through `execute`, as the hooks directory is below.
    */
-  const readConfiguredHooks = Effect.fnUntraced(function* (cwd: string) {
+  const readConfiguredHooks = Effect.fnUntraced(function* (cwd: string, cwdIdentity?: string) {
     const args = ["config", "--null", "--get-regexp", "^hook\\..+\\.(command|event|enabled)$"];
     // `git config` alone reads only the file `GIT_CONFIG` names, and a push reads all of them.
     const env = { GIT_CONFIG: undefined };
     const command = { operation: "GitVcsDriver.configuredHooks", cwd, args, env };
-    const listed = yield* executeRaw({ ...command, allowNonZeroExit: true }).pipe(
-      Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
-    );
+    const listed = yield* executeRaw({
+      ...command,
+      ...(cwdIdentity === undefined ? {} : { cwdIdentity }),
+      allowNonZeroExit: true,
+    }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }));
     // Git exits 1 when no key matches.
     if (listed.exitCode === 1 && listed.stdout === "") return [];
     const unreadable = new GitCommandError({
@@ -1550,7 +1553,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       off: configured.map((hook) => hook.name),
     });
     if (policy._tag === "none" || input.pushes !== true) {
-      return none(yield* readConfiguredHooks(input.cwd));
+      return none(yield* readConfiguredHooks(input.cwd, input.cwdIdentity));
     }
     const { configured, run } = yield* readPushHooks(input.cwd);
     if (run === null) return none(configured);
@@ -1626,9 +1629,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
+        const invocation =
+          commandInput.cwdIdentity === undefined
+            ? { command: executable, args: spawnArgs }
+            : checkedCwdCommand(hostPlatform, commandInput.cwdIdentity, executable, spawnArgs);
         const child = yield* commandSpawner
           .spawn(
-            ChildProcess.make(executable, spawnArgs, {
+            ChildProcess.make(invocation.command, invocation.args, {
               cwd: commandInput.cwd,
               env: spawnEnv,
               // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.

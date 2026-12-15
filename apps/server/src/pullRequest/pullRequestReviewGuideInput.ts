@@ -5,10 +5,19 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 const SETTLED_REMARK_CHARS = 200;
 
 function oneLine(text: string): string {
-  const flat = text
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  // Keep a separator at each removed marker so its neighbors cannot form a new one.
+  const parts: string[] = [];
+  let at = 0;
+  for (;;) {
+    const start = text.indexOf("<!--", at);
+    if (start < 0) break;
+    const end = text.indexOf("-->", start + 4);
+    if (end < 0) break;
+    parts.push(text.slice(at, start));
+    at = end + 3;
+  }
+  parts.push(text.slice(at));
+  const flat = parts.join(" ").replace(/\s+/g, " ").trim();
   if (flat.length <= SETTLED_REMARK_CHARS) return flat;
   const end = splitsSurrogatePair(flat, SETTLED_REMARK_CHARS)
     ? SETTLED_REMARK_CHARS - 1

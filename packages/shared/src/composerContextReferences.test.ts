@@ -508,12 +508,19 @@ describe("threadLinkContextReferences", () => {
   const reference = (environmentId: string, threadId: string, label: string) =>
     `[${label}](t3-context://v1/thread/${threadContextRecord(thread(environmentId, threadId), label).contextId})`;
 
+  it("keeps a remote thread URL as text", () => {
+    const url = "https://app.t3.codes/threads/env-1/t1";
+    const pasted = threadLinkContextReferences(url, [], () => "Title");
+    expect(pasted.text).toBe(url);
+    expect(pasted.records).toEqual([]);
+  });
+
   it("makes a chip of a copied link, a v2 link, and a labeled link, titled here", () => {
     const pasted = threadLinkContextReferences(
       [
-        "https://app.t3.codes/threads/env-1/t1",
+        "http://127.0.0.1:3773/threads/env-1/t1",
         "<t3-thread://v2/env-1/t2>",
-        "[Written](https://app.t3.codes/threads/env-2/t3)",
+        "[Written](http://127.0.0.1:3773/threads/env-2/t3)",
       ].join(" "),
       [],
       ({ threadId }) => (threadId === "t3" ? undefined : `Title ${threadId}`),

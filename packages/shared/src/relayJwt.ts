@@ -8,6 +8,8 @@ import * as Jwt from "effect/jose/Jwt";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
+import { trimEndChars } from "./String.ts";
+
 export const RELAY_LINK_PROOF_TYP = "t3-env-link+jwt";
 export const RELAY_MINT_REQUEST_TYP = "t3-cloud-mint+jwt";
 export const RELAY_HEALTH_REQUEST_TYP = "t3-cloud-health+jwt";
@@ -46,7 +48,7 @@ export class RelayJwtError extends Schema.TaggedError<RelayJwtError>()("RelayJwt
 export type RelayJwtClaims = Readonly<Record<string, Schema.Json>>;
 
 export function normalizeRelayIssuer(value: string): string {
-  return value.trim().replace(/\/+$/gu, "");
+  return trimEndChars(value.trim(), "/");
 }
 
 /** Reads claims without verifying them. Never authorize on the result. */

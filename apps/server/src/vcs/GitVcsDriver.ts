@@ -55,6 +55,8 @@ import * as VcsDriver from "./VcsDriver.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
 export interface ExecuteGitInput {
+  /** Device and inode of a directory held open for this command. */
+  readonly cwdIdentity?: string;
   readonly operation: string;
   readonly cwd: string;
   readonly args: ReadonlyArray<string>;

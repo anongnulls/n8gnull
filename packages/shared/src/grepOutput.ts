@@ -17,10 +17,24 @@ const FILE_HEADING = /^File: (.+)$/;
 // OpenCode and Gemini put a space after the colon; ripgrep's `--heading` lines start right after it.
 const NUMBERED_LINE = /^\s*(?:(?:Line |L)(\d+): ?|(\d+):)(.*)$/;
 const CONTEXT_LINE = /^\s*\d+-/;
-const PATH_LINE_TEXT = /^(\S.*?):(\d+):(.*)$/;
 const COLON_HEADING = /^(\S.*):$/;
 const OPENCODE_NUMBERED_LINE = /^\s+Line \d+:/;
 const RIPGREP_NUMBERED_LINE = /^\d+:/;
+
+function parseInlineMatch(line: string) {
+  if (!/^\S/.test(line) || /[\r\n\u2028\u2029]/.test(line)) return;
+  // The first :number: after the leading path character separates the text.
+  const separator = /:\d+:/g;
+  separator.lastIndex = 1;
+  const match = separator.exec(line);
+  if (match) {
+    return {
+      fileName: line.slice(0, match.index),
+      line: Number(match[0].slice(1, -1)),
+      text: line.slice(separator.lastIndex),
+    };
+  }
+}
 
 /**
  * Grep tool text as one result per matched line, from ripgrep's `path:line:text` and `--heading`
@@ -75,14 +89,10 @@ export function parseGrepOutput(
     // `dir/a:12:b.txt:` is both an inline match and an OpenCode heading; an indented `Line N:` next decides.
     const colonHeading = COLON_HEADING.exec(line.trimEnd());
     const inline =
-      colonHeading && OPENCODE_NUMBERED_LINE.test(nextLine) ? null : PATH_LINE_TEXT.exec(line);
+      colonHeading && OPENCODE_NUMBERED_LINE.test(nextLine) ? null : parseInlineMatch(line);
     if (ripgrepFormat !== "inline" && RIPGREP_NUMBERED_LINE.test(nextLine)) {
       // Two inline rows can also look like a bare heading and its numbered match.
-      if (
-        ripgrepFormat === undefined &&
-        PATH_LINE_TEXT.test(nextLine) &&
-        PATH_LINE_TEXT.test(trimmed)
-      ) {
+      if (ripgrepFormat === undefined && parseInlineMatch(nextLine) && parseInlineMatch(trimmed)) {
         return undefined;
       }
       file = line;
@@ -91,7 +101,7 @@ export function parseGrepOutput(
     }
     if (inline) {
       ripgrepFormat = "inline";
-      matches.push({ fileName: inline[1] ?? "", line: Number(inline[2]), text: inline[3] ?? "" });
+      matches.push(inline);
       continue;
     }
     if (colonHeading) {

@@ -80,7 +80,7 @@ const RAW_HEADING = /<h[12][\s/>]/i;
 const VOID = new Set("area base br col embed hr img input link meta source track wbr".split(" "));
 
 const TAG =
-  /<(\/?)([a-zA-Z][\w:-]*)((?:[\t\n\f\r ]+[^\t\n\f\r "'>/=]+(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r "'=<>`]+))?)*)[\t\n\f\r ]*(\/?)>|<!--(?:-?>|[\s\S]*?-->)|<![^>]*>|<\?[\s\S]*?\?>/g;
+  /<(\/?)([a-zA-Z][\w:-]*)((?:[\t\n\f\r ]+[^\t\n\f\r "'>/=]+(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"[^"]*"|'[^']*'|[^\t\n\f\r "'=<>`]+))?)*)[\t\n\f\r ]*(\/?)>|<!|<\?/g;
 const ATTRIBUTE =
   /([^\t\n\f\r "'>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r "'=<>`]+)))?/g;
 
@@ -196,11 +196,41 @@ function tokenize(html: string, offsetOf: (byte: number) => number): Tokenized {
     if (previous?.type === "text") previous.value += value;
     else parent.children.push({ type: "text", value } as Text);
   };
-  for (const match of html.matchAll(TAG)) {
+  // Consume declarations separately. After a missing terminator, later openers
+  // of the same kind cannot close either, so never rescan that suffix.
+  const tags = new RegExp(TAG);
+  const missing = new Set<string>();
+  const after = (delimiter: string, start: number) => {
+    if (missing.has(delimiter)) return -1;
+    const end = html.indexOf(delimiter, start);
+    if (end === -1) {
+      missing.add(delimiter);
+      return -1;
+    }
+    return end + delimiter.length;
+  };
+  for (let match; (match = tags.exec(html));) {
+    if (!match[2]) {
+      const start = tags.lastIndex;
+      let end = -1;
+      if (match[0] === "<?") {
+        end = after("?>", start);
+      } else {
+        if (html.startsWith("--", start)) {
+          if (html.startsWith("-->", start)) end = start + 3;
+          else if (html.startsWith("--->", start)) end = start + 4;
+          else end = after("-->", start + 2);
+        }
+        if (end < 0) end = after(">", start);
+      }
+      if (end < 0) continue;
+      text(match.index);
+      tags.lastIndex = last = end;
+      continue;
+    }
     text(match.index);
     last = match.index + match[0].length;
-    const tagName = match[2]?.toLowerCase();
-    if (!tagName) continue;
+    const tagName = match[2].toLowerCase();
     if (match[1]) {
       const anchor = tagName === "a" ? popAnchor() : undefined;
       if (tagName === "p" && openParagraph(stack) < 0) {

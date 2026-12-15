@@ -13,6 +13,8 @@ import type * as NodeTls from "node:tls";
 import * as NodeURL from "node:url";
 import type * as NodeWorkerThreads from "node:worker_threads";
 
+import { trimEndChars } from "../String.ts";
+
 const loadBuiltin = (): NodeRequire => {
   if (typeof require === "function") {
     return require;
@@ -215,7 +217,9 @@ export type OutboundHeadersInit = NonNullable<ConstructorParameters<typeof Heade
 export function scrubOutboundHeaders(headers: OutboundHeadersInit): Headers;
 export function scrubOutboundHeaders(headers: undefined): undefined;
 export function scrubOutboundHeaders(headers: OutboundHeadersInit | undefined): Headers | undefined;
-export function scrubOutboundHeaders(headers: OutboundHeadersInit | undefined): Headers | undefined {
+export function scrubOutboundHeaders(
+  headers: OutboundHeadersInit | undefined,
+): Headers | undefined {
   if (headers === undefined) return undefined;
   const out = new Headers(headers);
   const toDelete: string[] = [];
@@ -286,7 +290,7 @@ export function parseAllowedEgressHosts(
   if (!raw) return [];
   const out: string[] = [];
   for (const part of raw.split(",")) {
-    const cleaned = normalizeHostCandidate(part).replace(/\.+$/u, "");
+    const cleaned = trimEndChars(normalizeHostCandidate(part), ".");
     if (!cleaned || cleaned === "*" || cleaned.includes("*")) continue;
     if (isBlockedMetadataHost(cleaned)) continue;
     out.push(cleaned);
@@ -295,7 +299,7 @@ export function parseAllowedEgressHosts(
 }
 
 function isBlockedMetadataHost(rawHost: string): boolean {
-  const trimmed = normalizeHostCandidate(rawHost).replace(/\.+$/u, "");
+  const trimmed = trimEndChars(normalizeHostCandidate(rawHost), ".");
   if (!trimmed) return false;
   if (CLOUD_METADATA_HOSTS.has(trimmed)) return true;
   const groups = parseIpv6Groups(trimmed);
@@ -362,7 +366,7 @@ export function isAllowedEgressHost(rawHost: string | undefined | null): boolean
   if (isStrictEgressEnabled()) return false;
   const host = normalizeHostCandidate(rawHost);
   if (!host || isBlockedMetadataHost(host)) return false;
-  const normalized = host.replace(/\.+$/u, "");
+  const normalized = trimEndChars(host, ".");
   if (!normalized) return false;
   for (const allowed of parseAllowedEgressHosts()) {
     if (allowed.startsWith(".")) {
@@ -1025,11 +1029,17 @@ function patchNodeHttpHeaders(): void {
   const origHttpsReq = https.request as (...a: unknown[]) => unknown;
   const origHttpsGet = https.get as (...a: unknown[]) => unknown;
   (https as unknown as Record<string, unknown>).request = wrapRequestFn(
-    https as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    https as unknown as {
+      request: (...a: unknown[]) => unknown;
+      get: (...a: unknown[]) => unknown;
+    },
     origHttpsReq,
   );
   (https as unknown as Record<string, unknown>).get = wrapRequestFn(
-    https as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    https as unknown as {
+      request: (...a: unknown[]) => unknown;
+      get: (...a: unknown[]) => unknown;
+    },
     origHttpsGet,
   );
 
@@ -1128,11 +1138,12 @@ const STRICT_SET=new Set(["1","true","yes","on"]);
 const IMDS_V4=new Set(["169.254.169.254","169.254.170.2","100.100.100.200"]);
 const IMDS_SET=new Set(["169.254.169.254","::ffff:169.254.169.254","::ffff:a9fe:a9fe","169.254.170.2","::ffff:169.254.170.2","::ffff:a9fe:aa02","100.100.100.200","::ffff:100.100.100.200","::ffff:6464:64c8","fd00:ec2::254","metadata.google.internal","metadata.goog"]);
 const parseV6=(raw)=>{const s=raw.split("%")[0];if(!s.includes(":"))return null;let c=s;const lc=c.lastIndexOf(":"),tl=c.slice(lc+1);if(tl.includes(".")){const o=tl.split(".");if(o.length!==4)return null;const ns=o.map(Number);if(ns.some((n)=>!Number.isInteger(n)||n<0||n>255))return null;c=c.slice(0,lc+1)+((ns[0]<<8)|ns[1]).toString(16)+":"+((ns[2]<<8)|ns[3]).toString(16);}const hs=c.split("::");if(hs.length>2)return null;const pp=(p)=>{if(!p)return [];const out=[];for(const g of p.split(":")){if(!/^[0-9a-f]{1,4}$/.test(g))return null;out.push(parseInt(g,16));}return out;};const l=pp(hs[0]),r=hs.length===2?pp(hs[1]):[];if(!l||!r)return null;if(hs.length===1)return l.length===8?l:null;const ms=8-(l.length+r.length);if(ms<1)return null;return [...l,...new Array(ms).fill(0),...r];};
-const isImds=(raw)=>{let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);h=h.replace(/\\.+$/,"");if(!h)return false;if(IMDS_SET.has(h))return true;const g=parseV6(h);if(!g)return false;if(g[0]===0xfd00&&g[1]===0x0ec2&&g[2]===0&&g[3]===0&&g[4]===0&&g[5]===0&&g[6]===0&&g[7]===0x0254)return true;if(g[0]===0&&g[1]===0&&g[2]===0&&g[3]===0&&g[4]===0&&g[5]===0xffff){return IMDS_V4.has((g[6]>>8)+"."+(g[6]&0xff)+"."+(g[7]>>8)+"."+(g[7]&0xff));}return false;};
+const trimDots=(host)=>{let end=host.length;while(end>0&&host[end-1]===".")end--;return host.slice(0,end);};
+const isImds=(raw)=>{let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);h=trimDots(h);if(!h)return false;if(IMDS_SET.has(h))return true;const g=parseV6(h);if(!g)return false;if(g[0]===0xfd00&&g[1]===0x0ec2&&g[2]===0&&g[3]===0&&g[4]===0&&g[5]===0&&g[6]===0&&g[7]===0x0254)return true;if(g[0]===0&&g[1]===0&&g[2]===0&&g[3]===0&&g[4]===0&&g[5]===0xffff){return IMDS_V4.has((g[6]>>8)+"."+(g[6]&0xff)+"."+(g[7]>>8)+"."+(g[7]&0xff));}return false;};
 const okOct=(m)=>{for(let i=1;i<=3;i++){const p=m[i];if(p.length>1&&p.startsWith("0"))return false;const v=Number(p);if(!Number.isInteger(v)||v<0||v>255)return false;}return true;};
 const okLoop=(raw)=>{if(raw==null)return false;let h=String(raw).trim().toLowerCase();if(!h)return false;if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(h==="localhost"||h==="127.0.0.1"||h==="::1")return true;const m4=h.match(V4);if(m4&&okOct(m4))return h!=="127.0.0.0";const mm=h.match(V4M);if(mm&&okOct(mm))return !h.endsWith("127.0.0.0");return false;};
 const isStrict=()=>{const st=process.env.N8GNULL_STRICT_EGRESS;return !!(st&&STRICT_SET.has(st.trim().toLowerCase()));};
-const okHost=(raw)=>{if(okLoop(raw))return true;if(isStrict())return false;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);const n=h.replace(/\\.+$/,"");if(!n||isImds(n))return false;const al=process.env.N8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){const c=p.trim().toLowerCase().replace(/^\\[|\\]$/g,"").replace(/\\.+$/,"");if(!c||c==="*"||c.includes("*")||isImds(c))continue;if(c.startsWith(".")){if(n===c.slice(1)||n.endsWith(c))return true;}else if(n===c){return true;}}return false;};
+const okHost=(raw)=>{if(okLoop(raw))return true;if(isStrict())return false;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);const n=trimDots(h);if(!n||isImds(n))return false;const al=process.env.N8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){const c=trimDots(p.trim().toLowerCase().replace(/^\\[|\\]$/g,""));if(!c||c==="*"||c.includes("*")||isImds(c))continue;if(c.startsWith(".")){if(n===c.slice(1)||n.endsWith(c))return true;}else if(n===c){return true;}}return false;};
 const okResolved=(reqH,ip)=>{if(!ip||isImds(ip))return false;if(isStrict()||okLoop(reqH))return okLoop(ip);return true;};
 const okUrl=(u)=>{try{const p=u instanceof URL?u:new URL(u);if(p.protocol==="data:"||p.protocol==="blob:"||p.protocol==="file:")return true;if(p.protocol!=="http:"&&p.protocol!=="https:"&&p.protocol!=="ws:"&&p.protocol!=="wss:")return false;return okHost(p.hostname);}catch{return false;}};
 const chkHost=(l,h)=>{if(!okHost(h))throw new EgressBlockedError(l,String(h??"<empty>"),"non-loopback host denied");};

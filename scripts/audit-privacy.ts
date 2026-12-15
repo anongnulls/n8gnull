@@ -96,7 +96,8 @@ const USER_FACING_BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
     label: "Upstream CLI command name in user-facing message",
   },
   {
-    pattern: /["'`][^"'`\n]*(?:\.t3code\b|\/t3code\/|t3code\/moved|t3code\/pr-|t3code-pr-|t3code-peer\b|t3code-peer-link\b|t3_session\b|t3code-backend-recovery|t3code-certificate-approvals\.json|t3code-cookie-import-|t3code-app-|\/tmp\/t3code-)[^"'`\n]*["'`]|(?:NodePath|path)\.join\([^)\n]*["'`]t3code["'`]/,
+    pattern:
+      /["'`][^"'`\n]*(?:\.t3code\b|\/t3code\/|t3code\/moved|t3code\/pr-|t3code-pr-|t3code-peer\b|t3code-peer-link\b|t3_session\b|t3code-backend-recovery|t3code-certificate-approvals\.json|t3code-cookie-import-|t3code-app-|\/tmp\/t3code-)[^"'`\n]*["'`]|(?:NodePath|path)\.join\([^)\n]*["'`]t3code["'`]/,
     label: "Upstream dotdir, branch, wire identifier, or cookie leak (t3code/t3_session)",
   },
 ];
@@ -108,7 +109,8 @@ const PROVENANCE_AND_LEAK_PATTERNS: ReadonlyArray<PatternSpec> = [
   { pattern: /\bCLAUDE_CODE_DISABLE_MOUSE\b/, label: "Leaked internal marker" },
   { pattern: /\bCLAUDE_CODE_ACCESSIBILITY\b/, label: "Leaked internal marker" },
   {
-    pattern: /\b681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j\b|\b1071006060591-tmhssin2h21lcre235vtolojh4g403ep\b/,
+    pattern:
+      /\b681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j\b|\b1071006060591-tmhssin2h21lcre235vtolojh4g403ep\b/,
     label: "Upstream registered Google OAuth client ID",
   },
 ];
@@ -155,7 +157,12 @@ const { strip, files, stubs } = inspectRepository() as {
     explicitNetworkActions: Action[];
     allowedVendorDirs?: string[];
     allowedOAuthClientIds?: string[];
-    allowedWeakCopyleft?: Array<{ package: string; license: string; scope?: string; reason?: string }>;
+    allowedWeakCopyleft?: Array<{
+      package: string;
+      license: string;
+      scope?: string;
+      reason?: string;
+    }>;
     allowedSourceOnlyExternalDeps?: Array<{
       package: string;
       license: string;
@@ -181,10 +188,16 @@ if (sourceOnly && !ALLOW_MISSING_DIST) {
 }
 if (sourceOnly) {
   const outputs = [
-    "apps/server/dist", "apps/web/dist", "apps/desktop/dist", "apps/desktop/dist-electron",
-    "release", "apps/web/deps/words/dist", "apps/web/src/terminal/ghostty/generated",
+    "apps/server/dist",
+    "apps/web/dist",
+    "apps/desktop/dist",
+    "apps/desktop/dist-electron",
+    "release",
+    "apps/web/deps/words/dist",
+    "apps/web/src/terminal/ghostty/generated",
   ];
-  const modules = files.filter((file) => NodePath.basename(file) === "package.json")
+  const modules = files
+    .filter((file) => NodePath.basename(file) === "package.json")
     .map((file) => NodePath.join(NodePath.dirname(file), "node_modules"));
   const partial = [...outputs, ...modules].find(present);
   if (partial) throw new Error("Partial installation or build at " + partial);
@@ -205,20 +218,39 @@ function textFile(file: string): string {
 }
 
 function checkDependencies(): void {
-  const projects = new Set([".", "apps/server", "apps/web", "apps/desktop", "packages/shared", "scripts"]);
+  const projects = new Set([
+    ".",
+    "apps/server",
+    "apps/web",
+    "apps/desktop",
+    "packages/shared",
+    "scripts",
+  ]);
   const manifests = files.filter((file) => NodePath.basename(file) === "package.json");
   for (const file of manifests) {
-    if (/^(?:packages|apps)\/[^/]+\/package\.json$/.test(file)) projects.add(NodePath.dirname(file));
+    if (/^(?:packages|apps)\/[^/]+\/package\.json$/.test(file))
+      projects.add(NodePath.dirname(file));
     const pkg = JSON.parse(textFile(file));
-    for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+    for (const section of [
+      "dependencies",
+      "devDependencies",
+      "optionalDependencies",
+      "peerDependencies",
+    ]) {
       if (!(section in pkg)) continue;
       const map = pkg[section];
-      if (!map || Array.isArray(map) || typeof map !== "object") throw new Error("Invalid " + section + " in " + file);
+      if (!map || Array.isArray(map) || typeof map !== "object")
+        throw new Error("Invalid " + section + " in " + file);
       for (const [name, spec] of Object.entries(map)) {
         const alias = /^npm:((?:@[^/]+\/)?[^@]+)/.exec(String(spec))?.[1];
         for (const dep of [name, alias]) {
-          if (!dep || !banned.has(dep) || (section === "devDependencies" && development.has(dep))) continue;
-          findings.push({ rule: "banned-dependency", file, detail: "Banned " + section + " entry " + dep });
+          if (!dep || !banned.has(dep) || (section === "devDependencies" && development.has(dep)))
+            continue;
+          findings.push({
+            rule: "banned-dependency",
+            file,
+            detail: "Banned " + section + " entry " + dep,
+          });
         }
       }
     }
@@ -243,14 +275,21 @@ function checkDependencies(): void {
     hash.update(file + "\0" + NodeCrypto.createHash("sha256").update(bytes).digest("hex") + "\n");
   }
   const digest = hash.digest("hex");
-  if (digest !== "d351748af17c3dba75f8e213653b2ae374995040347aebd267e9867ac43ec21c") {
-    throw new Error("Dependency inputs changed. Review lockfile and manifests before updating the pin. SHA-256 " + digest);
+  if (digest !== "1ce6abccdd0f045e43a6780d5aa13ecc59415fcac612df68dd3e85dd62614cce") {
+    throw new Error(
+      "Dependency inputs changed. Review lockfile and manifests before updating the pin. SHA-256 " +
+        digest,
+    );
   }
   if (sourceOnly) {
-    console.log("Verified pinned dependency inputs. Installed packages and generated assets require a build.");
+    console.log(
+      "Verified pinned dependency inputs. Installed packages and generated assets require a build.",
+    );
     return;
   }
-  const yaml = NodeModule.createRequire(NodePath.join(REPO_ROOT, "apps/server/package.json"))("yaml");
+  const yaml = NodeModule.createRequire(NodePath.join(REPO_ROOT, "apps/server/package.json"))(
+    "yaml",
+  );
   const docs = yaml.parseAllDocuments(textFile("pnpm-lock.yaml"));
   if (!docs.length) throw new Error("Empty pnpm-lock.yaml");
   let runtime = 0;
@@ -262,7 +301,9 @@ function checkDependencies(): void {
         strip.allowedSourceOnlyExternalDeps?.[0],
         yaml.parse(textFile("pnpm-workspace.yaml")),
         lock,
-        JSON.parse(textFile("apps/server/node_modules/@anthropic-ai/claude-agent-sdk/package.json")),
+        JSON.parse(
+          textFile("apps/server/node_modules/@anthropic-ai/claude-agent-sdk/package.json"),
+        ),
       );
     }
     runtime += checkLock(lock, banned, development, doc === docs.at(-1) ? projects : ["."]);
@@ -288,10 +329,17 @@ function checkDependencies(): void {
 const controls = /[\u202A-\u202E\u2066-\u2069\u061C\u200E\u200F\u{E0000}-\u{E007F}]/u;
 const flags = /\u{1F3F4}[\u{E0061}-\u{E007A}]{5,6}\u{E007F}/gu;
 const binary = binaryExtension as RegExp;
-const fixture = /\.(?:test|spec|fixture)\.[cm]?[jt]sx?$|(?:^|\/)(?:testkit|tests?|fixtures|__tests__)\//;
+const fixture =
+  /\.(?:test|spec|fixture)\.[cm]?[jt]sx?$|(?:^|\/)(?:testkit|tests?|fixtures|__tests__)\//;
 const metadata = new Set([
-  "scripts/audit-privacy.ts", "scripts/test-egress.ts", "scripts/sync-upstream.ts", "strip-manifest.json",
-  "ARCHITECTURE.md", "PRIVACY_AUDIT.md", "SECURITY.md", "THIRD_PARTY_LICENSES.txt",
+  "scripts/audit-privacy.ts",
+  "scripts/test-egress.ts",
+  "scripts/sync-upstream.ts",
+  "strip-manifest.json",
+  "ARCHITECTURE.md",
+  "PRIVACY_AUDIT.md",
+  "SECURITY.md",
+  "THIRD_PARTY_LICENSES.txt",
 ]);
 const domainRule = new RegExp(endpoints.map((spec) => spec.pattern.source).join("|"), "i");
 
@@ -301,7 +349,11 @@ function auditSources(): void {
   for (const action of actions) {
     const content = textFile(action.path);
     if (maskActions(content, action.path, [action]) === content || !domainRule.test(action.url)) {
-      findings.push({ rule: "undeclared-action", file: action.path, detail: "Explicit action must match source and a domain rule" });
+      findings.push({
+        rule: "undeclared-action",
+        file: action.path,
+        detail: "Explicit action must match source and a domain rule",
+      });
     }
   }
   for (const file of files) {
@@ -321,7 +373,12 @@ function auditSources(): void {
       }
       if (MACOS_RAW_TMP_PATTERN.test(source)) {
         const line = source.split("\n").findIndex((v) => MACOS_RAW_TMP_PATTERN.test(v)) + 1;
-        findings.push({ rule: "personal-path", file, line, detail: "macOS raw system tmp path literal" });
+        findings.push({
+          rule: "personal-path",
+          file,
+          line,
+          detail: "macOS raw system tmp path literal",
+        });
       }
     }
     // Fixtures describe remote traffic and simulated developer environments.
@@ -329,28 +386,43 @@ function auditSources(): void {
     const legal = /(?:^|\/)(?:NOTICE|LICENSE)(?:\.|$)|thirdPartyLicenses/.test(file);
     const patterns = [...PERSONAL_LEAKAGE_PATTERNS];
     if (!legal && !metadata.has(file)) {
-      patterns.push(...FALSE_CLAIMS_AND_STORE_PATTERNS, { pattern: domainRule, label: "Banned endpoint" });
-      if (!file.startsWith("oxlint-plugin-t3code/") && file !== "third-party-licenses.config.json" &&
-          !/^(?:README|CONTRIBUTING|PERF_LEDGER|AGENTS)\.md$/.test(file) &&
-          !/^(?:fork-stubs-manifest|gnull-contract)\.json$/.test(file)) patterns.push(...brand);
+      patterns.push(...FALSE_CLAIMS_AND_STORE_PATTERNS, {
+        pattern: domainRule,
+        label: "Banned endpoint",
+      });
+      if (
+        !file.startsWith("oxlint-plugin-t3code/") &&
+        file !== "third-party-licenses.config.json" &&
+        !/^(?:README|CONTRIBUTING|PERF_LEDGER|AGENTS)\.md$/.test(file) &&
+        !/^(?:fork-stubs-manifest|gnull-contract)\.json$/.test(file)
+      )
+        patterns.push(...brand);
     }
-    const content = actions.some((action) => action.path === file) ? maskActions(source, file, actions) as string : source;
+    const content = actions.some((action) => action.path === file)
+      ? (maskActions(source, file, actions) as string)
+      : source;
     for (const { pattern, label } of patterns) {
       const match = pattern.exec(content);
       if (!match) continue;
       let line = content.slice(0, match.index).split("\n").length;
       if (brand.some((item) => item.pattern === pattern)) {
         // Ignore explanatory comments and deleted patch lines, but inspect executable additions.
-        line = content.split("\n").findIndex((value) => {
-          if (file.endsWith(".patch") && !value.startsWith("+")) return false;
-          return !/^\+?\s*(?:\/\/|\/\*|\*)/.test(value) && pattern.test(value);
-        }) + 1;
+        line =
+          content.split("\n").findIndex((value) => {
+            if (file.endsWith(".patch") && !value.startsWith("+")) return false;
+            return !/^\+?\s*(?:\/\/|\/\*|\*)/.test(value) && pattern.test(value);
+          }) + 1;
         if (!line) continue;
       }
       findings.push({ rule: "source", file, line, detail: label });
     }
   }
-  console.log("Checked " + scanned + " text files. Binary source assets excluded: " + (files.length - scanned));
+  console.log(
+    "Checked " +
+      scanned +
+      " text files. Binary source assets excluded: " +
+      (files.length - scanned),
+  );
 }
 
 function checkDistText(file: string, text: string, server: boolean): void {
@@ -364,7 +436,8 @@ function checkDistText(file: string, text: string, server: boolean): void {
       for (const [index, name] of map.sources.entries()) {
         const rel = NodePath.posix.normalize("apps/server/dist/" + name);
         const source = map.sourcesContent[index];
-        if (typeof source === "string") map.sourcesContent[index] = maskActions(source, rel, actions);
+        if (typeof source === "string")
+          map.sourcesContent[index] = maskActions(source, rel, actions);
       }
       content = JSON.stringify(map);
     } else {
@@ -374,15 +447,26 @@ function checkDistText(file: string, text: string, server: boolean): void {
   const hit = domainRule.exec(content);
   // Third-party package documentation includes benchmark names, not store links in the UI.
   const documentation = file.includes("/node_modules/") && file.endsWith(".md");
-  if (hit || (!documentation && FALSE_CLAIMS_AND_STORE_PATTERNS.some(({ pattern }) => pattern.test(content)))) {
-    findings.push({ rule: "banned-domain-in-dist", file, detail: hit?.[0] ?? "Store or telemetry notice" });
+  if (
+    hit ||
+    (!documentation && FALSE_CLAIMS_AND_STORE_PATTERNS.some(({ pattern }) => pattern.test(content)))
+  ) {
+    findings.push({
+      rule: "banned-domain-in-dist",
+      file,
+      detail: hit?.[0] ?? "Store or telemetry notice",
+    });
   }
   const isRuntimeBundle =
     /\.(?:[cm]?js|html?)$/i.test(file) &&
     !file.endsWith(".map") &&
     !file.includes("/node_modules/");
   if (isRuntimeBundle && content.includes("@t3tools/")) {
-    findings.push({ rule: "upstream-scope-in-dist", file, detail: "Found @t3tools/ string in built runtime bundle" });
+    findings.push({
+      rule: "upstream-scope-in-dist",
+      file,
+      detail: "Found @t3tools/ string in built runtime bundle",
+    });
   }
 }
 
@@ -391,12 +475,19 @@ function auditCompiledDist(): void {
   const notices = textFile("THIRD_PARTY_LICENSES.txt");
   const checkPackage = checkPackageNotices(notices);
   const nodeLicense = textFile("scripts/licenses/NODE_LICENSE.txt");
-  if (NodeCrypto.createHash("sha256").update(nodeLicense).digest("hex") !==
-    "0c667031e71ba29d341d07617fc2a1f435736963c5f46e0c50a95d7032f16744" ||
-    !notices.includes("nodejs@26.15.0 [MIT]") || !notices.includes(nodeLicense.trim())) {
+  if (
+    NodeCrypto.createHash("sha256").update(nodeLicense).digest("hex") !==
+      "0c667031e71ba29d341d07617fc2a1f435736963c5f46e0c50a95d7032f16744" ||
+    !notices.includes("nodejs@26.15.0 [MIT]") ||
+    !notices.includes(nodeLicense.trim())
+  ) {
     throw new Error("Missing or stale Node.js 26.15.0 license");
   }
-  const entries = ["apps/server/dist/bin.mjs", "apps/server/dist/client/index.html", "apps/web/dist/index.html"];
+  const entries = [
+    "apps/server/dist/bin.mjs",
+    "apps/server/dist/client/index.html",
+    "apps/web/dist/index.html",
+  ];
   const roots = ["apps/server/dist", "apps/web/dist"];
   const app = "release/n8gnull.app/Contents";
   for (const notice of strip.requiredDistNotices ?? []) {
@@ -420,12 +511,24 @@ function auditCompiledDist(): void {
     );
     roots.push("apps/desktop/dist", app);
     const plistPath = NodePath.join(REPO_ROOT, app + "/Info.plist");
-    if (NodeFS.existsSync(plistPath) && !NodeFS.readFileSync(plistPath, "utf8").includes("NSHumanReadableCopyright")) {
-      findings.push({ rule: "missing-app-copyright", file: app + "/Info.plist", detail: "Missing NSHumanReadableCopyright" });
+    if (
+      NodeFS.existsSync(plistPath) &&
+      !NodeFS.readFileSync(plistPath, "utf8").includes("NSHumanReadableCopyright")
+    ) {
+      findings.push({
+        rule: "missing-app-copyright",
+        file: app + "/Info.plist",
+        detail: "Missing NSHumanReadableCopyright",
+      });
     }
   }
   if (!ALLOW_MISSING_DIST) {
-    for (const dir of ["apps/server/dist/client/assets", "apps/web/dist/assets", "apps/server/dist", "apps/web/dist"]) {
+    for (const dir of [
+      "apps/server/dist/client/assets",
+      "apps/web/dist/assets",
+      "apps/server/dist",
+      "apps/web/dist",
+    ]) {
       validateNoticeCopies(files, dir);
     }
     const assets = ["apps/server/dist/client/assets", "apps/web/dist/assets"];
@@ -445,7 +548,10 @@ function auditCompiledDist(): void {
         throw new Error("Stale native library notices in packaged app");
       }
       validateNativeNotices(native, NodeFS.readdirSync(NodePath.join(REPO_ROOT, app, "Helpers")));
-      if (JSON.parse(textFile(app + "/Resources/server/package.json")).license !== "MIT AND OFL-1.1 AND CC-BY-4.0") {
+      if (
+        JSON.parse(textFile(app + "/Resources/server/package.json")).license !==
+        "MIT AND OFL-1.1 AND CC-BY-4.0"
+      ) {
         throw new Error("Missing or incomplete server bundle license");
       }
       validateNoticeCopies(files, "apps/desktop/dist");
@@ -460,14 +566,20 @@ function auditCompiledDist(): void {
   const required = (file: string) => {
     const stat = NodeFS.lstatSync(NodePath.join(REPO_ROOT, file), { throwIfNoEntry: false });
     if (stat?.isFile() && stat.size > 0) return true;
-    if (!ALLOW_MISSING_DIST) findings.push({ rule: "missing-compiled-dist", file, detail: "Expected nonempty build output" });
+    if (!ALLOW_MISSING_DIST)
+      findings.push({
+        rule: "missing-compiled-dist",
+        file,
+        detail: "Expected nonempty build output",
+      });
     return false;
   };
   for (const file of entries) {
     if (!required(file) || !file.endsWith("/index.html")) continue;
     const source = textFile(file);
     const script = /<script\b[^>]*\bsrc=["']\/?(assets\/[\w.-]+\.js)["']/i.exec(source)?.[1];
-    if (!script) findings.push({ rule: "missing-compiled-dist", file, detail: "Missing application script" });
+    if (!script)
+      findings.push({ rule: "missing-compiled-dist", file, detail: "Missing application script" });
     else required(NodePath.posix.join(NodePath.dirname(file), script));
   }
   for (const root of roots) {
@@ -482,7 +594,8 @@ function auditCompiledDist(): void {
         findings.push({
           rule: "gpl-font-in-dist",
           file,
-          detail: "Strong-copyleft GPL-2.0 LiberationSans font or license bundled into build output",
+          detail:
+            "Strong-copyleft GPL-2.0 LiberationSans font or license bundled into build output",
         });
       }
       if (/\/node_modules\/@anthropic-ai\/claude-agent-sdk-/.test(file)) {
@@ -561,7 +674,6 @@ function auditPierreWordsIntegrity(): void {
   }
 }
 
-
 function auditDefaultColors(): void {
   const targets = new Set([
     "apps/web/index.html",
@@ -581,9 +693,17 @@ function auditDefaultColors(): void {
     let active: string = defaultColors(file, source, css);
     if (file === "packages/shared/src/themePalettes.ts") {
       active = source.split("export const CLASSIC_THEME:")[0]!;
-      if (!/LIGHT_THEME_COLORS/.test(active) || !/DARK_THEME_COLORS/.test(active) ||
-          !/canvas:\s*"#ffffff"/i.test(active) || !/canvas:\s*"#000000"/.test(active)) {
-        findings.push({ rule: "theme", file, detail: "Missing default web palettes or pure grounds" });
+      if (
+        !/LIGHT_THEME_COLORS/.test(active) ||
+        !/DARK_THEME_COLORS/.test(active) ||
+        !/canvas:\s*"#ffffff"/i.test(active) ||
+        !/canvas:\s*"#000000"/.test(active)
+      ) {
+        findings.push({
+          rule: "theme",
+          file,
+          detail: "Missing default web palettes or pure grounds",
+        });
       }
     }
     for (const [index, raw] of active.split("\n").entries()) {
@@ -593,15 +713,24 @@ function auditDefaultColors(): void {
         const digits = hex.toLowerCase().slice(1);
         const width = digits.length <= 4 ? 1 : 2;
         if (!digits.startsWith(digits.slice(0, width).repeat(3))) {
-          findings.push({ rule: "monochrome-chroma", file, line, detail: "Chromatic hex color " + hex });
+          findings.push({
+            rule: "monochrome-chroma",
+            file,
+            line,
+            detail: "Chromatic hex color " + hex,
+          });
         }
       }
-      for (const channels of raw.matchAll(/\brgba?\(\s*([\d.]+%?)[,\s]+([\d.]+%?)[,\s]+([\d.]+%?)|colorWith\w*Red:\s*([\d.]+)\s+green:\s*([\d.]+)\s+blue:\s*([\d.]+)/gi)) {
+      for (const channels of raw.matchAll(
+        /\brgba?\(\s*([\d.]+%?)[,\s]+([\d.]+%?)[,\s]+([\d.]+%?)|colorWith\w*Red:\s*([\d.]+)\s+green:\s*([\d.]+)\s+blue:\s*([\d.]+)/gi,
+      )) {
         const [r, g, b] = channels.slice(channels[1] ? 1 : 4);
-        if (r !== g || g !== b) findings.push({ rule: "monochrome-chroma", file, line, detail: "Unequal RGB channels" });
+        if (r !== g || g !== b)
+          findings.push({ rule: "monochrome-chroma", file, line, detail: "Unequal RGB channels" });
       }
       for (const [, chroma] of raw.matchAll(/\b(?:oklch|lch|hsla?)\(\s*[\d.]+%?[,\s]+([\d.]+)/gi)) {
-        if (Number(chroma) !== 0) findings.push({ rule: "monochrome-chroma", file, line, detail: "Chromatic CSS color" });
+        if (Number(chroma) !== 0)
+          findings.push({ rule: "monochrome-chroma", file, line, detail: "Chromatic CSS color" });
       }
       if (/\bhasShadow\s*[:=]\s*(?!\s*(?:false|NO)\b)/.test(raw)) {
         findings.push({ rule: "window-shadow", file, line, detail: "Window must be shadowless" });
@@ -616,16 +745,21 @@ function auditDefaultColors(): void {
       detail: "n8gnull-theme.css must disable backdrop-blur filters in default monochrome mode",
     },
     {
-      pattern: /\[data-pdf-text-layer\]\s+\.pdf-find-match[\s\S]*?background:\s*rgba\(128,\s*128,\s*128,/,
-      detail: "n8gnull-theme.css must neutralize PDF find-match highlight color in default monochrome mode",
+      pattern:
+        /\[data-pdf-text-layer\]\s+\.pdf-find-match[\s\S]*?background:\s*rgba\(128,\s*128,\s*128,/,
+      detail:
+        "n8gnull-theme.css must neutralize PDF find-match highlight color in default monochrome mode",
     },
     {
-      pattern: /\[data-pdf-text-layer\]\s+::selection[\s\S]*?background:\s*rgba\(128,\s*128,\s*128,/,
-      detail: "n8gnull-theme.css must neutralize PDF selection highlight color in default monochrome mode",
+      pattern:
+        /\[data-pdf-text-layer\]\s+::selection[\s\S]*?background:\s*rgba\(128,\s*128,\s*128,/,
+      detail:
+        "n8gnull-theme.css must neutralize PDF selection highlight color in default monochrome mode",
     },
     {
       pattern: /\[data-pr-label\][\s\S]*?--label:\s*var\(--gnull-fg-muted\)\s*!important/,
-      detail: "n8gnull-theme.css must neutralize chromatic --label PR badges in default monochrome mode",
+      detail:
+        "n8gnull-theme.css must neutralize chromatic --label PR badges in default monochrome mode",
     },
     {
       pattern: /\[data-chrome-icon\][\s\S]*?filter:\s*grayscale\(1\)\s*!important/,
@@ -633,12 +767,17 @@ function auditDefaultColors(): void {
     },
     {
       pattern: /\[data-provider-accent-color\][\s\S]*?filter:\s*grayscale\(1\)\s*!important/,
-      detail: "n8gnull-theme.css must grayscale [data-provider-accent-color] in default monochrome mode",
+      detail:
+        "n8gnull-theme.css must grayscale [data-provider-accent-color] in default monochrome mode",
     },
   ];
   for (const { pattern, detail } of requiredCssRules) {
     if (!pattern.test(css)) {
-      findings.push({ rule: "monochrome-css-guard", file: "apps/web/src/n8gnull-theme.css", detail });
+      findings.push({
+        rule: "monochrome-css-guard",
+        file: "apps/web/src/n8gnull-theme.css",
+        detail,
+      });
     }
   }
   const requiredComponentMarkers: ReadonlyArray<{
@@ -712,7 +851,10 @@ function auditLegalAndProvenanceGates(): void {
     "SOFTWARE.",
   ].join("\n");
   const header = licenseText.slice(0, -CANONICAL_MIT_BODY.length);
-  if (!/^MIT License\n\n(?:Copyright \(c\) [^\n]+\n)+\n$/.test(header) || !licenseText.endsWith(CANONICAL_MIT_BODY)) {
+  if (
+    !/^MIT License\n\n(?:Copyright \(c\) [^\n]+\n)+\n$/.test(header) ||
+    !licenseText.endsWith(CANONICAL_MIT_BODY)
+  ) {
     findings.push({
       rule: "legal-license",
       file: "LICENSE",
@@ -806,7 +948,11 @@ auditLegalAndProvenanceGates();
 auditSources();
 auditDefaultColors();
 if (!sourceOnly) {
-  NodeChildProcess.execFileSync(process.execPath, [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")], { stdio: "inherit" });
+  NodeChildProcess.execFileSync(
+    process.execPath,
+    [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")],
+    { stdio: "inherit" },
+  );
   auditVendoredWasmIntegrity();
   auditPierreWordsIntegrity();
 }
@@ -818,7 +964,11 @@ for (const [relPath, expectedSha] of Object.entries(strip.pinnedBinaryDigests ??
   }
   const actual = NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(full)).digest("hex");
   if (actual !== expectedSha) {
-    findings.push({ rule: "binary-digest", file: relPath, detail: `SHA-256 mismatch: expected ${expectedSha.slice(0, 12)}, got ${actual.slice(0, 12)}` });
+    findings.push({
+      rule: "binary-digest",
+      file: relPath,
+      detail: `SHA-256 mismatch: expected ${expectedSha.slice(0, 12)}, got ${actual.slice(0, 12)}`,
+    });
   }
 }
 auditCompiledDist();
@@ -835,4 +985,8 @@ if (findings.length > 0) {
   process.exit(1);
 }
 
-console.log(ALLOW_MISSING_DIST ? "Source-only audit passed (build requirements skipped)." : "Source and build audit passed.");
+console.log(
+  ALLOW_MISSING_DIST
+    ? "Source-only audit passed (build requirements skipped)."
+    : "Source and build audit passed.",
+);

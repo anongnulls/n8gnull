@@ -15,6 +15,13 @@ import {
 } from "./presentation.js";
 
 describe("liveThoughtLine", () => {
+  it("retains unmatched brackets while simplifying complete links", () => {
+    const open = "[".repeat(50_000);
+    expect(liveThoughtLine("![icon](a(b)) [](empty) [file](a\\)b) " + open)).toBe(
+      "icon file " + open,
+    );
+  });
+
   it.each([
     [
       "Use **bold**, ***both***, 这是**重点**内容 and **Read**/**Write**.",

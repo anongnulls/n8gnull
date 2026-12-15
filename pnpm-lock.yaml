@@ -269,6 +269,9 @@ catalogs:
       version: 11.0.5
 
 overrides:
+  '@legendapp/list>react-native': '-'
+  '@redis/client>@opentelemetry/api': '-'
+  vitest>@opentelemetry/api: '-'
   gt-react: file:./packages/gt-noop
   gt-i18n: file:./packages/gt-noop
   '@statsig/js-client': file:./packages/statsig-noop
@@ -2132,11 +2135,8 @@ packages:
     peerDependencies:
       react: '*'
       react-dom: '*'
-      react-native: '*'
     peerDependenciesMeta:
       react-dom:
-        optional: true
-      react-native:
         optional: true
 
   '@modelcontextprotocol/sdk@1.32.2':
@@ -3068,11 +3068,8 @@ packages:
     engines: {node: '>= 20.0.0'}
     peerDependencies:
       '@node-rs/xxhash': ^1.1.0
-      '@opentelemetry/api': '>=1 <2'
     peerDependenciesMeta:
       '@node-rs/xxhash':
-        optional: true
-      '@opentelemetry/api':
         optional: true
 
   '@redis/json@6.2.1':
@@ -5666,7 +5663,6 @@ packages:
     hasBin: true
     peerDependencies:
       '@edge-runtime/vm': '*'
-      '@opentelemetry/api': ^1.9.0
       '@types/node': 24.12.4
       '@vitest/browser-playwright': 5.1.2
       '@vitest/browser-preview': 5.1.2
@@ -5679,8 +5675,6 @@ packages:
       vite: ^6.4.0 || ^7.0.0 || ^8.0.0
     peerDependenciesMeta:
       '@edge-runtime/vm':
-        optional: true
-      '@opentelemetry/api':
         optional: true
       '@types/node':
         optional: true
@@ -6132,7 +6126,6 @@ snapshots:
       - '@arethetypeswrong/core'
       - '@astrojs/compiler-rs'
       - '@edge-runtime/vm'
-      - '@opentelemetry/api'
       - '@types/node'
       - '@vitejs/devtools'
       - '@vitest/browser-playwright'
@@ -9362,7 +9355,6 @@ snapshots:
       '@redis/time-series': 6.2.1(@redis/client@6.2.1)
     transitivePeerDependencies:
       - '@node-rs/xxhash'
-      - '@opentelemetry/api'
 
   reftools@1.1.9: {}
 
@@ -9856,7 +9848,6 @@ snapshots:
       - '@arethetypeswrong/core'
       - '@astrojs/compiler-rs'
       - '@edge-runtime/vm'
-      - '@opentelemetry/api'
       - '@types/node'
       - '@vitejs/devtools'
       - '@vitest/coverage-istanbul'

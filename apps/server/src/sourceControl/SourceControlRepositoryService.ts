@@ -6,8 +6,13 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { checkedCwdCommand } from "../process/checkedCwd.ts";
 
 import {
+  AuthFilesystemWriteScope,
+  AuthTerminalOperateScope,
+  type AuthEnvironmentScope,
   GitCommandError,
   SourceControlProviderError,
   SourceControlRepositoryError,
@@ -35,9 +40,48 @@ import {
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
-import { sourceControlDefinitions } from "./sourceControlDefinitions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
+import { openVerifiedDirectory } from "../workspace/verifiedFiles.ts";
+
+type CloneGrant = "full" | ReadonlyArray<string>;
+
+// The RPC payload never supplies these roots. Background clones inherit the
+// initiating grant, and retries must qualify under the retrying session.
+export const CloneFilesystemAccess = Context.Reference<Effect.Effect<CloneGrant>>(
+  "t3/sourceControl/CloneFilesystemAccess",
+  { defaultValue: () => Effect.succeed([]) },
+);
+
+export const cloneFilesystemGrant = <E>(
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+  projects: Effect.Effect<ReadonlyArray<{ readonly workspaceRoot: string }>, E>,
+): Effect.Effect<CloneGrant> => {
+  if (!scopes.includes(AuthFilesystemWriteScope)) return Effect.succeed([]);
+  if (scopes.includes(AuthTerminalOperateScope)) return Effect.succeed("full");
+  return projects.pipe(
+    Effect.map((rows) => rows.map((row) => row.workspaceRoot)),
+    Effect.orElseSucceed(() => []),
+  );
+};
+
+const allowedCloneUrl = (remote: string) => {
+  if (/[\\\r\n\0]/u.test(remote)) return false;
+  if (/^(https|ssh):\/\//.test(remote)) {
+    try {
+      const url = new URL(remote);
+      return !!url.hostname && !url.hostname.startsWith("-");
+    } catch {
+      return false;
+    }
+  }
+  // Git's scp-style SSH syntax. Exclude helper::, drive letters and local paths.
+  return /^(?:[a-zA-Z0-9_][\w.-]*@)?(?:[a-zA-Z0-9][a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\]):(?!:|\/\/).+$/u.test(
+    remote,
+  );
+};
+
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -57,6 +101,7 @@ export class SourceControlRepositoryService extends Context.Service<
     ) => Effect.Effect<SourceControlCloneRepositoryResult, SourceControlRepositoryError>;
     readonly discardClone: (
       destinationPath: string,
+      destinationIdentity: string,
     ) => Effect.Effect<void, SourceControlRepositoryError>;
     readonly publishRepository: (
       input: SourceControlPublishRepositoryInput,
@@ -65,6 +110,7 @@ export class SourceControlRepositoryService extends Context.Service<
 >()("t3/sourceControl/SourceControlRepositoryService") {}
 
 export interface SourceControlPreparedClone {
+  readonly destinationIdentity: string;
   readonly destinationPath: string;
   readonly remoteUrl: string;
   readonly cloneUrl: string;
@@ -72,6 +118,7 @@ export interface SourceControlPreparedClone {
 }
 
 export interface SourceControlCloneOptions {
+  readonly destinationIdentity?: string;
   readonly onProgress?: (line: GitCloneProgressLine) => Effect.Effect<void>;
   /** Overrides the default clone budget; `null` disables the deadline. */
   readonly timeoutMs?: number | null;
@@ -82,6 +129,8 @@ const CLONE_TIMEOUT_MS = 120_000;
 const CLONE_ENV = {
   // Force piped progress immediately; refuse credential prompts that would hang without a tty.
   GIT_PROGRESS_DELAY: "0",
+  // Git also applies this allowlist after rewriting remote URLs.
+  GIT_ALLOW_PROTOCOL: "https:ssh",
   GIT_TERMINAL_PROMPT: "0",
   // English progress without overriding LC_CTYPE, which a global post-checkout hook inherits.
   LANGUAGE: "C",
@@ -203,7 +252,7 @@ function fallbackClone(
     input.protocol !== "https" &&
     /^https:\/\//i.test(prepared.cloneUrl) &&
     prepared.remoteUrl === prepared.cloneUrl &&
-    sourceControlDefinitions.recognizeRemote(prepared.cloneUrl)?.kind === "github"
+    new URL(prepared.cloneUrl).host === "github.com"
   ) {
     const url = cloneUrlForProtocol(prepared.cloneUrl, "ssh");
     return url === null || url === prepared.cloneUrl ? null : { protocol: "ssh", url };
@@ -258,6 +307,8 @@ function selectRemoteUrl(
 /** @public */
 export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const platform = yield* HostProcess.Platform;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const path = yield* Path.Path;
@@ -309,54 +360,94 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      return path.resolve(expandHomePath(trimmed, yield* HostProcess.HomeDirectory));
-    },
-  );
-
-  const prepareDestination = Effect.fn("SourceControlRepositoryService.prepareDestination")(
-    function* (destinationPath: string) {
-      const normalizedDestination = yield* normalizeDestinationPath(destinationPath);
-      if (yield* fileSystem.exists(normalizedDestination)) {
-        const entries = yield* fileSystem
-          .readDirectory(normalizedDestination, { recursive: false })
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new SourceControlRepositoryError({
-                  operation: "cloneRepository",
-                  provider: SourceControlProviderKind.make("unknown"),
-                  detail: "Destination path already exists and is not a directory.",
-                  cause,
-                }),
-            ),
-          );
-        if (entries.length > 0) {
-          return yield* new SourceControlRepositoryError({
-            operation: "cloneRepository",
-            provider: SourceControlProviderKind.make("unknown"),
-            detail: "Destination path already exists and is not empty.",
-          });
-        }
-      } else {
-        // Skip existing parents: recursive mkdir on a Windows drive root fails with EPERM.
-        const parentPath = path.dirname(normalizedDestination);
-        if (!(yield* fileSystem.exists(parentPath))) {
-          yield* fileSystem.makeDirectory(parentPath, { recursive: true });
-        }
+      const expanded = expandHomePath(trimmed, yield* HostProcess.HomeDirectory);
+      const normalized = path.resolve(expanded);
+      const managed = path.resolve(config.baseDir, "projects");
+      const access = yield* CloneFilesystemAccess;
+      const grant = yield* access;
+      const permitted =
+        path.dirname(normalized) === managed ||
+        (!isWithinRoot(path, normalized, path.resolve(config.baseDir)) &&
+          (grant === "full" ||
+            grant.some(
+              (root) =>
+                path.isAbsolute(root) &&
+                path.dirname(path.resolve(root)) !== path.resolve(root) &&
+                isWithinRoot(path, normalized, path.resolve(root)),
+            )));
+      const parts = expanded.split(path.sep);
+      if (
+        !path.isAbsolute(expanded) ||
+        parts.includes("..") ||
+        parts.some((part) => part.toLowerCase() === ".git") ||
+        normalized === path.dirname(normalized) ||
+        !permitted
+      ) {
+        return yield* new SourceControlRepositoryError({
+          operation: "cloneRepository",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail: "Choose a managed project folder or a destination with filesystem write access.",
+        });
       }
-
-      return {
-        destinationPath: normalizedDestination,
-        parentPath: path.dirname(normalizedDestination),
-        directoryName: path.basename(normalizedDestination),
-      };
+      return normalized;
     },
   );
+
+  const withDestination = <A, E>(
+    destination: string,
+    operation: "cloneRepository" | "discardClone",
+    expected: string | undefined,
+    use: (
+      directory: string,
+      cwdIdentity: string,
+      destinationIdentity: string,
+    ) => Effect.Effect<A, E>,
+  ) => {
+    const inspectionError = (cause: unknown) =>
+      new SourceControlRepositoryError({
+        operation,
+        provider: SourceControlProviderKind.make("unknown"),
+        detail: "The clone destination could not be inspected.",
+        cause,
+      });
+    return Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () =>
+          openVerifiedDirectory(
+            destination,
+            operation === "cloneRepository" && expected === undefined,
+          ),
+        catch: inspectionError,
+      }),
+      (handle) =>
+        Effect.gen(function* () {
+          const { dev, ino, birthtimeNs } = yield* Effect.tryPromise({
+            try: () => handle.stat({ bigint: true }),
+            catch: inspectionError,
+          });
+          const identity = `${dev}:${ino}:${birthtimeNs}`;
+          if (expected !== undefined && expected !== identity) {
+            return yield* new SourceControlRepositoryError({
+              operation,
+              provider: SourceControlProviderKind.make("unknown"),
+              detail: "The clone destination has been replaced.",
+            });
+          }
+          return yield* use(
+            platform === "linux" ? `/proc/self/fd/${handle.fd}` : destination,
+            `${dev}:${ino}`,
+            identity,
+          );
+        }),
+      (handle) => Effect.promise(() => handle.close()),
+    );
+  };
 
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
+    expected?: string,
   ) {
-    const preparedDestination = yield* prepareDestination(input.destinationPath);
+    const destinationPath = yield* normalizeDestinationPath(input.destinationPath);
     let repository: SourceControlRepositoryInfo | null = null;
     let remoteUrl = input.remoteUrl?.trim() ?? null;
     let provider: SourceControlProviderKind =
@@ -366,22 +457,40 @@ export const make = Effect.gen(function* () {
       repository = yield* lookupRepository({
         provider: input.provider,
         repository: input.repository,
-        cwd: preparedDestination.parentPath,
+        cwd: config.cwd,
       });
       remoteUrl = selectRemoteUrl(repository, input.protocol);
       provider = input.provider;
     }
 
-    if (!remoteUrl) {
+    if (!remoteUrl || !allowedCloneUrl(remoteUrl)) {
       return yield* new SourceControlRepositoryError({
         operation: "cloneRepository",
         provider,
-        detail: "Enter a repository path or clone URL before cloning.",
+        detail: "Enter an HTTPS or SSH repository URL before cloning.",
+      });
+    }
+
+    const { entries, destinationIdentity } = yield* withDestination(
+      destinationPath,
+      "cloneRepository",
+      expected,
+      (directory, _cwdIdentity, destinationIdentity) =>
+        fileSystem
+          .readDirectory(directory, { recursive: false })
+          .pipe(Effect.map((entries) => ({ entries, destinationIdentity }))),
+    );
+    if (entries.length > 0) {
+      return yield* new SourceControlRepositoryError({
+        operation: "cloneRepository",
+        provider,
+        detail: "Destination path already exists and is not empty.",
       });
     }
 
     return {
-      destinationPath: preparedDestination.destinationPath,
+      destinationPath,
+      destinationIdentity,
       remoteUrl: redactRemoteUrl(remoteUrl),
       cloneUrl: remoteUrl,
       repository,
@@ -420,11 +529,12 @@ export const make = Effect.gen(function* () {
 
   const runClone = Effect.fn("SourceControlRepositoryService.runClone")(function* (
     input: SourceControlCloneRepositoryInput,
-    destinationPath: string,
+    prepared: SourceControlPreparedClone,
     cloneUrl: string,
     options?: SourceControlCloneOptions,
     env: NodeJS.ProcessEnv = CLONE_ENV,
   ) {
+    const { destinationPath, destinationIdentity } = prepared;
     const onProgress = options?.onProgress;
     // Git mixes progress and diagnostics on stderr; retain non-progress tail lines for failure details.
     const stderrTail: Array<string> = [];
@@ -445,34 +555,49 @@ export const make = Effect.gen(function* () {
     const normalizedCloneUrl = cloneUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)\?/i, "$1/?");
     const provider = input.provider ?? SourceControlProviderKind.make("unknown");
     const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
-    const clone = git
-      .execute({
-        operation: "SourceControlRepositoryService.cloneRepository",
-        cwd: path.dirname(destinationPath),
-        args: ["clone", "--progress", "--", normalizedCloneUrl, path.basename(destinationPath)],
-        // The deadline is applied below so a timeout is reported as one, not as git's last line.
-        timeoutMs: null,
-        // Buffered output is unused and progress can be huge; cap it while retaining line callbacks.
-        maxOutputBytes: 256 * 1024,
-        appendTruncationMarker: true,
-        keepLineCallbacksAfterTruncation: true,
-        env,
-        progress: { onStderrLine },
-      })
-      .pipe(
-        Effect.mapError(
-          (cause) =>
-            new SourceControlRepositoryError({
-              operation: "cloneRepository",
-              provider,
-              detail:
-                stderrTail.length > 0
-                  ? stderrTail.join(" ")
-                  : "The repository could not be cloned.",
-              cause,
-            }),
-        ),
-      );
+    if (!allowedCloneUrl(cloneUrl)) {
+      return yield* new SourceControlRepositoryError({
+        operation: "cloneRepository",
+        provider,
+        detail: "Unsupported repository URL.",
+      });
+    }
+    const clone = withDestination(
+      destinationPath,
+      "cloneRepository",
+      destinationIdentity,
+      (cwd, cwdIdentity) =>
+        git
+          .execute({
+            operation: "SourceControlRepositoryService.cloneRepository",
+            cwd,
+            ...(platform === "darwin" ? { cwdIdentity } : {}),
+            args: ["clone", "--progress", "--", normalizedCloneUrl, "."],
+            // The deadline is applied below so a timeout is reported as one, not as git's last line.
+            timeoutMs: null,
+            // Buffered output is unused and progress can be huge; cap it while retaining line callbacks.
+            maxOutputBytes: 256 * 1024,
+            appendTruncationMarker: true,
+            keepLineCallbacksAfterTruncation: true,
+            env,
+            progress: { onStderrLine },
+          })
+          .pipe(
+            Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+            Effect.mapError(
+              (cause) =>
+                new SourceControlRepositoryError({
+                  operation: "cloneRepository",
+                  provider,
+                  detail:
+                    stderrTail.length > 0
+                      ? stderrTail.join(" ")
+                      : "The repository could not be cloned.",
+                  cause,
+                }),
+            ),
+          ),
+    );
     const watchedClone = onProgress
       ? clone.pipe(
           Effect.raceFirst(
@@ -503,9 +628,9 @@ export const make = Effect.gen(function* () {
     input: SourceControlCloneRepositoryInput,
     options?: SourceControlCloneOptions,
   ) {
-    const prepared = yield* prepareClone(input);
+    const prepared = yield* prepareClone(input, options?.destinationIdentity);
     const fallback = fallbackClone(input, prepared);
-    const primary = runClone(input, prepared.destinationPath, prepared.cloneUrl, options).pipe(
+    const primary = runClone(input, prepared, prepared.cloneUrl, options).pipe(
       Effect.as(prepared.remoteUrl),
     );
     const remoteUrl = yield* fallback === null
@@ -516,7 +641,7 @@ export const make = Effect.gen(function* () {
             (primaryError) =>
               runClone(
                 input,
-                prepared.destinationPath,
+                prepared,
                 fallback.url,
                 options,
                 fallback.protocol === "ssh" ? SSH_FALLBACK_ENV : CLONE_ENV,
@@ -546,45 +671,59 @@ export const make = Effect.gen(function* () {
 
   const discardClone = Effect.fn("SourceControlRepositoryService.discardClone")(function* (
     destinationPath: string,
+    destinationIdentity: string,
   ) {
     const normalized = yield* normalizeDestinationPath(destinationPath);
     // Only .git-bearing partial clones may be deleted; other files arrived after the empty-directory check.
-    // Missing destinations are already discarded; other read failures must refuse removal.
-    const entries = yield* fileSystem.readDirectory(normalized).pipe(
-      Effect.catchIf(
-        (cause) => cause.reason._tag === "NotFound",
-        () => Effect.succeed<ReadonlyArray<string>>([]),
-      ),
-      Effect.mapError(
-        (cause) =>
-          new SourceControlRepositoryError({
-            operation: "discardClone",
-            provider: SourceControlProviderKind.make("unknown"),
-            detail: "The clone destination could not be inspected.",
-            cause,
-          }),
-      ),
-    );
-    if (entries.length > 0 && !entries.includes(".git")) {
-      return yield* new SourceControlRepositoryError({
-        operation: "discardClone",
-        provider: SourceControlProviderKind.make("unknown"),
-        detail: "Destination path contains files that are not from the clone.",
-      });
-    }
-    // Preserve the workspace directory after removing partial contents; retry while interrupted git closes files.
-    yield* fileSystem.remove(normalized, { recursive: true, force: true }).pipe(
-      Effect.andThen(fileSystem.makeDirectory(normalized, { recursive: true })),
-      Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 5 }),
-      Effect.mapError(
-        (cause) =>
-          new SourceControlRepositoryError({
-            operation: "discardClone",
-            provider: SourceControlProviderKind.make("unknown"),
-            detail: "The partial clone could not be removed.",
-            cause,
-          }),
-      ),
+    if (!(yield* fileSystem.exists(normalized))) return;
+    yield* withDestination(
+      normalized,
+      "discardClone",
+      destinationIdentity,
+      (directory, cwdIdentity) =>
+        Effect.gen(function* () {
+          const entries = yield* fileSystem.readDirectory(directory);
+          if (entries.length > 0 && !entries.includes(".git")) {
+            return yield* new SourceControlRepositoryError({
+              operation: "discardClone",
+              provider: SourceControlProviderKind.make("unknown"),
+              detail: "Destination path contains files that are not from the clone.",
+            });
+          }
+          if (entries.length === 0) return;
+          if (platform === "darwin") {
+            // Darwin cannot traverse /dev/fd/N. Check the child's cwd after chdir
+            // and remove only the partial checkout's entries relative to that cwd.
+            const cleanup = checkedCwdCommand(platform, cwdIdentity, "/bin/rm", [
+              "-rf",
+              ...entries.map((name) => "./" + name),
+            ]);
+            const code = yield* spawner.exitCode(
+              ChildProcess.make(cleanup.command, cleanup.args, {
+                cwd: directory,
+                stdin: "ignore",
+                stdout: "ignore",
+                stderr: "ignore",
+              }),
+            );
+            if (code !== 0)
+              return yield* new SourceControlRepositoryError({
+                operation: "discardClone",
+                provider: SourceControlProviderKind.make("unknown"),
+                detail: "The partial clone could not be removed.",
+              });
+            return;
+          }
+          // Never unlink the checked directory and recreate it through an unchecked parent.
+          yield* Effect.forEach(
+            entries,
+            (entry) =>
+              fileSystem
+                .remove(path.join(directory, entry), { recursive: true, force: true })
+                .pipe(Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 5 })),
+            { discard: true },
+          );
+        }),
     );
   });
 
@@ -701,8 +840,8 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
-    discardClone: Effect.fnUntraced(function* (destinationPath) {
-      return yield* discardClone(destinationPath).pipe(
+    discardClone: Effect.fnUntraced(function* (destinationPath, destinationIdentity) {
+      return yield* discardClone(destinationPath, destinationIdentity).pipe(
         mapRepositoryError("discardClone", SourceControlProviderKind.make("unknown")),
       );
     }),

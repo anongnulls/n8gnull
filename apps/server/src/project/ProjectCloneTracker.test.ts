@@ -44,6 +44,7 @@ function makeHarness(options?: {
         prepareClone: (input) =>
           Effect.succeed({
             destinationPath: input.destinationPath,
+            destinationIdentity: "test-directory",
             remoteUrl: input.remoteUrl ?? "",
             cloneUrl: input.remoteUrl ?? "",
             repository: null,
@@ -221,6 +222,7 @@ describe("ProjectCloneTracker", () => {
           prepareClone: (input) =>
             Effect.succeed({
               destinationPath: input.destinationPath,
+              destinationIdentity: "test-directory",
               remoteUrl: "https://github.com/octocat/t3code.git",
               cloneUrl: "https://user:s3cret@github.com/octocat/t3code.git",
               repository: null,

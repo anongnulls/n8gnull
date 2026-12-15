@@ -1320,6 +1320,22 @@ describe("extractMcpToolCallIdentity", () => {
     });
   });
 
+  it("reads a fallback tool and its single-line input across whitespace", () => {
+    const call = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "exec-2",
+      kind: "execute",
+      title: "Ran command",
+      status: "in_progress",
+    });
+    const command = "acp-mcp-call other ignored\nacp-mcp-call delegate_task" + " ".repeat(50_000);
+    expect(
+      extractMcpToolCallIdentity(call, {
+        embeddedTerminalCommands: [command + '\n {"task":"ok"}  '],
+      }),
+    ).toEqual({ server: "0-local", tool: "delegate_task", input: { task: "ok" } });
+  });
+
   it("recovers local server identity from acp-mcp-call fallback commands", () => {
     const toolCall = toolCallFromUpdate({
       sessionUpdate: "tool_call",

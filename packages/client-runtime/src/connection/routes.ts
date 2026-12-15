@@ -1,3 +1,4 @@
+import { trimEndChars } from "@t3tools/shared/String";
 import {
   isLocalLoopbackHost,
   isPrivateNetworkHost,
@@ -336,7 +337,7 @@ export function mergeLearnedRoutes(input: {
     reported.set(url.origin, url);
     if (endpoint.kind === "tailnet") tailscaleOrigins.add(url.origin);
   }
-  const normalized = (url: string) => url.replace(/\/+$/, "");
+  const normalized = (url: string) => trimEndChars(url, "/");
   const known = new Set(
     saved.flatMap((route) => {
       const url = routeHttpBaseUrl(route);

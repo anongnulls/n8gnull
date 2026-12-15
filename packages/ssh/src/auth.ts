@@ -307,10 +307,12 @@ export const buildSshChildEnvironment = Effect.fn("ssh/auth.buildSshChildEnviron
 export function isSshAuthFailure(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   const normalized = message.toLowerCase();
-  return (
-    /permission denied \((?:publickey|password|keyboard-interactive|hostbased|gssapi-with-mic)[^)]*\)/u.test(
+  const denial =
+    /permission denied \((?:publickey|password|keyboard-interactive|hostbased|gssapi-with-mic)/u.exec(
       normalized,
-    ) ||
+    );
+  return (
+    (denial !== null && normalized.includes(")", denial.index + denial[0].length)) ||
     /authentication failed/u.test(normalized) ||
     /too many authentication failures/u.test(normalized)
   );
@@ -319,7 +321,14 @@ export function isSshAuthFailure(error: unknown): boolean {
 // A local agent signing failure cannot be remedied by the remote account password.
 export function isSshAgentSigningFailure(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /sign_and_send_pubkey: signing failed(?: for [^\n]* from agent:|: (?:agent refused operation|communication with agent failed))/u.test(
-    message,
-  );
+  const prefix = "sign_and_send_pubkey: signing failed for ";
+  return message.split("\n").some((line) => {
+    const start = line.indexOf(prefix);
+    return (
+      (start >= 0 && line.includes(" from agent:", start + prefix.length)) ||
+      /sign_and_send_pubkey: signing failed: (?:agent refused operation|communication with agent failed)/u.test(
+        line,
+      )
+    );
+  });
 }

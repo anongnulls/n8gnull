@@ -1,5 +1,10 @@
 import { it as effectIt } from "@effect/vitest";
-import { ThreadId, type DiscoveredLocalServer } from "@t3tools/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthPreviewOperateScope,
+  ThreadId,
+  type DiscoveredLocalServer,
+} from "@t3tools/contracts";
 import * as ProcessGroup from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -110,6 +115,84 @@ const layerLsofScanner = (input: {
       ),
     ),
   );
+
+effectIt.effect(
+  "keeps passive discovery inert and only probes a current project URL while subscribed",
+  () => {
+    const approved = `http://localhost:${LSOF_TEST_PORT}/docs`;
+    const requests: string[] = [];
+    const redirects: Array<RequestInit["redirect"]> = [];
+    const fetchFn = ((url: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+      requests.push(String(url));
+      redirects.push(init?.redirect);
+      return Promise.resolve(new Response(null, { status: 302, headers: { location: "/next" } }));
+    }) as typeof globalThis.fetch;
+    let active = true;
+    const projects = Effect.sync(() => [
+      { scripts: active ? [{ previewUrl: approved }] : [] },
+      { archivedAt: "yesterday", scripts: [{ previewUrl: `${approved}/archived` }] },
+      {
+        scripts: [{ previewUrl: "https://example.com/" }, { previewUrl: "http://user@localhost/" }],
+      },
+    ]);
+    const requested = [
+      approved,
+      `${approved}/other`,
+      `${approved}?action=save`,
+      `${approved}/archived`,
+      "http://localhost:8765/",
+      "https://example.com/",
+      "http://user@localhost/",
+    ];
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      yield* scanner.retain;
+      const watch = (configuredUrls: Effect.Effect<ReadonlyArray<string>>) =>
+        Effect.gen(function* () {
+          const initialSnapshot = yield* scanner.scan(yield* configuredUrls);
+          yield* scanner.subscribe({ configuredUrls, initialSnapshot }, () => Effect.void);
+        });
+      yield* watch(
+        PortScanner.authorizedProbeUrls([AuthOrchestrationReadScope], requested, projects),
+      );
+      yield* TestClock.adjust(Duration.seconds(18));
+      expect(requests).toEqual([]);
+
+      yield* Effect.gen(function* () {
+        const urls = PortScanner.authorizedProbeUrls(
+          [AuthPreviewOperateScope],
+          requested,
+          projects,
+        );
+        yield* watch(urls);
+        yield* scanner.scan(yield* urls);
+        yield* TestClock.adjust(Duration.seconds(12));
+        expect(requests).toEqual([approved]);
+        expect(redirects).toEqual(["manual"]);
+        active = false;
+        yield* TestClock.adjust(Duration.seconds(18));
+        expect(requests).toEqual([approved]);
+        active = true;
+        yield* TestClock.adjust(Duration.seconds(3));
+        expect(requests).toEqual([approved, approved]);
+      }).pipe(Effect.scoped);
+      yield* TestClock.adjust(Duration.seconds(18));
+      expect(requests).toEqual([approved, approved]);
+    }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
+  },
+);
+
+effectIt.effect("matches normalized client URLs to saved origins without adding other paths", () =>
+  Effect.gen(function* () {
+    const origin = "http://localhost:5173";
+    const urls = yield* PortScanner.authorizedProbeUrls(
+      [AuthPreviewOperateScope],
+      [origin + "/", origin + "/admin", origin + "/?action=save"],
+      Effect.succeed([{ scripts: [{ previewUrl: origin }] }]),
+    );
+    expect(urls).toEqual([origin + "/"]);
+  }),
+);
 
 effectIt.effect("projects configured paths independently for simultaneous subscribers", () => {
   const docsUrl = `http://localhost:${LSOF_TEST_PORT}/docs`;
@@ -581,8 +664,7 @@ effectIt.effect.each(["linux", "darwin"] as const)(
     const agentPort = 43_124;
     const otherPort = 43_125;
     // The agent CLI has the thread in its environment too; its own port is not a server.
-    const agentListener =
-      `p4242\ncnode\nn127.0.0.1:${agentPort}\n` + `p4300\ncagy\nn127.0.0.1:43126\n`;
+    const agentListener = `p4242\ncnode\nn127.0.0.1:${agentPort}\np4300\ncagy\nn127.0.0.1:43126\n`;
     const otherListener = `p5000\ncpostgres\nn127.0.0.1:${otherPort}\n`;
     let lsofStdout = otherListener;
     let lsofFails = false;

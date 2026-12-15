@@ -2,16 +2,14 @@ import * as Base64 from "effect/encoding/Base64";
 import * as Result from "effect/Result";
 
 const SVG_DATA_URL_PREFIX = "data:image/svg+xml;base64,";
-const STYLE_ELEMENT_RE = /<!--[\s\S]*?-->|(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi;
-const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+const MARKUP_START = /<!--|<!\[CDATA\[|<\?|<(svg|style)(?=[\s/>])/gi;
+const STYLE_END = /<\/style\s*>/gi;
 const COLOR_SCHEME_MEDIA_RE = /@media\s*\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)\s*\{/gi;
-const AT_RULE_BLOCK_RE = /@[^{};]*\{/g;
-const RULE_RE = /([^{}]*)\{([^{}]*)\}/g;
+const AT_RULE_BLOCK_RE = /@[^@{};]*\{/g;
+const RULE_RE = /(?:^|(?<=[{}]))([^{}]*)\{([^{}]*)\}/g;
 const IMPORTANT_RE = /!\s*important$/i;
 const PLAIN_COLOR_RE = /^(?:#[\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?)\([\d\s.,%/]+\))$/i;
-const COMMENT_OR_SVG_TAG_RE = /<!--[\s\S]*?-->|<svg\b[^>]*>/gi;
-const COLOR_ATTRIBUTE_RE = /\s+color\s*=\s*(?:"[^"]*"|'[^']*')/i;
-const MEDIA_ATTRIBUTE_RE = /\s+media\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ATTRIBUTE = /\s+([^\s"'=<>/]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
 const COLOR_SCHEME_CONDITION_RE = /^\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)$/i;
 
 export type FaviconColorScheme = "light" | "dark";
@@ -29,39 +27,94 @@ export function resolveProjectFaviconColorScheme(url: string, scheme: FaviconCol
 /** {@link resolveProjectFaviconColorScheme} for SVG source text. */
 export function resolveSvgColorScheme(svg: string, scheme: FaviconColorScheme) {
   let stylesheet = "";
-  const styled = svg.replace(
-    STYLE_ELEMENT_RE,
-    (match, open: string, css: string | undefined, close: string) => {
-      if (css === undefined) return match;
-      const mediaAttribute = open.match(MEDIA_ATTRIBUTE_RE);
-      const media = (mediaAttribute?.[1] ?? mediaAttribute?.[2])?.trim();
-      if (media) {
-        const condition = media.match(COLOR_SCHEME_CONDITION_RE);
-        if (!condition) return match;
-        if (condition[1]?.toLowerCase() !== scheme) return "";
-        open = open.replace(MEDIA_ATTRIBUTE_RE, "");
+  let result = "";
+  let cursor = 0;
+  let root: { index: number; tag: string; updated: string } | undefined;
+  const tags = new RegExp(MARKUP_START);
+  const closeStyle = new RegExp(STYLE_END);
+  // Only rewrite complete styles, walking past comments and literal data once.
+  for (let tag = tags.exec(svg); tag; tag = tags.exec(svg)) {
+    if (!tag[1]) {
+      const close = tag[0] === "<!--" ? "-->" : tag[0] === "<?" ? "?>" : "]]>";
+      const end = svg.indexOf(close, tags.lastIndex);
+      if (end < 0) return svg;
+      tags.lastIndex = end + close.length;
+      continue;
+    }
+    const start = tag.index;
+    const end = svg.indexOf(">", tags.lastIndex);
+    if (end < 0) return svg;
+    tags.lastIndex = end + 1;
+    let open = svg.slice(start, end + 1);
+    const isRoot = tag[1].toLowerCase() === "svg";
+    const attribute = readAttribute(open, tag[0].length, isRoot ? "color" : "media");
+    if (!attribute) return svg;
+    if (isRoot) {
+      root ??= { index: start, tag: open, updated: attribute.without };
+      continue;
+    }
+    if (!root || open.endsWith("/>")) continue;
+    closeStyle.lastIndex = end + 1;
+    const close = closeStyle.exec(svg);
+    if (!close) return svg;
+    tags.lastIndex = closeStyle.lastIndex;
+    const css = svg.slice(end + 1, close.index);
+    if (css.includes("<") && !/^\s*<!\[CDATA\[[^<]*\]\]>\s*$/.test(css)) return svg;
+    const media = attribute.value?.trim();
+    if (media) {
+      const condition = media.match(COLOR_SCHEME_CONDITION_RE);
+      if (!condition) continue;
+      if (condition[1]?.toLowerCase() !== scheme) {
+        result += svg.slice(cursor, start);
+        cursor = tags.lastIndex;
+        continue;
       }
-      // Comments can hold braces or a commented-out `@media`, which the block matcher would count.
-      const resolvedCss = replaceBlocks(
-        css.replace(CSS_COMMENT_RE, ""),
-        COLOR_SCHEME_MEDIA_RE,
-        (match, body) => (match[1]?.toLowerCase() === scheme ? body : ""),
-      );
-      stylesheet += `${resolvedCss}\n`;
-      return `${open}${resolvedCss}${close}`;
-    },
-  );
-  const rootColor = lastRootColor(stylesheet);
-  return rootColor === undefined ? styled : withRootColor(styled, rootColor);
+      open = attribute.without;
+    }
+    const resolvedCss = replaceBlocks(stripCssComments(css), COLOR_SCHEME_MEDIA_RE, (match, body) =>
+      match[1]?.toLowerCase() === scheme ? body : "",
+    );
+    stylesheet += resolvedCss + "\n";
+    result += svg.slice(cursor, start) + open + resolvedCss + close[0];
+    cursor = tags.lastIndex;
+  }
+  const styled = result + svg.slice(cursor);
+  const color = lastRootColor(stylesheet);
+  if (!root || color === undefined) return styled;
+  const updated = root.tag.slice(0, 4) + ' color="' + color + '"' + root.updated.slice(4);
+  return styled.slice(0, root.index) + updated + styled.slice(root.index + root.tag.length);
 }
 
-function withRootColor(svg: string, color: string) {
-  let applied = false;
-  return svg.replace(COMMENT_OR_SVG_TAG_RE, (match) => {
-    if (applied || match.startsWith("<!--")) return match;
-    applied = true;
-    return `${match.slice(0, 4)} color="${color}"${match.slice(4).replace(COLOR_ATTRIBUTE_RE, "")}`;
-  });
+// Consume attributes in order so text inside one value cannot match another attribute.
+function readAttribute(tag: string, offset: number, name: string) {
+  const pattern = new RegExp(ATTRIBUTE);
+  let value: string | undefined;
+  let without = tag;
+  while (offset < tag.length) {
+    pattern.lastIndex = offset;
+    const match = pattern.exec(tag);
+    if (!match) return /^\s*\/?>$/.test(tag.slice(offset)) ? { value, without } : undefined;
+    if (match[1]?.toLowerCase() === name) {
+      if (value !== undefined) return;
+      value = match[2] ?? match[3];
+      without = tag.slice(0, offset) + tag.slice(pattern.lastIndex);
+    }
+    offset = pattern.lastIndex;
+  }
+}
+
+function stripCssComments(css: string) {
+  let result = "";
+  let cursor = 0;
+  while (cursor < css.length) {
+    const start = css.indexOf("/*", cursor);
+    if (start < 0) break;
+    const end = css.indexOf("*/", start + 2);
+    if (end < 0) break;
+    result += css.slice(cursor, start);
+    cursor = end + 2;
+  }
+  return result + css.slice(cursor);
 }
 
 function replaceBlocks(

@@ -32,7 +32,7 @@ function buildCssSelector(element: Element): string | null {
     }
     const testId = element.getAttribute("data-testid");
     if (testId) {
-      const tidSel = `[data-testid="${testId.replace(/"/g, '\\"')}"]`;
+      const tidSel = `[data-testid="${escapeCssIdent(testId)}"]`;
       if (document.querySelectorAll(tidSel).length === 1) return tidSel;
     }
     const parts: string[] = [];

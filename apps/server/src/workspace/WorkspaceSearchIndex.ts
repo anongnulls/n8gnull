@@ -38,7 +38,10 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import { serverInternalPaths } from "../auth/serverInternalPaths.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { isWithinRoot } from "./KnownWorkspaces.ts";
+import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 import { createFallbackFileFinder } from "./FallbackFileFinder.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
@@ -481,6 +484,7 @@ const readRawLinesForMatches = Effect.fn("WorkspaceSearchIndex.readRawLinesForMa
   cwd: string,
   path: Path.Path,
   items: ReadonlyArray<GrepMatch>,
+  allowed: (file: string) => boolean,
   byteLimit = FFF_LINE_PREVIEW_BYTES,
 ) {
   return yield* Effect.promise(async (signal) => {
@@ -489,8 +493,11 @@ const readRawLinesForMatches = Effect.fn("WorkspaceSearchIndex.readRawLinesForMa
     for (const [relativePath, fileMatches] of Map.groupBy(items, (match) => match.relativePath)) {
       if (signal.aborted) break;
       try {
-        const handle = await NodeFSP.open(path.join(cwd, relativePath), "r");
+        const file = path.join(cwd, relativePath);
+        if (!allowed(file)) continue;
+        const handle = await openVerifiedFile(file);
         try {
+          if (!(await handle.stat()).isFile()) continue;
           for (const match of fileMatches) {
             let read = 0;
             while (read < buffer.length && !signal.aborted) {
@@ -644,6 +651,21 @@ interface ScannedDirectory {
 const joinEntryPath = (directory: string, name: string) =>
   directory ? `${directory}/${name}` : name;
 
+const readIndexIgnore = (file: string, allowed: (file: string) => boolean) =>
+  Effect.promise(async () => {
+    if (!allowed(file)) return undefined;
+    const handle = await openVerifiedFile(file).catch(() => undefined);
+    if (!handle) return undefined;
+    try {
+      if (!(await handle.stat()).isFile()) return undefined;
+      return await handle.readFile("utf8");
+    } catch {
+      return undefined;
+    } finally {
+      await handle.close();
+    }
+  });
+
 /**
  * fff skips symlinks, and `followSymlinks` drops file links, dedupes folder links, and walks out
  * of the workspace. So links are read from the folders fff already indexed (ignore rules applied),
@@ -652,14 +674,18 @@ const joinEntryPath = (directory: string, name: string) =>
 const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* (
   fileSystem: FileSystem.FileSystem,
   path: Path.Path,
-  cwd: string,
   root: string,
   directory: string,
+  allowed: (file: string) => boolean,
 ) {
-  // Effect's readDirectory returns bare names; one lstat per child would cost far more.
-  const children = yield* Effect.promise(() =>
-    NodeFSP.readdir(path.join(cwd, directory), { withFileTypes: true }).catch(() => []),
-  );
+  const parent = path.join(root, directory);
+  const children = allowed(parent)
+    ? yield* Effect.promise(() =>
+        withVerifiedDirectory(parent, (pinned) =>
+          NodeFSP.readdir(pinned, { withFileTypes: true }),
+        ).catch(() => []),
+      )
+    : [];
   const links: ProjectEntry[] = [];
   const linkPaths: string[] = [];
   let isRepository = false;
@@ -667,19 +693,17 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
   for (const child of children) {
     if (child.name === ".git") isRepository = true;
     if (child.name === ".ignore" && child.isFile()) {
-      ignoreFile = yield* fileSystem
-        .readFileString(path.join(cwd, directory, child.name))
-        .pipe(Effect.orElseSucceed(() => undefined));
+      ignoreFile = yield* readIndexIgnore(path.join(parent, child.name), allowed);
     }
     if (!child.isSymbolicLink()) continue;
     const entryPath = joinEntryPath(directory, child.name);
     linkPaths.push(entryPath);
-    const absolutePath = path.join(cwd, entryPath);
+    const absolutePath = path.join(root, entryPath);
     const target = yield* Effect.all([
       fileSystem.realPath(absolutePath),
       fileSystem.stat(absolutePath),
     ]).pipe(Effect.orElseSucceed(() => undefined));
-    if (!target) continue;
+    if (!target || !allowed(target[0])) continue;
     const relative = path.relative(root, target[0]);
     if (
       relative === ".." ||
@@ -981,12 +1005,14 @@ function isIgnoredPath(
 const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
   cwd: string,
   variant: WorkspaceSearchIndexVariant,
+  excluded?: (canonicalPath: string) => boolean,
 ) {
   const result = yield* Effect.try({
     try: () => {
-      const FileFinder = loadFffFileFinder();
+      // Native indexing cannot prune a server-private subtree before reading it.
+      const FileFinder = excluded ? null : loadFffFileFinder();
       if (FileFinder === null) {
-        return createFallbackFileFinder(cwd);
+        return createFallbackFileFinder(cwd, excluded);
       }
       return FileFinder.create({
         basePath: cwd,
@@ -1037,11 +1063,24 @@ const waitForIndexReady = Effect.fn("WorkspaceSearchIndex.waitForIndexReady")(fu
 export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   cwd: string,
   variant: WorkspaceSearchIndexVariant = "paths",
+  policy?: Effect.Success<typeof serverInternalPaths>,
 ) {
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const finder = yield* Effect.acquireRelease(createFinder(cwd, variant), (finder) =>
+  // The cache key is the authorized canonical root. Do not follow a replacement
+  // link when the deferred index starts.
+  const real = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => null));
+  if (policy && (real !== cwd || policy.isInternal(cwd))) {
+    return yield* new WorkspaceSearchIndexCreateFailed({
+      cwd,
+      reason: "Directory is unavailable.",
+    });
+  }
+  const root = real ?? cwd;
+  const excluded = policy?.needsFiltering(root) ? policy.isInternal : undefined;
+  const allowed = (file: string) => isWithinRoot(path, file, root) && !policy?.isInternal(file);
+  const finder = yield* Effect.acquireRelease(createFinder(root, variant, excluded), (finder) =>
     Effect.try({
       try: () => finder.destroy(),
       catch: (cause) => new WorkspaceSearchIndexDestroyFailed({ cwd, cause }),
@@ -1060,10 +1099,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       directory: string,
     ) {
       if (ignoreFiles.has(directory)) return ignoreFiles.get(directory);
-      const contents = yield* fileSystem
-        .readFileString(path.join(cwd, directory, ".ignore"))
-        .pipe(Effect.option);
-      const file = Option.isSome(contents) ? parseIgnoreFile(contents.value) : undefined;
+      const contents = yield* readIndexIgnore(path.join(root, directory, ".ignore"), allowed);
+      const file = contents === undefined ? undefined : parseIgnoreFile(contents);
       ignoreFiles.set(directory, file);
       return file;
     });
@@ -1393,8 +1430,6 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return result.value;
   });
 
-  const root = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
-
   const listIndexedDirectories = Effect.fn("WorkspaceSearchIndex.listIndexedDirectories")(
     function* () {
       const directories: string[] = [];
@@ -1476,7 +1511,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const directories = yield* listIndexedDirectories();
     const scanned = yield* Effect.forEach(
       ["", ...directories],
-      (directory) => scanDirectory(fileSystem, path, cwd, root, directory),
+      (directory) => scanDirectory(fileSystem, path, root, directory, allowed),
       { concurrency: SYMLINK_SCAN_CONCURRENCY },
     );
     const candidates = scanned.flatMap((directory) => directory.links);
@@ -1827,8 +1862,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     yield* ensureWatching();
     yield* reloadIgnoredPaths(true);
     if (!(yield* isContentIndexReady())) {
-      const gitResult = yield* searchContentsWithGit(input);
-      if (Option.isSome(gitResult)) return gitResult.value;
+      if (!excluded) {
+        const gitResult = yield* searchContentsWithGit(input);
+        if (Option.isSome(gitResult)) return gitResult.value;
+      }
       yield* waitForIndexReady(
         cwd,
         finder,
@@ -1902,19 +1939,27 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         continue;
       }
 
-      const visibleItems = result.items.filter(
+      const candidates = result.items.filter(
         (match) => !isIgnoredPath(ignoredPaths, match.relativePath, hostIsWindows),
       );
-      const rawLineMatches = wholeWordPrefilter
-        ? []
-        : visibleItems.filter(
-            (match) => match.matchRanges.length > 0 && match.lineContent.includes("\uFFFD"),
-          );
+      // The native index may return stale bytes even after the name again
+      // points to an ordinary file. Confirm the preview against that file.
+      const verifyCachedLines = policy !== undefined && !excluded && loadFffFileFinder() !== null;
+      const rawLineMatches = verifyCachedLines
+        ? candidates
+        : wholeWordPrefilter
+          ? []
+          : candidates.filter(
+              (match) => match.matchRanges.length > 0 && match.lineContent.includes("\uFFFD"),
+            );
       const rawLines =
         rawLineMatches.length > 0
-          ? yield* readRawLinesForMatches(cwd, path, rawLineMatches)
+          ? yield* readRawLinesForMatches(root, path, rawLineMatches, allowed)
           : undefined;
 
+      const visibleItems = verifyCachedLines
+        ? candidates.filter((match) => rawLines?.has(match))
+        : candidates;
       const itemRanges = visibleItems.map((match) =>
         (wholeWordPrefilter
           ? findWordRanges(match.lineContent, wholeWordPrefilter.word)
@@ -1934,9 +1979,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         if (edgeMatches.size > 0) {
           // A UTF-8 character can straddle the cut. Read enough bytes to check it in full.
           const extendedLines = yield* readRawLinesForMatches(
-            cwd,
+            root,
             path,
             [...edgeMatches.keys()],
+            allowed,
             FFF_LINE_PREVIEW_BYTES + 4,
           );
           for (const [match, index] of edgeMatches) {
@@ -2050,7 +2096,10 @@ function parseWorkspaceSearchIndexKey(key: string): {
 /** @public */
 export const layer = (key: string) => {
   const { cwd, variant } = parseWorkspaceSearchIndexKey(key);
-  return Layer.effect(WorkspaceSearchIndex, make(cwd, variant));
+  return Layer.effect(
+    WorkspaceSearchIndex,
+    Effect.flatMap(serverInternalPaths, (policy) => make(cwd, variant, policy)),
+  );
 };
 
 export class WorkspaceSearchIndexMap extends LayerMap.Service<WorkspaceSearchIndexMap>()(

@@ -286,3 +286,8 @@ describe("isUserAuthoredReviewComment", () => {
     }
   });
 });
+
+it("leaves unclosed context blocks in the original message", () => {
+  const text = "<element_context>\n".repeat(12_000) + "pending";
+  expect(upgradeLegacyContextMessage(text)).toEqual({ text, records: [] });
+});

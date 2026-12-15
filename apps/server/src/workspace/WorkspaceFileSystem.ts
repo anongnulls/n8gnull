@@ -29,6 +29,7 @@ import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
+import { openVerifiedFile, writeVerifiedText } from "./verifiedFiles.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
@@ -152,27 +153,6 @@ export class WorkspaceFileSystem extends Context.Service<
   }
 >()("t3/workspace/WorkspaceFileSystem") {}
 
-const UTF8_BOM = "\uFEFF";
-
-async function startsWithUtf8Bom(filePath: string): Promise<boolean> {
-  const handle = await NodeFSP.open(
-    filePath,
-    // O_NONBLOCK keeps a FIFO with no writer from hanging the save.
-    NodeFS.constants.O_RDONLY |
-      (NodeFS.constants.O_NOFOLLOW ?? 0) |
-      (NodeFS.constants.O_NONBLOCK ?? 0),
-  ).catch(() => null);
-  if (!handle) return false;
-  try {
-    const { bytesRead, buffer } = await handle.read(Buffer.alloc(3), 0, 3, 0);
-    return bytesRead === 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf;
-  } catch {
-    return false;
-  } finally {
-    await handle.close();
-  }
-}
-
 /** @public */
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
@@ -207,9 +187,15 @@ export const make = Effect.gen(function* () {
     // Chips ask as soon as an agent's message renders, and touching a network
     // path makes Windows sign in to its host with the user's NTLM credentials.
     if (!path.isAbsolute(expandedPath) || isNetworkPath(expandedPath)) return null;
-    const stat = yield* fileSystem.stat(expandedPath).pipe(Effect.option);
-    // Server state files answer like missing paths, as readFile refuses them.
-    if (stat._tag === "None" || (yield* isServerInternalPath(expandedPath))) return null;
+    const canonical = yield* Effect.promise(() => NodeFSP.realpath(expandedPath).catch(() => null));
+    if (
+      !canonical ||
+      (yield* isServerInternalPath(canonical)) ||
+      !(yield* knownWorkspaces.contains(canonical))
+    )
+      return null;
+    const stat = yield* fileSystem.stat(canonical).pipe(Effect.option);
+    if (stat._tag === "None") return null;
     if (stat.value.type === "Directory") return { kind: "directory" } as const;
     if (stat.value.type !== "File") return { kind: "other" } as const;
     let mimeType: string | undefined;
@@ -217,10 +203,7 @@ export const make = Effect.gen(function* () {
       mimeType = yield* inReadLane(
         Effect.tryPromise({
           try: async () => {
-            const handle = await NodeFSP.open(
-              expandedPath,
-              NodeFS.constants.O_RDONLY | NodeFS.constants.O_NONBLOCK,
-            );
+            const handle = await openVerifiedFile(canonical);
             try {
               if (!(await handle.stat()).isFile()) return undefined;
               const buffer = Buffer.alloc(512);
@@ -281,10 +264,9 @@ export const make = Effect.gen(function* () {
   };
 
   /**
-   * `filesystem:read` covers the whole OS account, so a workspace-relative path
-   * may follow a link out of the root, and an absolute or `~/` path reads a host
-   * file in place. A network path must stay inside the root, since Windows signs
-   * in to its host with the user's NTLM credentials.
+   * Resolve absolute and home-relative paths as well as local aliases. The final
+   * target must belong to a known workspace. Refuse external network paths
+   * before Windows can sign in to their host with the user's credentials.
    */
   const resolveReadTarget = Effect.fn("WorkspaceFileSystem.resolveReadTarget")(function* (
     input: ProjectReadFileInput,
@@ -426,7 +408,10 @@ export const make = Effect.gen(function* () {
     };
     const realTargetPath = target.realTargetPath;
     if (realTargetPath === null) return absentResult;
-    if (yield* isServerInternalPath(realTargetPath)) {
+    if (
+      (yield* isServerInternalPath(realTargetPath)) ||
+      !(yield* knownWorkspaces.contains(realTargetPath))
+    ) {
       return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
         workspaceRoot: input.cwd,
         relativePath: input.relativePath,
@@ -435,12 +420,7 @@ export const make = Effect.gen(function* () {
 
     const read = Effect.acquireUseRelease(
       Effect.tryPromise({
-        // Non-blocking opens prevent FIFO hangs before stat rejects them; Windows lacks the flag.
-        try: () =>
-          NodeFSP.open(
-            realTargetPath,
-            NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0),
-          ),
+        try: () => openVerifiedFile(realTargetPath),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({
             workspaceRoot: input.cwd,
@@ -460,6 +440,12 @@ export const make = Effect.gen(function* () {
       (handle) =>
         Effect.gen(function* () {
           if (handle === null) return absentResult;
+          if (yield* isServerInternalPath(realTargetPath)) {
+            return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+            });
+          }
           const stat = yield* Effect.tryPromise({
             try: () => handle.stat(),
             catch: (cause) =>
@@ -578,6 +564,9 @@ export const make = Effect.gen(function* () {
         }),
     });
 
+    if (!(yield* knownWorkspaces.contains(realWorkspaceRoot))) {
+      return yield* new KnownWorkspaces.UnknownWorkspaceError({ cwd: input.cwd });
+    }
     // Split the host path, not the display relativePath: on POSIX `\` is a file name character.
     const segments = path.relative(input.cwd, target.absolutePath).split(path.sep);
     const realTargetPath = yield* Effect.tryPromise({
@@ -625,6 +614,7 @@ export const make = Effect.gen(function* () {
     );
     if (
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
+      (yield* isServerInternalPath(realTargetPath)) ||
       (yield* inGitFolder(realTargetPath)) ||
       (yield* inGitFolder(namedTargetPath))
     ) {
@@ -641,42 +631,10 @@ export const make = Effect.gen(function* () {
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
-    yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
-    const replacesFile = yield* fileSystem
-      .exists(realTargetPath)
-      .pipe(Effect.orElseSucceed(() => false));
-    // readFile decodes the BOM away, so an editor save would otherwise drop it from the file.
-    const keepsBom =
-      replacesFile &&
-      !input.contents.startsWith(UTF8_BOM) &&
-      (yield* Effect.promise(() => startsWithUtf8Bom(realTargetPath)));
-    const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
-
-    yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: path.dirname(realTargetPath),
-            operation: "make-directory",
-            cause,
-          }),
-      ),
-    );
-    yield* Effect.tryPromise({
-      // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
-      try: () =>
-        NodeFSP.writeFile(realTargetPath, contents, {
-          flag:
-            NodeFS.constants.O_WRONLY |
-            NodeFS.constants.O_CREAT |
-            NodeFS.constants.O_TRUNC |
-            (NodeFS.constants.O_NOFOLLOW ?? 0),
-        }),
+    const replacesFile = yield* Effect.tryPromise({
+      try: () => writeVerifiedText(realTargetPath, input.contents),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,

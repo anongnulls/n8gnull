@@ -165,3 +165,10 @@ describe("toolOutputImages", () => {
     ).toEqual([]);
   });
 });
+
+it("recognizes nonzero exit codes without treating padding as a failure", () => {
+  const padding = "\t".repeat(40_000);
+  expect(toolOutputIndicatesFailure("exit code" + padding + "0")).toBe(false);
+  expect(toolOutputIndicatesFailure("exit code" + padding + ": 12")).toBe(true);
+  expect(toolOutputIndicatesFailure("exit code 2")).toBe(true);
+});

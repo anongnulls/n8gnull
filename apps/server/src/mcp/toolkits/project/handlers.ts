@@ -841,6 +841,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const repositories = yield* Repositories.SourceControlRepositoryService;
         // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
         return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
+          // writesEnvironment already requires full access to the target environment.
+          Effect.provideService(
+            Repositories.CloneFilesystemAccess,
+            Effect.succeed("full" as const),
+          ),
           Effect.mapError(
             (error) =>
               new OrchestratorMcpFailure({

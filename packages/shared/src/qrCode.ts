@@ -51,6 +51,8 @@ export class QrCode {
   ): QrCode {
     if (
       !(
+        Number.isInteger(minVersion) &&
+        Number.isInteger(maxVersion) &&
         QrCode.MIN_VERSION <= minVersion &&
         minVersion <= maxVersion &&
         maxVersion <= QrCode.MAX_VERSION
@@ -122,7 +124,7 @@ export class QrCode {
     this.version = version;
     this.errorCorrectionLevel = errorCorrectionLevel;
 
-    if (version < QrCode.MIN_VERSION || version > QrCode.MAX_VERSION)
+    if (!Number.isInteger(version) || version < QrCode.MIN_VERSION || version > QrCode.MAX_VERSION)
       throw new RangeError("Version value out of range");
     if (msk < -1 || msk > 7) throw new RangeError("Mask value out of range");
     this.size = version * 4 + 17;
@@ -160,7 +162,11 @@ export class QrCode {
   }
 
   public getModule(x: int, y: int): boolean {
-    return 0 <= x && x < this.size && 0 <= y && y < this.size && this.modules[y]![x]!;
+    return this.isCoordinate(x) && this.isCoordinate(y) && this.modules[y]![x]!;
+  }
+
+  private isCoordinate(index: int): boolean {
+    return Number.isInteger(index) && index >= 0 && index < this.size;
   }
 
   private drawFunctionPatterns(): void {
@@ -241,8 +247,10 @@ export class QrCode {
   }
 
   private setFunctionModule(x: int, y: int, isDark: boolean): void {
-    this.modules[y]![x] = isDark;
-    this.isFunction[y]![x] = true;
+    if (!this.isCoordinate(x) || !this.isCoordinate(y))
+      throw new RangeError("Module position out of range");
+    this.modules.at(y)![x] = isDark;
+    this.isFunction.at(y)![x] = true;
   }
 
   private addEccAndInterleave(data: Readonly<Array<byte>>): Array<byte> {

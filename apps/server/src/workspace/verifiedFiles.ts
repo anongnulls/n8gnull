@@ -1,0 +1,187 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
+const platform = HostProcess.Platform.defaultValue();
+
+// Darwin's O_NOFOLLOW_ANY rejects symlinks in every component. Linux instead
+// opens each component relative to a pinned directory through procfs.
+const noFollow = platform === "darwin" ? 0x20000000 : (NodeFS.constants.O_NOFOLLOW ?? 0);
+const safeFlags = noFollow | (NodeFS.constants.O_NONBLOCK ?? 0);
+const directoryFlags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_DIRECTORY | safeFlags;
+
+function checkCanonical(name: string) {
+  if (name.includes("\0") || NodePath.resolve(name) !== name) throw new Error("Noncanonical path");
+}
+
+function sameObject(a: NodeFS.BigIntStats, b: NodeFS.BigIntStats) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+async function verifyName(name: string, handle: NodeFSP.FileHandle, before?: NodeFS.BigIntStats) {
+  const stat = await handle.stat({ bigint: true });
+  if (
+    (before && !sameObject(stat, before)) ||
+    !sameObject(stat, await NodeFSP.lstat(name, { bigint: true })) ||
+    (await NodeFSP.realpath(name)) !== name
+  ) {
+    throw new Error("File changed during access");
+  }
+  return stat;
+}
+
+// Node does not expose mkdirat, and /dev/fd on Darwin cannot traverse children.
+// Keep this binding local to directory creation on that platform.
+function makeDarwinDirectory(parent: NodeFSP.FileHandle, name: string) {
+  const ffi = process.getBuiltinModule("node:ffi") as {
+    dlopen: (
+      lib: string,
+      signatures: object,
+    ) => {
+      functions: { mkdirat: (fd: number, name: string, mode: number) => number };
+      lib: { close: () => void };
+    };
+  };
+  const binding = ffi.dlopen("/usr/lib/libSystem.B.dylib", {
+    mkdirat: { arguments: ["int32", "string", "uint16"], return: "int32" },
+  });
+  try {
+    // A concurrent mkdir is fine. The following no-follow open is authoritative.
+    binding.functions.mkdirat(parent.fd, name, 0o777);
+  } finally {
+    binding.lib.close();
+  }
+}
+
+export async function openVerifiedDirectory(
+  canonicalPath: string,
+  create = false,
+): Promise<NodeFSP.FileHandle> {
+  checkCanonical(canonicalPath);
+  if (platform !== "linux" && platform !== "darwin") {
+    throw new Error("Directory traversal unavailable");
+  }
+  let current = NodePath.parse(canonicalPath).root;
+  let parent = await NodeFSP.open(current, directoryFlags);
+  const pinned = () => (platform === "linux" ? `/proc/self/fd/${parent.fd}` : current);
+  try {
+    for (const component of canonicalPath
+      .slice(current.length)
+      .split(NodePath.sep)
+      .filter(Boolean)) {
+      const target = NodePath.join(pinned(), component);
+      const next = await NodeFSP.open(target, directoryFlags).catch(
+        async (error: NodeJS.ErrnoException) => {
+          if (!create || error.code !== "ENOENT") throw error;
+          await verifyName(current, parent);
+          if (platform === "darwin") {
+            makeDarwinDirectory(parent, component);
+          } else {
+            await NodeFSP.mkdir(target).catch((cause: NodeJS.ErrnoException) => {
+              if (cause.code !== "EEXIST") throw cause;
+            });
+          }
+          return NodeFSP.open(target, directoryFlags);
+        },
+      );
+      const previous = parent;
+      parent = next;
+      current = NodePath.join(current, component);
+      await previous.close();
+    }
+    await verifyName(canonicalPath, parent);
+    return parent;
+  } catch (error) {
+    await parent.close();
+    throw error;
+  }
+}
+
+export async function withVerifiedDirectory<T>(
+  canonicalPath: string,
+  callback: (directory: string) => Promise<T>,
+  create = false,
+): Promise<T> {
+  if (platform !== "linux" && platform !== "darwin") {
+    if (create || (await NodeFSP.realpath(canonicalPath)) !== canonicalPath) {
+      throw new Error("Directory traversal unavailable");
+    }
+    return callback(canonicalPath);
+  }
+  const parent = await openVerifiedDirectory(canonicalPath, create);
+  try {
+    const result = await callback(
+      platform === "linux" ? `/proc/self/fd/${parent.fd}` : canonicalPath,
+    );
+    if (platform === "darwin") await verifyName(canonicalPath, parent);
+    return result;
+  } finally {
+    await parent.close();
+  }
+}
+
+/** Open only the object at a previously authorized canonical name. The caller owns the handle. */
+export async function openVerifiedFile(canonicalPath: string): Promise<NodeFSP.FileHandle> {
+  checkCanonical(canonicalPath);
+  const before = await NodeFSP.lstat(canonicalPath, { bigint: true });
+  const open = async (directory: string) => {
+    const handle = await NodeFSP.open(
+      NodePath.join(directory, NodePath.basename(canonicalPath)),
+      NodeFS.constants.O_RDONLY | safeFlags,
+    );
+    try {
+      const stat = await verifyName(canonicalPath, handle, before);
+      if (stat.isFile() && stat.nlink !== 1n) throw new Error("Ambiguous file identity");
+      return handle;
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
+  };
+  const directory = NodePath.dirname(canonicalPath);
+  // O_NOFOLLOW_ANY checks the full path in the open itself.
+  return platform === "darwin" ? open(directory) : withVerifiedDirectory(directory, open);
+}
+
+/** Keep the parent pinned through creation and verify an existing inode before modifying it. */
+export async function writeVerifiedText(canonicalPath: string, text: string) {
+  checkCanonical(canonicalPath);
+  return withVerifiedDirectory(
+    NodePath.dirname(canonicalPath),
+    async (directory) => {
+      const target = NodePath.join(directory, NodePath.basename(canonicalPath));
+      const before = await NodeFSP.lstat(target, { bigint: true }).catch(
+        (cause: NodeJS.ErrnoException) => {
+          if (cause.code !== "ENOENT") throw cause;
+          return null;
+        },
+      );
+      if (before && (!before.isFile() || before.nlink !== 1n)) {
+        throw new Error("Cannot replace this file");
+      }
+      const handle = await NodeFSP.open(
+        target,
+        safeFlags |
+          NodeFS.constants.O_RDWR |
+          (before ? 0 : NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL),
+      );
+      try {
+        const stat = await verifyName(canonicalPath, handle, before ?? undefined);
+        if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Ambiguous write target");
+        let contents = text;
+        if (before && !text.startsWith("\uFEFF")) {
+          const { buffer, bytesRead } = await handle.read(Buffer.alloc(3), 0, 3, 0);
+          if (bytesRead === 3 && buffer.toString("utf8") === "\uFEFF") contents = "\uFEFF" + text;
+        }
+        await handle.truncate(0);
+        await handle.writeFile(contents);
+        return before !== null;
+      } finally {
+        await handle.close();
+      }
+    },
+    true,
+  );
+}

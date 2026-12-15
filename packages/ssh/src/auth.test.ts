@@ -10,9 +10,21 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { buildSshChildEnvironment, isSshAuthFailure } from "./auth.ts";
+import { buildSshChildEnvironment, isSshAgentSigningFailure, isSshAuthFailure } from "./auth.ts";
 
 describe("ssh auth", () => {
+  it("requires a complete authentication or same-line signing failure", () => {
+    const denial = "permission denied (password".repeat(4_000);
+    assert.isFalse(isSshAuthFailure(denial));
+    assert.isTrue(isSshAuthFailure(denial + ")"));
+    const failure = "sign_and_send_pubkey: signing failed for ".repeat(4_000);
+    assert.isFalse(isSshAgentSigningFailure(failure + "\n from agent:"));
+    assert.isTrue(isSshAgentSigningFailure(failure + "key from agent: refused"));
+    assert.isTrue(
+      isSshAgentSigningFailure("sign_and_send_pubkey: signing failed: agent refused operation"),
+    );
+  });
+
   it.effect("detects ssh auth failures from common permission denied messages", () =>
     Effect.sync(() => {
       assert.equal(

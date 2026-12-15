@@ -1,4 +1,8 @@
-import { SourceControlProviderKind } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  AuthSourceControlWriteScope,
+  SourceControlProviderKind,
+} from "@t3tools/contracts";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -64,6 +68,7 @@ function layer(input: {
   readonly provider?: SourceControlProvider.SourceControlProvider["Service"];
   readonly git?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
   readonly fileSystem?: FileSystem.FileSystem;
+  readonly baseDir?: string;
 }) {
   const layerService = SourceControlRepositoryService.layer.pipe(
     Layer.provide(
@@ -90,17 +95,29 @@ function layer(input: {
     Layer.provide(
       ServerConfig.layerTest(
         process.cwd(),
-        input.fileSystem ? "/tmp/t3-source-control-repos" : { prefix: "t3-source-control-repos-" },
+        input.baseDir ??
+          (input.fileSystem
+            ? "/tmp/t3-source-control-repos"
+            : { prefix: "t3-source-control-repos-" }),
       ),
     ),
   );
 
-  return input.fileSystem
+  const runtime = input.fileSystem
     ? layerService.pipe(
         Layer.provide(Layer.succeed(FileSystem.FileSystem, input.fileSystem)),
         Layer.provideMerge(NodePath.layer),
+        Layer.provide(NodeServices.layer),
       )
     : layerService.pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+  // Existing clone tests exercise the full-access client.
+  return Layer.merge(
+    runtime,
+    Layer.succeed(
+      SourceControlRepositoryService.CloneFilesystemAccess,
+      Effect.succeed("full" as const),
+    ),
+  );
 }
 
 const lookupFailingWith = (cause: unknown, detail: string) =>
@@ -138,13 +155,88 @@ it.effect("keeps a host's raw response text out of a failed repository lookup", 
   }),
 );
 
+it.effect("restricts clone writes before creating a directory or executing Git", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "clone-access-" }));
+    const baseDir = path.join(root, "profile");
+    const managed = path.join(baseDir, "projects");
+    const workspaceRoot = path.join(root, "workspace");
+    const outside = path.join(root, "outside");
+    yield* fs.makeDirectory(baseDir);
+    yield* fs.makeDirectory(outside);
+    const calls: string[] = [];
+    const scopes = [AuthSourceControlWriteScope];
+    const projects = Effect.succeed([{ workspaceRoot }]);
+    const allowed = SourceControlRepositoryService.cloneFilesystemGrant(scopes, projects);
+    const writer = SourceControlRepositoryService.cloneFilesystemGrant(
+      [...scopes, AuthFilesystemWriteScope],
+      projects,
+    );
+
+    yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const clone = (destinationPath: string, remoteUrl = CLONE_URLS.url, grant = allowed) =>
+        service
+          .cloneRepository({ destinationPath, remoteUrl })
+          .pipe(Effect.provideService(SourceControlRepositoryService.CloneFilesystemAccess, grant));
+      const denied = path.join(outside, "missing", "repo");
+      yield* Effect.flip(clone(denied));
+      yield* Effect.flip(clone(denied, CLONE_URLS.url, writer));
+      yield* Effect.flip(clone(path.join(workspaceRoot, "repo")));
+      yield* Effect.flip(clone(managed + "/../config"));
+      yield* Effect.flip(clone(path.join(managed, "a", "nested")));
+      for (const url of [
+        "file:///tmp/repo",
+        "ext::helper",
+        "git://example.com/repo",
+        "/local",
+        "http://example.com/repo",
+      ]) {
+        yield* Effect.flip(clone(path.join(managed, "invalid"), url));
+      }
+      assert.isFalse(yield* fs.exists(managed));
+      assert.isFalse(yield* fs.exists(workspaceRoot));
+      yield* fs.symlink(outside, managed);
+      yield* Effect.flip(clone(path.join(managed, "bad")));
+      yield* fs.remove(managed);
+      yield* fs.makeDirectory(managed);
+      yield* fs.symlink(outside, path.join(managed, "alias"));
+      yield* Effect.flip(clone(path.join(managed, "alias")));
+      assert.deepStrictEqual(yield* fs.readDirectory(outside), []);
+      assert.deepStrictEqual(calls, []);
+
+      const destinationPath = path.join(managed, "permitted");
+      yield* clone(destinationPath);
+      yield* clone(path.join(workspaceRoot, "permitted"), CLONE_URLS.sshUrl, writer);
+      assert.deepStrictEqual(calls, [destinationPath, path.join(workspaceRoot, "permitted")]);
+    }).pipe(
+      Effect.provide(
+        layer({
+          baseDir,
+          git: {
+            execute: (input) =>
+              Effect.gen(function* () {
+                calls.push(yield* fs.realPath(input.cwd).pipe(Effect.orDie));
+                return processOutput();
+              }),
+          },
+        }),
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect("clones a looked-up repository after creating missing parent directories", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const temporaryDirectory = yield* fs.makeTempDirectoryScoped({
-      prefix: "t3-source-control-clone-parent-",
-    });
+    const temporaryDirectory = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-source-control-clone-parent-",
+      }),
+    );
     const parent = path.join(temporaryDirectory, "missing", "nested");
     const destinationPath = path.join(parent, "t3code");
     const cloneCalls: Array<{ cwd: string; args: ReadonlyArray<string> }> = [];
@@ -165,8 +257,8 @@ it.effect("clones a looked-up repository after creating missing parent directori
       });
       assert.deepStrictEqual(cloneCalls, [
         {
-          cwd: parent,
-          args: ["clone", "--progress", "--", CLONE_URLS.url, "t3code"],
+          cwd: yield* fs.realPath(destinationPath),
+          args: ["clone", "--progress", "--", CLONE_URLS.url, "."],
         },
       ]);
     }).pipe(
@@ -175,10 +267,14 @@ it.effect("clones a looked-up repository after creating missing parent directori
           git: {
             execute: (input) =>
               Effect.gen(function* () {
-                assert.isTrue(yield* fs.exists(parent).pipe(Effect.orDie));
-                cloneCalls.push({ cwd: input.cwd, args: input.args });
+                assert.isTrue(yield* fs.exists(parent));
+                cloneCalls.push({
+                  cwd: yield* fs.realPath(input.cwd),
+                  args: input.args,
+                });
+                assert.strictEqual(input.env?.GIT_ALLOW_PROTOCOL, "https:ssh");
                 return processOutput();
-              }),
+              }).pipe(Effect.orDie),
           },
         }),
       ),
@@ -190,9 +286,11 @@ it.effect("reports clone progress from git's stderr and keeps its error text on 
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({
-      prefix: "t3-source-control-clone-progress-",
-    });
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({
+        prefix: "t3-source-control-clone-progress-",
+      }),
+    );
     const destinationPath = path.join(parent, "t3code");
     const progress: Array<{ stage: string; percent: number | null; detail: string | null }> = [];
 
@@ -284,7 +382,7 @@ const cloneInTemporaryDirectory = (
     const path = yield* Path.Path;
     const parent = yield* fs
       .makeTempDirectoryScoped({ prefix: "t3-clone-fallback-" })
-      .pipe(Effect.orDie);
+      .pipe(Effect.flatMap(fs.realPath), Effect.orDie);
     return yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       return yield* service.cloneRepository({
@@ -478,7 +576,9 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact-" });
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact-" }),
+    );
     const destinationPath = path.join(parent, "t3code");
     const cloneArgs: Array<ReadonlyArray<string>> = [];
     const result = yield* Effect.gen(function* () {
@@ -509,25 +609,47 @@ it.effect("discards only a directory git wrote to", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-discard-" });
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-discard-" }),
+    );
     const partial = path.join(parent, "partial");
-    yield* fs.makeDirectory(path.join(partial, ".git"), { recursive: true });
-    yield* fs.writeFileString(path.join(partial, "README.md"), "half");
     const foreign = path.join(parent, "foreign");
-    yield* fs.makeDirectory(foreign);
-    yield* fs.writeFileString(path.join(foreign, "notes.txt"), "mine");
-
     const replaced = path.join(parent, "replaced");
-    yield* fs.writeFileString(replaced, "not a directory");
-
+    const swapped = path.join(parent, "swapped");
     yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      yield* service.discardClone(partial);
-      const error = yield* Effect.flip(service.discardClone(foreign));
+      const prepare = (destinationPath: string) =>
+        service.prepareClone({ destinationPath, remoteUrl: CLONE_URLS.url });
+      const partialIdentity = (yield* prepare(partial)).destinationIdentity;
+      yield* fs.makeDirectory(path.join(partial, ".git"));
+      yield* fs.writeFileString(path.join(partial, "README.md"), "half");
+      yield* service.discardClone(partial, partialIdentity);
+
+      const foreignIdentity = (yield* prepare(foreign)).destinationIdentity;
+      yield* fs.writeFileString(path.join(foreign, "notes.txt"), "mine");
+      const error = yield* Effect.flip(service.discardClone(foreign, foreignIdentity));
       assert.include(error.detail, "not from the clone");
-      const replacedError = yield* Effect.flip(service.discardClone(replaced));
+
+      yield* fs.writeFileString(replaced, "not a directory");
+      const replacedError = yield* Effect.flip(service.discardClone(replaced, partialIdentity));
       assert.include(replacedError.detail, "could not be inspected");
-      yield* service.discardClone(path.join(parent, "missing"));
+      yield* service.discardClone(path.join(parent, "missing"), partialIdentity);
+
+      const destinationIdentity = (yield* prepare(swapped)).destinationIdentity;
+      yield* fs.rename(swapped, path.join(parent, "old"));
+      yield* fs.makeDirectory(swapped);
+      const retryError = yield* Effect.flip(
+        service.cloneRepository(
+          { destinationPath: swapped, remoteUrl: CLONE_URLS.url },
+          { destinationIdentity },
+        ),
+      );
+      assert.include(retryError.detail, "replaced");
+      yield* fs.makeDirectory(path.join(swapped, ".git"));
+      yield* fs.writeFileString(path.join(swapped, "keep"), "mine");
+      const swappedError = yield* Effect.flip(service.discardClone(swapped, destinationIdentity));
+      assert.include(swappedError.detail, "replaced");
+      assert.strictEqual(yield* fs.readFileString(path.join(swapped, "keep")), "mine");
     }).pipe(Effect.provide(layer({})));
 
     assert.deepStrictEqual(yield* fs.readDirectory(partial), []);
@@ -540,7 +662,9 @@ it.effect("redacts query tokens and userinfo containing '@' from reported URLs",
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact2-" });
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-source-control-redact2-" }),
+    );
     yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
       const query = yield* service.prepareClone({
@@ -558,35 +682,36 @@ it.effect("redacts query tokens and userinfo containing '@' from reported URLs",
 );
 
 it.effect("preserves destination probe failures instead of treating them as missing paths", () => {
-  const fileSystemCause = PlatformError.systemError({
-    _tag: "PermissionDenied",
-    module: "FileSystem",
-    method: "exists",
-    pathOrDescriptor: "/restricted/t3code",
-  });
-
   return Effect.gen(function* () {
-    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-    const error = yield* Effect.flip(
-      service.cloneRepository({
-        remoteUrl: CLONE_URLS.sshUrl,
-        destinationPath: "/restricted/t3code",
-      }),
+    const fs = yield* FileSystem.FileSystem;
+    const destinationPath = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "clone-error-" }),
     );
-
-    assert.strictEqual(error.provider, "unknown");
-    assert.strictEqual(error.operation, "cloneRepository");
-    assert.strictEqual(error.cause, fileSystemCause);
-  }).pipe(
-    Effect.provide(
-      layer({
-        fileSystem: FileSystem.makeNoop({
-          exists: () => Effect.fail(fileSystemCause),
-          makeDirectory: () => Effect.void,
+    const fileSystemCause = PlatformError.systemError({
+      _tag: "PermissionDenied",
+      module: "FileSystem",
+      method: "readDirectory",
+      pathOrDescriptor: destinationPath,
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const error = yield* Effect.flip(
+        service.cloneRepository({ remoteUrl: CLONE_URLS.sshUrl, destinationPath }),
+      );
+      assert.strictEqual(error.provider, "unknown");
+      assert.strictEqual(error.operation, "cloneRepository");
+      assert.strictEqual(error.cause, fileSystemCause);
+    }).pipe(
+      Effect.provide(
+        layer({
+          fileSystem: FileSystem.makeNoop({
+            makeDirectory: () => Effect.void,
+            readDirectory: () => Effect.fail(fileSystemCause),
+          }),
         }),
-      }),
-    ),
-  );
+      ),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 });
 
 it.effect("publishes to the remote name returned by ensureRemote", () => {

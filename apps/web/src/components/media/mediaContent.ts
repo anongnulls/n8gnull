@@ -12,6 +12,21 @@ export function resolveProtocolRelativeMediaUrl(src: string): string {
   return `${protocol}${src}`;
 }
 
+/** Keep workspace paths relative while constraining absolute playback sources. */
+export function videoSourceUrl(src: string | null): string | null {
+  if (!src) return null;
+  const value = resolveProtocolRelativeMediaUrl(src);
+  const url = URL.parse(value);
+  if (!url) {
+    // Relative references cannot contain a scheme or an authority.
+    if (/^[\s\\]|^\/[/\\]|[\r\n\t]/.test(value)) return null;
+    const base = "https://media.invalid";
+    return URL.parse(value, base)?.origin === base ? value : null;
+  }
+  if (["http:", "https:", "blob:"].includes(url.protocol)) return url.href;
+  return /^data:video\//i.test(url.href) ? url.href : null;
+}
+
 // Data URL escapes are raw bytes, not UTF-8, so `%89` must stay one byte.
 function decodePercentBytes(payload: string) {
   const encoder = new TextEncoder();

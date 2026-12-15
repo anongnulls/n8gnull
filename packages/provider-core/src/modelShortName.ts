@@ -60,10 +60,13 @@ function withoutFamily(name: string, nativeFamilies: ReadonlyArray<string>): str
 }
 
 function nonVersionWords(text: string): ReadonlyArray<string> {
-  return text
-    .replace(/\(.*?\)/g, " ")
-    .split(/[\s-]+/)
-    .filter((word) => word.length > 0 && !VERSION.test(word));
+  return (
+    text
+      // Consume an unmatched suffix once instead of retrying at every open parenthesis.
+      .replace(/\([^)\r\n\u2028\u2029]*\)?/g, (part) => (part.endsWith(")") ? " " : part))
+      .split(/[\s-]+/)
+      .filter((word) => word.length > 0 && !VERSION.test(word))
+  );
 }
 
 function namesModel(text: string): boolean {

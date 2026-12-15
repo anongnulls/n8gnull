@@ -269,13 +269,15 @@ export type AgentMcpServer = typeof AgentMcpServer.Type;
 export const AgentMcpServers = Schema.Struct({ servers: Schema.Array(AgentMcpServer) });
 export type AgentMcpServers = typeof AgentMcpServers.Type;
 
-const mcpServerNameBase = (name: string) =>
-  name
+function mcpServerNameBase(name: string): string {
+  const slug = name
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[^a-z]+/, "")
-    .replace(/-+$/, "")
-    .slice(0, MCP_SERVER_NAME_MAX_CHARS) || "server";
+    .replace(/^[^a-z]+/, "");
+  let end = slug.length;
+  while (end > 0 && slug[end - 1] === "-") end--;
+  return slug.slice(0, Math.min(end, MCP_SERVER_NAME_MAX_CHARS)) || "server";
+}
 
 const numberedMcpServerName = (base: string, suffix: number) =>
   `${base.slice(0, MCP_SERVER_NAME_MAX_CHARS - String(suffix).length - 1)}-${suffix}`;

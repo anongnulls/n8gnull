@@ -1,3 +1,4 @@
+import { inlineLinkLabels } from "../inlineLinkLabels.ts";
 import {
   isOrchestrationV2WorkActive,
   isToolLifecycleItemType,
@@ -140,7 +141,10 @@ export type ToolGroupSummaryKind =
   | "mixed";
 
 export function normalizeCompactToolLabel(value: string): string {
-  return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
+  return value
+    .trimEnd()
+    .replace(/\scompleted?$/i, "")
+    .trim();
 }
 
 function workEntryToolName(
@@ -1059,9 +1063,10 @@ function stripBoldMarkers(text: string): string {
 export function liveThoughtLine(markdown: string): string {
   const heading = /^\s*\*\*([^*\r\n]+)\*\*[ \t]*\r?(?:\n|$)/.exec(markdown)?.[1];
   const text = stripBoldMarkers(
-    (heading ?? markdown)
-      .replace(/!?\[([^\]]*)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g, "$1")
-      .replace(/^[ \t]*(?:#{1,6}|[-*+]|\d+\.)[ \t]+/gm, ""),
+    inlineLinkLabels(heading ?? markdown, true).replace(
+      /^[ \t]*(?:#{1,6}|[-*+]|\d+\.)[ \t]+/gm,
+      "",
+    ),
   )
     .replace(/`+|~~/g, "")
     .replace(/(^|[^\w*])\*(?!\s)([^*\n]+)(?<!\s)\*(?![\w*])/g, "$1$2")

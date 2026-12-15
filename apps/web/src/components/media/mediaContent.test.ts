@@ -1,6 +1,22 @@
 import { expect, it, vi } from "vite-plus/test";
 
-import { readMediaPng } from "./mediaContent";
+import { readMediaPng, videoSourceUrl } from "./mediaContent";
+
+it("accepts playback URLs but rejects executable and ambiguous sources", () => {
+  expect(videoSourceUrl("/asset/clip.mp4")).toBe("/asset/clip.mp4");
+  expect(videoSourceUrl("https://example.com/clip")).toBe("https://example.com/clip");
+  expect(videoSourceUrl("blob:https://example.com/id")).toBe("blob:https://example.com/id");
+  expect(videoSourceUrl("data:video/mp4,")).toBe("data:video/mp4,");
+  for (const value of [
+    "javascript:void(0)",
+    "java\nscript:void(0)",
+    "data:text/html,",
+    "/\\other",
+    "file:///test",
+  ]) {
+    expect(videoSourceUrl(value)).toBeNull();
+  }
+});
 
 const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 

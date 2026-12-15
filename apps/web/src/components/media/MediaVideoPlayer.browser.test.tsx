@@ -21,6 +21,12 @@ async function loadMetadata(screen: Screen) {
 }
 
 describe("MediaVideoPlayer", () => {
+  it("does not render a video or link for an invalid source", async () => {
+    await using screen = await render(<MediaVideoPlayer src="data:text/html," label="clip" />);
+    expect(screen.container.querySelector("video, a")).toBeNull();
+    await expect.element(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
   it("keeps a loaded paused video when only its URL is re-signed", async () => {
     using _observer = stubGlobal("IntersectionObserver", HiddenIntersectionObserver);
     await using screen = await render(

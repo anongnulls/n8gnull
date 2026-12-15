@@ -89,6 +89,7 @@ interface TrackedClone {
   readonly input: {
     /** What git is given; may carry credentials and never leaves the server. */
     readonly cloneUrl: string;
+    readonly destinationIdentity: string;
     readonly destinationPath: string;
     readonly repository: SourceControlRepositoryInfo | null;
     readonly protocol: SourceControlCloneProtocol;
@@ -230,6 +231,7 @@ export const make = Effect.gen(function* () {
         protocol: tracked.input.protocol,
       },
       {
+        destinationIdentity: tracked.input.destinationIdentity,
         onProgress: (update) =>
           Queue.offer(pulses, undefined).pipe(Effect.andThen(progress(projectId, update))),
         timeoutMs: null,
@@ -328,6 +330,7 @@ export const make = Effect.gen(function* () {
           hooks,
           input: {
             cloneUrl: prepared.cloneUrl,
+            destinationIdentity: prepared.destinationIdentity,
             destinationPath: prepared.destinationPath,
             repository: prepared.repository,
             protocol: input.protocol ?? "auto",
@@ -398,7 +401,9 @@ export const make = Effect.gen(function* () {
           const after = yield* get(projectId);
           if (after?.phase === "done") return;
           if (after?.phase === "running") yield* finish(projectId, "cancelled", null);
-          yield* repositories.discardClone(tracked.input.destinationPath).pipe(Effect.ignore);
+          yield* repositories
+            .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
+            .pipe(Effect.ignore);
         }),
       );
       return true;
@@ -415,7 +420,10 @@ export const make = Effect.gen(function* () {
       ) {
         return false;
       }
-      yield* repositories.discardClone(tracked.input.destinationPath);
+      yield* repositories.discardClone(
+        tracked.input.destinationPath,
+        tracked.input.destinationIdentity,
+      );
       const startedAt = yield* nowIso;
       yield* modify(projectId, (entry) => ({
         ...entry,
@@ -447,7 +455,9 @@ export const make = Effect.gen(function* () {
     // is going away either way, but a complete checkout is the user's.
     const after = yield* get(projectId);
     if (after?.phase !== "done") {
-      yield* repositories.discardClone(tracked.input.destinationPath).pipe(Effect.ignore);
+      yield* repositories
+        .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
+        .pipe(Effect.ignore);
     }
     yield* clearRetention(projectId);
     yield* remove(projectId);

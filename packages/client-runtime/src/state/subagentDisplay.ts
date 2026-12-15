@@ -1,3 +1,4 @@
+import { inlineLinkLabels } from "../inlineLinkLabels.ts";
 import type {
   ModelSelection,
   OrchestrationV2TurnItemStatus,
@@ -201,8 +202,7 @@ const CHILD_TASK_ENDED = /^Child task ended with status\b/i;
  */
 function markdownText(markdown: string): string {
   return (
-    markdown
-      .replace(/!?\[([^\]]+)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g, "$1")
+    inlineLinkLabels(markdown)
       .replace(/^[ \t]*[-*][ \t]+/gm, "")
       .replace(/^[ \t]{0,3}#{1,6}[ \t]+(?=\S)/gm, "")
       // Odd parts are code spans, where `*` and `_` are literal.

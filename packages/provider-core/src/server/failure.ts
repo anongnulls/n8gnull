@@ -1,3 +1,4 @@
+import { trimEndChars } from "@t3tools/shared/String";
 import {
   GoogleAccountVerificationUrl,
   type NodeId,
@@ -267,8 +268,8 @@ function stringField(value: unknown, key: "message" | "code"): string | undefine
 }
 
 function redactUrl(match: string): string {
-  const trailing = /[),.;!?]+$/u.exec(match)?.[0] ?? "";
-  const candidate = trailing.length === 0 ? match : match.slice(0, -trailing.length);
+  const candidate = trimEndChars(match, "),.;!?");
+  const trailing = match.slice(candidate.length);
   try {
     const url = new URL(candidate);
     url.username = "";

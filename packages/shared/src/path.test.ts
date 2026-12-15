@@ -34,6 +34,9 @@ describe("path helpers", () => {
 
 describe("resolvePastedPath", () => {
   it.each([
+    ["quoted apostrophe", "", "'/team/it'\\''s my code'", "/team/it's my code"],
+    ["quoted double quote", "", '"/team/\\"one\\""', '/team/"one"'],
+    ["Explorer, drive root", "", '"C:\\"', "C:\\"],
     ["Finder, a space", "", "'/Users/me/Monarch Money'", "/Users/me/Monarch Money"],
     ["Finder, an apostrophe", "", "/Users/me/Bob\\'s\\ Stuff", "/Users/me/Bob's Stuff"],
     ["Explorer, a drive", "", '"C:\\Users\\me\\My Code"', "C:\\Users\\me\\My Code"],

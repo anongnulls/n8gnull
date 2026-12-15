@@ -291,6 +291,17 @@ describe("tool image output parsing", () => {
 });
 
 describe("tool text output formatting", () => {
+  it("skips escaped quotes inside keys and values without dropping duplicate keys", () => {
+    const key = '"'.repeat(10_000);
+    const payload = { [key]: '["9007199254740993"]', nested: [1, null, false] };
+    const format = (text: string) =>
+      turnItemOutputText(toolItem({ content: [{ type: "text", text }] }));
+    expect(format(JSON.stringify(payload))).toBe(JSON.stringify(payload, null, 2));
+    const repeated = JSON.stringify(key);
+    const duplicate = "{" + repeated + " :0," + repeated + ":1}";
+    expect(format(duplicate)).toBe(duplicate);
+  });
+
   it("shows a Claude MCP result's JSON text once when the envelope includes metadata", () => {
     const payload = { projects: [{ id: "project-1", title: "Example" }], nextCursor: 20 };
     const output = {

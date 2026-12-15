@@ -683,7 +683,8 @@ echo '{"structured_output":{"title":"First turn"}}'
       );
       const client = HttpClient.make((request) =>
         Effect.sync(() => {
-          if (new URL(request.url).hostname.endsWith("anthropic.com")) directRequests++;
+          const { hostname } = new URL(request.url);
+          if (hostname === "anthropic.com" || hostname.endsWith(".anthropic.com")) directRequests++;
           return HttpClientResponse.fromWeb(request, Response.json({ version: "0.0.0" }));
         }),
       );

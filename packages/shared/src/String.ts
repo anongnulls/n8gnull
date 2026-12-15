@@ -111,3 +111,10 @@ export function graphemeCutIndex(characters: readonly string[], end: number): nu
   }
   return end;
 }
+
+/** Remove a suffix drawn from a small set of ASCII characters in one backward pass. */
+export function trimEndChars(text: string, chars: string): string {
+  let end = text.length;
+  while (end > 0 && chars.includes(text[end - 1]!)) end--;
+  return text.slice(0, end);
+}

@@ -67,6 +67,8 @@ import { extractIcnsPng } from "./icns.ts";
 import {
   mediaFileRevision,
   openMediaFile,
+  openIconFile,
+  readIconFile,
   readMediaFileHeader,
   realPathWithoutNativeResolver,
   type OpenMediaFile,
@@ -131,6 +133,8 @@ const isPreviewDependencyPath = (filePath: string, path: Path.Path) =>
   !filePath.split(/[\\/]/).some((segment) => segment.startsWith(".")) &&
   PREVIEW_ASSET_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 
+const FaviconIdentity = Schema.Struct({ device: Schema.String, inode: Schema.String });
+
 const AssetClaimsSchema = Schema.Union([
   Schema.Struct({
     version: Schema.Literal(1),
@@ -171,6 +175,7 @@ const AssetClaimsSchema = Schema.Union([
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("project-favicon"),
+    identity: Schema.NullOr(FaviconIdentity),
     workspaceRoot: Schema.String,
     relativePath: Schema.NullOr(Schema.String),
     expiresAt: Schema.Number,
@@ -178,6 +183,7 @@ const AssetClaimsSchema = Schema.Union([
   Schema.Struct({
     version: Schema.Literal(1),
     kind: Schema.Literal("project-favicon-external"),
+    identity: FaviconIdentity,
     filePath: Schema.String,
     expiresAt: Schema.Number,
   }),
@@ -287,22 +293,30 @@ const readToolOutputImage = Effect.fn("AssetAccess.readToolOutputImage")(functio
     : { mimeType: image.mimeType, bytes: Buffer.from(image.data, "base64") };
 });
 
-// Browsers cannot draw .icns; serve its embedded PNG.
+const inspectFavicon = Effect.fn("AssetAccess.inspectFavicon")(function* (path: string) {
+  const file = yield* openIconFile(path);
+  if (!file) return null;
+  const digest = yield* Digest.Digest;
+  const bytes = yield* readIconFile(path, file);
+  const revision = yield* digest.digest(Digest.sha256, bytes).pipe(Effect.map(Hex.encode));
+  return {
+    identity: { device: file.info.dev.toString(), inode: file.info.ino.toString() },
+    revision,
+  };
+}, Effect.scoped);
+
 const projectFaviconAsset = Effect.fn("AssetAccess.projectFaviconAsset")(function* (
   filePath: string,
+  identity: typeof FaviconIdentity.Type,
 ) {
-  // Checked again here: a link can be repointed after its URL was issued.
   if (!isProjectFaviconPath(filePath)) return null;
+  const file = yield* openIconFile(filePath, identity).pipe(Effect.orElseSucceed(() => null));
+  if (!file) return null;
   if (!filePath.toLowerCase().endsWith(".icns")) {
-    return { kind: "file", path: filePath } satisfies ResolvedAsset;
+    return { kind: "file", path: filePath, file } satisfies ResolvedAsset;
   }
-  const fileSystem = yield* FileSystem.FileSystem;
-  const bytes = yield* fileSystem.readFile(filePath).pipe(
-    Effect.tapError((cause) =>
-      Effect.logError("Failed to read project icon image.", { filePath, cause }),
-    ),
-    Effect.orElseSucceed(() => null),
-  );
+  // Browsers cannot draw .icns; serve its embedded PNG from the same verified file.
+  const bytes = yield* readIconFile(filePath, file).pipe(Effect.orElseSucceed(() => null));
   const png = bytes ? extractIcnsPng(bytes, PROJECT_FAVICON_ICNS_MIN_SIZE) : null;
   return png
     ? ({ kind: "bytes", bytes: png, mimeType: "image/png" } satisfies ResolvedAsset)
@@ -864,26 +878,34 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
             ),
           )
         : null;
-      if (sourceFaviconPath && !canonicalFaviconPath) {
-        return yield* new AssetProjectFaviconNotFoundError({
-          resource: input.resource,
-        });
-      }
       // A favicon link must resolve to an image file.
       if (canonicalFaviconPath && !isProjectFaviconPath(canonicalFaviconPath)) {
         return yield* new AssetPreviewTypeValidationError({ resource: input.resource });
       }
+      const favicon = canonicalFaviconPath
+        ? yield* inspectFavicon(canonicalFaviconPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new AssetProjectFaviconInspectionError({ resource: input.resource, cause }),
+            ),
+          )
+        : null;
+      if (sourceFaviconPath && !favicon) {
+        return yield* new AssetProjectFaviconNotFoundError({ resource: input.resource });
+      }
       claims =
-        isExternalOverride && canonicalFaviconPath
+        isExternalOverride && canonicalFaviconPath && favicon
           ? {
               version: 1,
               kind: "project-favicon-external",
+              identity: favicon.identity,
               filePath: canonicalFaviconPath,
               expiresAt,
             }
           : {
               version: 1,
               kind: "project-favicon",
+              identity: favicon?.identity ?? null,
               workspaceRoot: yield* canonicalPath(workspaceRoot).pipe(
                 Effect.mapError(
                   (cause) =>
@@ -896,31 +918,10 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
               relativePath,
               expiresAt,
             };
-      if (sourceFaviconPath && canonicalFaviconPath) {
-        const digest = yield* Digest.Digest;
-        const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
-          Effect.mapError(
-            (cause) =>
-              new AssetProjectFaviconInspectionError({
-                resource: input.resource,
-                cause,
-              }),
-          ),
-        );
-        const revision = yield* digest.digest(Digest.sha256, faviconBytes).pipe(
-          Effect.map(Hex.encode),
-          Effect.mapError(
-            (cause) =>
-              new AssetProjectFaviconInspectionError({
-                resource: input.resource,
-                cause,
-              }),
-          ),
-        );
-        fileName = `${PROJECT_FAVICON_VERSION_PREFIX}${revision}-${path.basename(sourceFaviconPath)}`;
-      } else {
-        fileName = PROJECT_FAVICON_FALLBACK_MARKER;
-      }
+      fileName =
+        sourceFaviconPath && favicon
+          ? `${PROJECT_FAVICON_VERSION_PREFIX}${favicon.revision}-${path.basename(sourceFaviconPath)}`
+          : PROJECT_FAVICON_FALLBACK_MARKER;
       break;
     }
     case "tool-output-image": {
@@ -1083,12 +1084,12 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   }
 
   if (claims.kind === "project-favicon") {
-    if (claims.relativePath === null) return null;
+    if (claims.relativePath === null || !claims.identity) return null;
     const faviconPath = yield* resolveCanonicalWorkspaceFileForRequest({
       workspaceRoot: claims.workspaceRoot,
       relativePath: claims.relativePath,
     });
-    return faviconPath ? yield* projectFaviconAsset(faviconPath) : null;
+    return faviconPath ? yield* projectFaviconAsset(faviconPath, claims.identity) : null;
   }
 
   if (claims.kind === "project-favicon-external") {
@@ -1101,7 +1102,9 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
       ),
       Effect.orElseSucceed(() => null),
     );
-    return faviconPath === claims.filePath ? yield* projectFaviconAsset(faviconPath) : null;
+    return faviconPath === claims.filePath
+      ? yield* projectFaviconAsset(faviconPath, claims.identity)
+      : null;
   }
 
   if (claims.kind === SOURCE_CONTROL_MEDIA_ASSET) {
@@ -1144,7 +1147,9 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
   if (claims.kind === "native-app-icon") {
     const nativeAppIconResolver = yield* NativeAppIconResolver.NativeAppIconResolver;
     const iconPath = yield* nativeAppIconResolver.resolve(claims.app);
-    return iconPath ? ({ kind: "file", path: iconPath } satisfies ResolvedAsset) : null;
+    if (!iconPath) return null;
+    const file = yield* openIconFile(iconPath).pipe(Effect.orElseSucceed(() => null));
+    return file ? ({ kind: "file", path: iconPath, file } satisfies ResolvedAsset) : null;
   }
 
   const decodedPath = decodeRelativePath(relativePath);

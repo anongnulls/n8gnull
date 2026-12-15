@@ -12,6 +12,7 @@ import { vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
@@ -22,9 +23,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const layerTest = Layer.empty.pipe(
   Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+  Layer.provide(
+    Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+      contains: (root) => Effect.succeed(!root.includes("unregistered-workspace-")),
+    }),
+  ),
   Layer.provideMerge(WorkspacePaths.layer),
   Layer.provideMerge(VcsProcess.layer),
-  Layer.provide(
+  Layer.provideMerge(
     ServerConfig.ServerConfig.layerTest(process.cwd(), {
       prefix: "t3-workspace-entries-test-",
     }),
@@ -93,6 +99,115 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it.effect("filters private roots and stale links before returning entries or content", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceEntries.WorkspaceEntries;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cwd = config.stateDir;
+      const unknown = yield* makeTempDir({ prefix: "unregistered-workspace-" });
+      yield* writeTextFile(config.secretsDir, "private.txt", "marker confidential");
+      yield* writeTextFile(cwd, "db.sqlite-wal", "marker confidential");
+      yield* writeTextFile(cwd, "visible.txt", "marker permitted");
+      yield* writeTextFile(unknown, "private.txt", "marker unregistered");
+      const blocked = [unknown, config.secretsDir];
+      const links = (yield* HostProcess.Platform) !== "win32";
+      if (links) {
+        const alias = path.join(cwd, "alias");
+        yield* fs.symlink(config.secretsDir, alias);
+        blocked.push(alias);
+      }
+      const searchContents = (root: string) =>
+        service.searchContents({
+          cwd: root,
+          query: "marker",
+          limit: 20,
+          caseSensitive: true,
+          useRegex: false,
+          wholeWord: false,
+        });
+      const search = (root: string) => service.search({ cwd: root, query: "", limit: 20 });
+      for (const root of blocked) {
+        const denied = yield* Effect.all([
+          service.browse({ partialPath: yield* appendSeparator(root) }).pipe(Effect.flip),
+          service.list({ cwd: root }).pipe(Effect.flip),
+          search(root).pipe(Effect.flip),
+          searchContents(root).pipe(Effect.flip),
+        ]);
+        expect(denied.every((error) => error._tag === "WorkspaceEntriesReadDirectoryError")).toBe(
+          true,
+        );
+      }
+      for (const result of [
+        yield* service.list({ cwd, directoryPath: "" }),
+        yield* service.list({ cwd }),
+        yield* search(cwd),
+      ]) {
+        const names = result.entries.map((entry) => entry.path);
+        expect(names).toContain("visible.txt");
+        expect(names.filter((name) => /secrets|alias|private|sqlite/.test(name))).toEqual([]);
+      }
+      const browsed = yield* service.browse({ partialPath: yield* appendSeparator(cwd) });
+      expect(
+        browsed.entries.map((entry) => entry.name).filter((name) => /secrets|alias/.test(name)),
+      ).toEqual([]);
+      expect((yield* searchContents(cwd)).matches.map((match) => match.lineContent)).toEqual([
+        "marker permitted",
+      ]);
+      if (links) {
+        const visible = path.join(cwd, "visible.txt");
+        yield* fs.remove(visible);
+        yield* fs.symlink(path.join(config.secretsDir, "private.txt"), visible);
+        expect((yield* search(cwd)).entries.map((entry) => entry.path)).not.toContain(
+          "visible.txt",
+        );
+        expect((yield* searchContents(cwd)).matches).toEqual([]);
+      }
+    }),
+  );
+
+  it.effect("drops stale native content even when the path still exists", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceEntries.WorkspaceEntries;
+      const cwd = yield* makeTempDir();
+      yield* writeTextFile(cwd, "current.txt", "marker permitted\n");
+      const create = FileFinder.create.bind(FileFinder);
+      let stale = false;
+      vi.spyOn(FileFinder, "create").mockImplementation((options) => {
+        const created = create(options);
+        if (!created.ok) return created;
+        const finder = created.value;
+        const grep = finder.grepAsync.bind(finder);
+        finder.grepAsync = async (...args) => {
+          const result = await grep(...args);
+          if (!result.ok || !stale) return result;
+          return {
+            ok: true,
+            value: {
+              ...result.value,
+              items: result.value.items.map((item) => ({ ...item, lineContent: "marker stale" })),
+            },
+          };
+        };
+        return created;
+      });
+      const search = service.searchContents({
+        cwd,
+        query: "marker",
+        limit: 20,
+        caseSensitive: true,
+        useRegex: false,
+        wholeWord: false,
+      });
+      expect((yield* search).matches.map((match) => match.lineContent)).toEqual([
+        "marker permitted",
+      ]);
+      stale = true;
+      expect((yield* search).matches).toEqual([]);
+    }),
+  );
 
   describe("list", () => {
     it.effect("lists immediate children including ignored and empty directories", () =>
