@@ -158,7 +158,8 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
       const path = yield* Path.Path;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
       const configDir = path.join(tempDir, "claude-home");
-      const workspace = path.join(tempDir, "workspace");
+      // Match the physical project path returned by the CLI even under an aliased temp root.
+      const workspace = path.join(yield* fs.realPath(tempDir), "workspace");
       const nestedWorkspace = path.join(workspace, "packages", "app");
       const aliasedWorkspace = path.join(tempDir, "aliased-workspace");
       const userInstall = path.join(configDir, "plugins", "user");
@@ -511,7 +512,8 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
       const path = yield* Path.Path;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-skills-" });
       const configDir = path.join(tempDir, "claude-home");
-      const workspace = path.join(tempDir, "workspace");
+      // Match the physical project path returned by the CLI even under an aliased temp root.
+      const workspace = path.join(yield* fs.realPath(tempDir), "workspace");
 
       yield* writeSkill(
         path.join(configDir, "skills"),
