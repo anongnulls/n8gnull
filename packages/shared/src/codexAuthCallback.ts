@@ -12,6 +12,21 @@ export class CodexAuthCallbackError extends Schema.TaggedError<CodexAuthCallback
   }
 }
 
+const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const trimmed = hostHeader.trim();
+  if (!LOOPBACK_HOST_HEADER_RE.test(trimmed)) return false;
+  const parsed = URL.parse(`http://${trimmed}`);
+  if (!parsed || parsed.username !== "" || parsed.password !== "") return false;
+  if (parsed.port !== "") {
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65_535) return false;
+  }
+  return true;
+}
+
 const listeners = new Map<string, AbortController>();
 
 export function cancelCodexAuthCallback(authorizationUrl: string) {
@@ -38,6 +53,10 @@ export async function receiveCodexAuthCallback(
   void callback.promise.catch(() => undefined);
   const server = NodeHttp.createServer((incoming, response) => {
     try {
+      if (!isLoopbackHostHeader(incoming.headers.host)) {
+        response.writeHead(403).end("Forbidden: non-loopback Host header rejected.");
+        return;
+      }
       if (incoming.method !== "GET") throw new Error("method");
       const url = codexCallbackUrl(
         new URL(incoming.url ?? "/", request.redirectUri).toString(),

@@ -126,7 +126,7 @@ const isDesktopThemeSyncError = Schema.is(DesktopThemeSyncError);
 let listeners: Array<() => void> = [];
 let lastSnapshot: ThemeSnapshot | null = null;
 let snapshotStale = true;
-let lastDesktopTheme: "light" | "dark" | "system" | null = null;
+let lastDesktopTheme: string | null = null;
 let lastAppliedTheme: Omit<ThemeSnapshot, "resolvedTheme"> | null = null;
 let themeStorageReadFailure: ThemeStorageError | null = null;
 
@@ -370,11 +370,15 @@ function syncDesktopTheme(
   const bridge = window.desktopBridge;
   const halves = readStoredThemeHalves();
   const desktopTheme = resolveDesktopTheme(theme, followSystem, appearanceMode, halves);
-  if (!bridge || typeof bridge.setTheme !== "function" || lastDesktopTheme === desktopTheme) {
+  const themeId =
+    typeof document !== "undefined" ? document.documentElement.getAttribute("data-theme-id") : null;
+  const isMonochrome = !themeId || themeId === "n8gnull";
+  const cacheKey = `${desktopTheme}:${isMonochrome ? "mono" : "custom"}`;
+  if (!bridge || typeof bridge.setTheme !== "function" || lastDesktopTheme === cacheKey) {
     return;
   }
 
-  lastDesktopTheme = desktopTheme;
+  lastDesktopTheme = cacheKey;
   void syncDesktopThemePreference(bridge, theme, followSystem, appearanceMode, halves).catch(
     (cause: unknown) => {
       const error = isDesktopThemeSyncError(cause)
@@ -384,7 +388,7 @@ function syncDesktopTheme(
         theme: error.theme,
         ...safeErrorLogAttributes(error),
       });
-      if (lastDesktopTheme === desktopTheme) {
+      if (lastDesktopTheme === cacheKey) {
         lastDesktopTheme = null;
       }
     },

@@ -54,6 +54,17 @@ BOOL n8gnullIsAppOrigin(NSURL *_Nullable url, NSURL *_Nullable target) {
   return port > 0 && port <= 65535 && port == (target.port ? target.port.integerValue : defaultPort);
 }
 
+BOOL n8gnullIsAppSubframeURL(NSURL *_Nullable url, NSURL *_Nullable target) {
+  if (!url) return NO;
+  NSString *scheme = url.scheme.lowercaseString;
+  if ([scheme isEqualToString:@"about"] ||
+      [scheme isEqualToString:@"data"] ||
+      [scheme isEqualToString:@"blob"]) {
+    return YES;
+  }
+  return n8gnullIsAppOrigin(url, target);
+}
+
 BOOL n8gnullIsDeepLinkURL(NSURL *_Nullable url) {
   if (!url) return NO;
   return [url.scheme.lowercaseString isEqualToString:@"n8gnull"];
@@ -244,20 +255,36 @@ NSColor *n8gnullBackgroundColorForAppearance(NSAppearance *_Nullable appearance)
   return [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0];
 }
 
-void n8gnullApplyMonochromeWindowChrome(NSWindow *window, NSString *_Nullable explicitTheme) {
+void n8gnullApplyWindowThemeChrome(NSWindow *window,
+                                   NSString *_Nullable explicitTheme,
+                                   BOOL monochrome) {
   if (!window) return;
-  window.hasShadow = NO;
-  window.animationBehavior = NSWindowAnimationBehaviorNone;
   if ([explicitTheme isEqualToString:@"dark"]) {
     window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    window.backgroundColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0];
   } else if ([explicitTheme isEqualToString:@"light"]) {
     window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
-    window.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
   } else {
     window.appearance = nil;
-    window.backgroundColor = n8gnullBackgroundColorForAppearance(window.effectiveAppearance);
   }
+  if (monochrome) {
+    window.hasShadow = NO;
+    window.animationBehavior = NSWindowAnimationBehaviorNone;
+    if ([explicitTheme isEqualToString:@"dark"]) {
+      window.backgroundColor = [NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:1.0];
+    } else if ([explicitTheme isEqualToString:@"light"]) {
+      window.backgroundColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:1.0];
+    } else {
+      window.backgroundColor = n8gnullBackgroundColorForAppearance(window.effectiveAppearance);
+    }
+  } else {
+    window.hasShadow = YES;
+    window.animationBehavior = NSWindowAnimationBehaviorDefault;
+    window.backgroundColor = [NSColor windowBackgroundColor];
+  }
+}
+
+void n8gnullApplyMonochromeWindowChrome(NSWindow *window, NSString *_Nullable explicitTheme) {
+  n8gnullApplyWindowThemeChrome(window, explicitTheme, YES);
 }
 
 NSString *n8gnullResolveHomeDir(void) {
@@ -512,6 +539,11 @@ BOOL n8gnullRunHardeningSelfTest(void) {
       !n8gnullIsAppOrigin([NSURL URLWithString:@"http://127.0.0.1:4124/"], app) &&
       !n8gnullIsAppOrigin([NSURL URLWithString:@"https://127.0.0.1:4123/"], app) &&
       !n8gnullIsAppOrigin([NSURL URLWithString:@"data:text/plain,hello"], app) &&
+      n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://127.0.0.1:4123/embed"], app) &&
+      n8gnullIsAppSubframeURL([NSURL URLWithString:@"about:blank"], app) &&
+      n8gnullIsAppSubframeURL([NSURL URLWithString:@"blob:http://127.0.0.1:4123/abc"], app) &&
+      !n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://127.0.0.1:9999/other-service"], app) &&
+      !n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://localhost:4123/"], app) &&
       n8gnullIsSafeExternalURL([NSURL URLWithString:@"https://github.com/tenignull/n8gnull"]) &&
       !n8gnullIsSafeExternalURL([NSURL URLWithString:@"file:///Applications/Calculator.app"]) &&
       !n8gnullIsSafeExternalURL([NSURL URLWithString:@"ssh://user@host"]) &&

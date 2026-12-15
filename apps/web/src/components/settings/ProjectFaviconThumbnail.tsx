@@ -43,6 +43,7 @@ export function ProjectFaviconThumbnail(props: {
         <img
           key={url}
           alt=""
+          data-project-favicon
           className={`absolute max-h-8 max-w-8 rounded-sm object-contain${imageLoaded ? "" : " invisible"}`}
           decoding="async"
           loading="lazy"

@@ -39,10 +39,22 @@ governed by their own licenses and terms, including:
 - @pierre/words and @pierre/wat-tools (Apache-2.0):
   Copyright 2025 Pierre Computer Company.
   Built locally from vendored sources under apps/web/deps/words.
+- @pierre/diffs@1.7.0-beta.4 (Apache-2.0, modified):
+  Copyright 2025 Pierre Computer Company.
+  Modified via patches/@pierre__diffs@1.7.0-beta.4.patch (Apache-2.0 §4(b)
+  modification notices added to dist/editor/editor.js,
+  dist/editor/textMeasure.d.ts, dist/editor/textMeasure.js,
+  dist/rows/RowSource.js, dist/utils/parsePatchFiles.js; exports added to
+  package.json).
+- pdfjs-dist@6.4.299 (Apache-2.0) bundled assets:
+  - PDFium Foxit standard fonts (BSD-3-Clause; GPL-2.0 LiberationSans fonts
+    are strictly excluded from standard_fonts bundling).
+  - WASM decoders: jbig2.wasm (BSD-3-Clause / Apache-2.0), openjpeg.wasm
+    (BSD-2-Clause), qcms_bg.wasm (MIT), quickjs-eval.wasm (MIT / Apache-2.0).
 - Additional third-party license texts, weak-copyleft source availability
-  pointers (including MPL-2.0 dev tool lightningcss and SIL OFL 1.1 font
-  notices), and provider Terms of Service boundaries are listed in
-  THIRD_PARTY_LICENSES.txt.
+  pointers (including MPL-2.0 dev tool lightningcss, CC-BY-4.0 dev dependency
+  caniuse-lite, and SIL OFL 1.1 font notices), and provider Terms of Service
+  boundaries are listed in THIRD_PARTY_LICENSES.txt.
 
 3. OAuth Credentials & Provider Boundaries
 ------------------------------------------

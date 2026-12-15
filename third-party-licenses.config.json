@@ -267,6 +267,89 @@
           ]
         }
       ]
+    },
+    {
+      "bundles": [
+        "desktop",
+        "web"
+      ],
+      "license": "MIT",
+      "name": "nodejs",
+      "sourceUrl": "https://github.com/nodejs/node",
+      "noticeFiles": [
+        "scripts/licenses/NODE_LICENSE.txt"
+      ]
+    },
+    {
+      "bundles": [
+        "web"
+      ],
+      "license": "CC-BY-4.0",
+      "name": "caniuse-lite (build-time devDependency)",
+      "version": "1.0.30001810",
+      "sourceUrl": "https://github.com/browserslist/caniuse-lite",
+      "noticeFiles": [
+        "scripts/licenses/caniuse-lite.LICENSE"
+      ]
+    },
+    {
+      "bundles": [
+        "web"
+      ],
+      "license": "BSD-3-Clause",
+      "name": "pdfjs-dist Foxit standard fonts (PDFium)",
+      "sourceUrl": "https://github.com/mozilla/pdf.js",
+      "generatedNotices": [
+        {
+          "licenseId": "BSD-3-Clause",
+          "copyrights": [
+            "Copyright 2014 PDFium Authors. All rights reserved."
+          ],
+          "preamble": [
+            "Only the permissive Foxit*.pfb standard fonts and LICENSE_FOXIT from pdfjs-dist/standard_fonts/ are bundled. GPL-2.0 LiberationSans-*.ttf and LICENSE_LIBERATION are strictly excluded."
+          ]
+        }
+      ]
+    },
+    {
+      "bundles": [
+        "web"
+      ],
+      "license": "BSD-3-Clause AND Apache-2.0 AND BSD-2-Clause AND MIT",
+      "name": "pdfjs-dist WebAssembly decoders (jbig2, openjpeg, qcms, quickjs)",
+      "sourceUrl": "https://github.com/mozilla/pdf.js",
+      "generatedNotices": [
+        {
+          "licenseId": "BSD-3-Clause",
+          "copyrights": [
+            "Copyright 2014 The PDFium Authors"
+          ],
+          "preamble": [
+            "jbig2.wasm / jbig2_nowasm_fallback.js (PDFium JBIG2 decoder; BSD-3-Clause + Apache-2.0 glue by Mozilla Foundation)."
+          ]
+        },
+        {
+          "licenseId": "BSD-2-Clause",
+          "copyrights": [
+            "Copyright (c) 2002-2014, Universite catholique de Louvain (UCL), Belgium",
+            "Copyright (c) 2024, Mozilla Foundation"
+          ],
+          "preamble": [
+            "openjpeg.wasm / openjpeg_nowasm_fallback.js (OpenJPEG JPEG 2000 decoder)."
+          ]
+        },
+        {
+          "licenseId": "MIT",
+          "copyrights": [
+            "Copyright (C) 2009-2024 Mozilla Corporation",
+            "Copyright (C) 1998-2007 Marti Maria",
+            "Copyright (c) 2017-2021 Fabrice Bellard and Charlie Gordon"
+          ],
+          "preamble": [
+            "qcms_bg.wasm (QCMS color management) and quickjs-eval.wasm (QuickJS PDF scripting engine)."
+          ]
+        }
+      ]
     }
   ],
   "packageOverrides": [
@@ -892,6 +975,23 @@
       "name": "iobuffer",
       "license": "MIT",
       "sourceUrl": "https://github.com/image-js/iobuffer"
+    },
+    {
+      "name": "@pierre/diffs",
+      "version": "1.7.0-beta.4",
+      "license": "Apache-2.0",
+      "sourceUrl": "https://github.com/pierrecomputer/pierre",
+      "generatedNotices": [
+        {
+          "licenseId": "Apache-2.0",
+          "copyrights": [
+            "Copyright 2025 Pierre Computer Company"
+          ],
+          "preamble": [
+            "Apache-2.0 Section 4(b) Modification Notice: n8gnull applies patches/@pierre__diffs@1.7.0-beta.4.patch modifying dist/editor/editor.js, dist/editor/textMeasure.d.ts, dist/editor/textMeasure.js, dist/rows/RowSource.js, dist/utils/parsePatchFiles.js (each carrying a top-of-file modification notice), and package.json exports."
+          ]
+        }
+      ]
     }
   ]
 }

@@ -38,6 +38,7 @@ import {
   parseGoalCommand,
   type TurnTokenUsage,
 } from "@t3tools/contracts";
+import { buildBareHostAllowlistEnv } from "@t3tools/shared/brand";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import { AgentScope, AgentScopeThreadId } from "@t3tools/shared/AgentScope";
 import { parseGrepOutput } from "@t3tools/shared/grepOutput";
@@ -2721,7 +2722,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
       ({ name, command, env }) =>
         Effect.promise(async () => {
           try {
-            const environment = { ...hostEnvironment, ...mcpServerVariableRecord(env) };
+            const environment = {
+              ...buildBareHostAllowlistEnv(hostEnvironment, {
+                platform: hostPlatform,
+                injectTelemetryOptOut: false,
+              }),
+              ...mcpServerVariableRecord(env),
+            };
             return [
               name,
               (await resolveExecutable(command, hostPlatform, environment)) ?? command,

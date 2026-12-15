@@ -446,5 +446,48 @@ export function defaultColors(file, source, css) {
       "missing grayscale treatment for theme previews");
     return source.replace(/row === 0 \? "#[\da-f]+" : row === 1 \? colors\.messageAction : "#[\da-f]+"/gi, blank);
   }
+  if (file === "apps/desktop/macos/n8gnull-hardening.m") {
+    requireThat(/if\s*\(monochrome\)\s*\{\s*window\.hasShadow\s*=\s*NO;/.test(source),
+      "missing monochrome shadowless window chrome");
+    return source.replace(/\}\s*else\s*\{\s*window\.hasShadow\s*=\s*YES;[\s\S]*?\n  \}/, blank);
+  }
+  if (file.endsWith("/office/sheet-paint.ts")) {
+    requireThat(/isMonochromeTheme\(\)\s*\?\s*colours\.monochromeSelection\s*:\s*colours\.selection/.test(source),
+      "spreadsheet selection must use neutral monochrome tint when default theme is active");
+    return source.replace(/selection:\s*"rgba\(33,\s*115,\s*70,\s*0\.12\)"/, blank);
+  }
+  if (file === "apps/web/src/threadNotifications.ts") {
+    requireThat(/isMonochromeTheme\(\)\s*\?\s*"#000000"\s*:\s*"#[\da-f]+"/i.test(source),
+      "notification badge must use pure monochrome fill under default theme");
+    return source.replace(/isMonochromeTheme\(\)\s*\?\s*"#000000"\s*:\s*"#[\da-f]+"/i, blank);
+  }
+  if (file === "apps/web/src/pierre-icons.ts") {
+    requireThat(/--gnull-file-icon-color:\s*light-dark\(#525252,\s*#b0b0b0\)/.test(css) &&
+      source.includes("var(--gnull-file-icon-color,"),
+      "file icons must derive monochrome color from --gnull-file-icon-color");
+    return source.replace(/var\(--gnull-file-icon-color,\s*light-dark\([^)]+\)\)/g, blank);
+  }
+  if (file === "apps/web/src/components/Icons.tsx") {
+    requireThat(source.includes("data-chrome-icon") &&
+      /\[data-chrome-icon\][\s\S]*?filter:\s*grayscale\(1\)/.test(css),
+      "multi-tone chrome SVGs must carry data-chrome-icon for monochrome grayscale");
+    return source
+      .replace(/<svg\b[^>]*\bdata-chrome-icon\b[\s\S]*?<\/svg>/g, blank);
+  }
+  if (file === "apps/web/src/components/JetBrainsIcons.tsx") {
+    const svgTags = [...source.matchAll(/<svg\b[^>]*>/g)];
+    requireThat(
+      svgTags.length > 0 &&
+      svgTags.every((match) => /\bdata-chrome-icon\b/.test(match[0])) &&
+      /\[data-chrome-icon\][\s\S]*?filter:\s*grayscale\(1\)/.test(css),
+      "every JetBrains IDE SVG must carry data-chrome-icon for monochrome grayscale");
+    return source
+      .replace(/<svg\b[^>]*\bdata-chrome-icon\b[\s\S]*?<\/svg>/g, blank);
+  }
+  if (file === "apps/web/src/projectIconColors.ts") {
+    requireThat(/\[data-project-icon-color\][\s\S]*?filter:\s*grayscale\(1\)/.test(css),
+      "project icon colors must be grayscaled via [data-project-icon-color] under monochrome");
+    return source;
+  }
   return source;
 }

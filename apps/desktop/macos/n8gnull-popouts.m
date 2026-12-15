@@ -6,6 +6,8 @@
 @property (strong) NSMutableDictionary<NSString *, NSWindow *> *windows;
 @property (copy) NSString *pendingName;
 @property (copy) NSString *theme;
+@property (assign) BOOL monochrome;
+@property (nonatomic, copy) NSURL *targetUrl;
 @end
 
 @implementation N3ThreadPopouts
@@ -14,6 +16,7 @@
   if ((self = [super init])) {
     _opener = opener;
     _windows = [NSMutableDictionary dictionary];
+    _monochrome = YES;
   }
   return self;
 }
@@ -53,7 +56,7 @@
   window.releasedWhenClosed = NO;
   window.titlebarAppearsTransparent = YES;
   window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
-  n8gnullApplyMonochromeWindowChrome(window, self.theme);
+  n8gnullApplyWindowThemeChrome(window, self.theme, self.monochrome);
   WKWebView *view = [[WKWebView alloc] initWithFrame:window.contentView.bounds configuration:configuration];
   view.navigationDelegate = self;
   view.UIDelegate = self;
@@ -69,7 +72,8 @@
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
   BOOL blank = action.targetFrame.mainFrame && [action.request.URL.absoluteString isEqualToString:@"about:blank"];
-  BOOL embedded = action.targetFrame && !action.targetFrame.mainFrame && n8gnullIsLoopbackURL(action.request.URL);
+  BOOL embedded = action.targetFrame && !action.targetFrame.mainFrame &&
+                  n8gnullIsAppSubframeURL(action.request.URL, self.targetUrl);
   decisionHandler(blank || embedded ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
 }
 
@@ -87,10 +91,15 @@
   return window != nil;
 }
 
-- (void)applyTheme:(NSString *)explicitTheme {
+- (void)setAppTargetUrl:(nullable NSURL *)url {
+  self.targetUrl = url;
+}
+
+- (void)applyTheme:(nullable NSString *)explicitTheme monochrome:(BOOL)monochrome {
   self.theme = explicitTheme;
+  self.monochrome = monochrome;
   for (NSWindow *window in self.windows.allValues) {
-    n8gnullApplyMonochromeWindowChrome(window, explicitTheme);
+    n8gnullApplyWindowThemeChrome(window, explicitTheme, monochrome);
   }
 }
 

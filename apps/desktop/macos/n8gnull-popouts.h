@@ -12,7 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable WKWebView *)openWithConfiguration:(WKWebViewConfiguration *)configuration
                                       action:(WKNavigationAction *)action;
 - (BOOL)revealName:(NSString *)name;
-- (void)applyTheme:(nullable NSString *)explicitTheme;
+- (void)setAppTargetUrl:(nullable NSURL *)url;
+- (void)applyTheme:(nullable NSString *)explicitTheme monochrome:(BOOL)monochrome;
 - (void)closeAll;
 @end
 

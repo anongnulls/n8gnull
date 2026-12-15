@@ -215,6 +215,8 @@ import * as ServerSettings from "../../serverSettings.ts";
 import {
   ensureIsolatedMacOsKeychainSync,
   invalidateIsolatedMacOsKeychainCache,
+  resolveDefaultN8gnullBaseDir,
+  resolveIsolatedProviderPaths,
 } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
@@ -1633,7 +1635,16 @@ const claudeConfigDirOf = (
   path: Path.Path,
   environment: NodeJS.ProcessEnv,
   homeDirectory: string,
-) => path.resolve(environment.CLAUDE_CONFIG_DIR ?? path.join(homeDirectory, ".claude"));
+) =>
+  path.resolve(
+    environment.CLAUDE_CONFIG_DIR ??
+      resolveIsolatedProviderPaths(
+        resolveDefaultN8gnullBaseDir(homeDirectory, environment),
+        "claudeAgent",
+        "claudeAgent",
+        true,
+      ).root,
+  );
 
 // The SDK reads CLAUDE_CONFIG_DIR from process.env. Isolate custom homes in a
 // worker so concurrent providers keep the server's environment.
@@ -1912,12 +1923,9 @@ export const layerQueryRunner: Layer.Layer<
         },
       };
       const queryHome = (sdkOptions.env ?? hostEnvironment).HOME?.trim();
-      if (
-        platform === "darwin" &&
-        queryHome &&
-        queryHome !== HostProcess.HomeDirectory.defaultValue()
-      ) {
+      if (platform === "darwin") {
         if (
+          !queryHome ||
           !ensureIsolatedMacOsKeychainSync(queryHome, {
             platform,
             forceUnlock: true,
@@ -9242,10 +9250,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (cwd === null) return undefined;
           const configured = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim();
           const configDir = configured ? path.resolve(cwd, configured) : undefined;
-          const projectsDir = path.join(
-            configDir ?? path.join(yield* HostProcess.HomeDirectory, ".claude"),
-            "projects",
-          );
+          const fallbackConfigDir = resolveIsolatedProviderPaths(
+            resolveDefaultN8gnullBaseDir(
+              yield* HostProcess.HomeDirectory,
+              yield* HostProcess.Environment,
+            ),
+            "claudeAgent",
+            "claudeAgent",
+            true,
+          ).root;
+          const projectsDir = path.join(configDir ?? fallbackConfigDir, "projects");
           // Claude names the project folder after the resolved, possibly hashed, cwd; find the session instead.
           let found: string | undefined;
           for (const project of yield* fileSystem
@@ -14747,10 +14761,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
 
         const claudeProjectsDir = Effect.gen(function* () {
           const configuredDir = adapterOptions.environment.CLAUDE_CONFIG_DIR?.trim() ?? "";
+          const fallbackConfigDir = resolveIsolatedProviderPaths(
+            resolveDefaultN8gnullBaseDir(
+              yield* HostProcess.HomeDirectory,
+              yield* HostProcess.Environment,
+            ),
+            "claudeAgent",
+            "claudeAgent",
+            true,
+          ).root;
           return path.join(
-            configuredDir.length > 0
-              ? path.resolve(session.cwd, configuredDir)
-              : path.join(yield* HostProcess.HomeDirectory, ".claude"),
+            configuredDir.length > 0 ? path.resolve(session.cwd, configuredDir) : fallbackConfigDir,
             "projects",
           );
         });

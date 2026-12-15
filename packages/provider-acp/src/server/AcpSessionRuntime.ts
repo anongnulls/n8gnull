@@ -1569,17 +1569,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           ELECTRON_RUN_AS_NODE: "1",
           N8GNULL_ACP_CGROUP_WRAPPER: "1",
         };
-  if (
-    hostPlatform === "darwin" &&
-    spawnEnvironment?.HOME?.trim() &&
-    spawnEnvironment.USER?.trim() &&
-    spawnEnvironment.CLAUDE_CONFIG_DIR?.trim()
-  ) {
-    ensureIsolatedMacOsKeychainSync(spawnEnvironment.HOME, {
-      platform: hostPlatform,
-      forceUnlock: true,
-      createHomeDir: true,
-    });
+  if (hostPlatform === "darwin" && spawnEnvironment?.CLAUDE_CONFIG_DIR?.trim()) {
+    if (
+      !spawnEnvironment.HOME?.trim() ||
+      !ensureIsolatedMacOsKeychainSync(spawnEnvironment.HOME, {
+        platform: hostPlatform,
+        forceUnlock: true,
+        createHomeDir: true,
+      })
+    ) {
+      return yield* new EffectAcpErrors.AcpSpawnError({
+        command: options.spawn.command,
+        cause: new Error(
+          "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+        ),
+      });
+    }
   }
   const child = yield* spawner
     .spawn(

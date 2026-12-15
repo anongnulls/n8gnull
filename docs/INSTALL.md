@@ -161,7 +161,7 @@ When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictl
 
 ## 6. Uninstalling cleanly
 
-`n8gnull` never modifies shell startup files, system Keychain entries, or LaunchAgents. To remove it completely:
+`n8gnull` never silently modifies shell startup files, system Keychain entries, or LaunchAgents. If you explicitly installed the optional background login service via `n8gnull service install`, remove `~/Library/LaunchAgents/dev.n8gnull.server.plist` first with `n8gnull service uninstall`. To remove `n8gnull` completely:
 
 1. Quit any running `n8gnull.app` or `n8gnull` server process.
 2. Remove any CLI symlink created via `N8GNULL_BIN_DIR`:

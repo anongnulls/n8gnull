@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Uses node:crypto timingSafeEqual for constant-time bootstrap credential lookup.
+import * as NodeCrypto from "node:crypto";
 import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
@@ -34,6 +36,21 @@ import * as Stream from "effect/Stream";
 import * as ServerConfig from "../config.ts";
 import * as AuthConnectDevices from "../persistence/AuthConnectDevices.ts";
 import * as AuthPairingLinks from "../persistence/AuthPairingLinks.ts";
+
+function findSeededGrantConstantTime(
+  grants: ReadonlyMap<string, StoredBootstrapGrant>,
+  credential: string,
+): { readonly key: string; readonly grant: StoredBootstrapGrant } | undefined {
+  const inputDigest = NodeCrypto.createHash("sha256").update(credential, "utf8").digest();
+  let matched: { readonly key: string; readonly grant: StoredBootstrapGrant } | undefined;
+  for (const [key, grant] of grants) {
+    const candidateDigest = NodeCrypto.createHash("sha256").update(key, "utf8").digest();
+    if (NodeCrypto.timingSafeEqual(inputDigest, candidateDigest) && matched === undefined) {
+      matched = { key, grant };
+    }
+  }
+  return matched;
+}
 
 export interface BootstrapGrant {
   readonly method: ServerAuthBootstrapMethod;
@@ -569,8 +586,9 @@ const make = Effect.gen(function* () {
       const seededResult: ConsumeResult = yield* Ref.modify(
         seededGrantsRef,
         (current): readonly [ConsumeResult, Map<string, StoredBootstrapGrant>] => {
-          const grant = current.get(credential);
-          if (!grant) {
+          const matched = findSeededGrantConstantTime(current, credential);
+          const grant = matched?.grant;
+          if (!grant || !matched) {
             return [
               {
                 _tag: "error",
@@ -583,7 +601,7 @@ const make = Effect.gen(function* () {
 
           const next = new Map(current);
           if (DateTime.isGreaterThanOrEqualTo(now, grant.expiresAt)) {
-            next.delete(credential);
+            next.delete(matched.key);
             return [
               {
                 _tag: "error",

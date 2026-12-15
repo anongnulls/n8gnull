@@ -45,8 +45,16 @@ NSString *_Nullable n8gnullAllowedStorageFilename(NSString *_Nullable rawFilenam
 /** Confines artifact paths strictly inside `<homeDir>/preview-artifacts/` (blocks arbitrary file read/reveal). */
 NSString *_Nullable n8gnullConfinedArtifactPath(NSString *homeDir, NSString *_Nullable rawPath);
 
+/** Returns YES iff `url` is a safe embedded subframe URL (exact app origin or about:/data:/blob:). */
+BOOL n8gnullIsAppSubframeURL(NSURL *_Nullable url, NSURL *_Nullable target);
+
 /** Pure monochrome window ground (#000000 Dark / #FFFFFF Light). */
 NSColor *n8gnullBackgroundColorForAppearance(NSAppearance *_Nullable appearance);
+
+/** Applies shadowless pure-ground window chrome for monochrome mode, or native window chrome for non-default themes. */
+void n8gnullApplyWindowThemeChrome(NSWindow *window,
+                                   NSString *_Nullable explicitTheme,
+                                   BOOL monochrome);
 
 /** Applies pure monochrome window chrome (`hasShadow = NO`, pure #000000/#FFFFFF ground). */
 void n8gnullApplyMonochromeWindowChrome(NSWindow *window, NSString *_Nullable explicitTheme);

@@ -29,16 +29,12 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "./collectStreamText.ts";
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
-const LATEST_VERSION_TIMEOUT_MS = 4_000;
 const PROBE_TIMEOUT_MS = 10_000;
 // npm leaves a killed packument download in its cache's tmp dir, so registry probes are
 // bounded by npm's own fetch-timeout instead of being killed.
@@ -108,10 +104,6 @@ export interface MiseProviderTool {
   /** False still claims the tool's installs, but keeps them manual-only. */
   readonly upgrade?: boolean;
 }
-
-const NpmLatestVersionResponse = Schema.Struct({
-  version: Schema.optional(Schema.String),
-});
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -1512,20 +1504,9 @@ export function createProviderVersionAdvisory(input: {
   };
 }
 
-const fetchNpmLatestVersion = Effect.fn("fetchNpmLatestVersion")(function* (packageName: string) {
-  const client = yield* HttpClient.HttpClient;
-  const request = HttpClientRequest.get(
-    `https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`,
-  ).pipe(HttpClientRequest.setHeader("accept", "application/json"));
-  // The deadline covers the body too: headers can arrive before the JSON stalls.
-  const payload = yield* client.execute(request).pipe(
-    Effect.flatMap(HttpClientResponse.filterStatusOk),
-    Effect.flatMap(HttpClientResponse.schemaBodyJson(NpmLatestVersionResponse)),
-    Effect.timeoutOption(LATEST_VERSION_TIMEOUT_MS),
-    Effect.orElseSucceed(() => Option.none()),
-  );
-  return Option.isSome(payload) ? nonEmptyString(payload.value.version) : null;
-});
+// Outbound npm registry version polling is disabled in n8gnull.
+const fetchNpmLatestVersion = (_packageName: string): Effect.Effect<string | null> =>
+  Effect.succeed(null);
 
 /**
  * The installer's own answer is cached apart from the npm registry entry. A

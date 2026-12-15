@@ -257,15 +257,20 @@ export const claudeSignedOutMessage = (input: {
       ? "Claude Code is not signed in. Sign in to Claude Code in this provider's settings, or run `claude auth login`, then try again."
       : "Claude could not authenticate. Sign in to Claude Code in this provider's settings, or run `claude auth login` on this environment's machine, then start a new thread. For API-key authentication, check this instance's configured credentials.";
   }
+  const resolvedPlatform = input.platform ?? HostProcess.Platform.defaultValue();
   const loginCommand = formatClaudeLoginCommand(
     configDir,
-    input.platform ?? HostProcess.Platform.defaultValue(),
+    resolvedPlatform,
     input.isolatedHomeDir,
   );
+  const managedWrapperHint =
+    resolvedPlatform === "darwin" && input.isolatedHomeDir?.trim()
+      ? " (or `n8gnull auth claude-login` to unlock the isolated macOS keychain automatically)"
+      : "";
   const fromCwd = ABSOLUTE_CONFIG_DIR_PATTERN.test(configDir)
     ? ""
     : ` from ${quotePath(input.cwd)}`;
   return context === "status"
-    ? `Claude Code is not signed in for this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings, or run \`${loginCommand}\`${fromCwd}, then try again.`
-    : `Claude could not authenticate in this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings, or run \`${loginCommand}\` on this environment's machine${fromCwd}, then start a new thread. For API-key authentication, check this instance's configured credentials.`;
+    ? `Claude Code is not signed in for this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings, or run \`${loginCommand}\`${fromCwd}${managedWrapperHint}, then try again.`
+    : `Claude could not authenticate in this instance's isolated Claude profile (${quotePath(configDir)}, separate from ~/.claude). Sign in to Claude Code in this provider's settings, or run \`${loginCommand}\` on this environment's machine${fromCwd}${managedWrapperHint}, then start a new thread. For API-key authentication, check this instance's configured credentials.`;
 };

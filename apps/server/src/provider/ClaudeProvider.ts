@@ -1,4 +1,9 @@
-import { ensureIsolatedMacOsKeychainSync } from "@t3tools/provider-core/server/instanceEnvironment";
+import * as ServerConfig from "../config.ts";
+import {
+  ensureIsolatedMacOsKeychainSync,
+  resolveDefaultN8gnullBaseDir,
+  resolveIsolatedProviderPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   type ClaudeSettings,
@@ -481,6 +486,30 @@ class ClaudeCapabilitiesProbeSdkError extends Schema.TaggedError<ClaudeCapabilit
   }
 }
 
+const ensureIsolatedClaudeHomeEnv = Effect.fnUntraced(function* (
+  claudeEnvironment: NodeJS.ProcessEnv,
+) {
+  const hostHome = yield* HostProcess.HomeDirectory;
+  const currentHome = claudeEnvironment.HOME?.trim();
+  if (currentHome && currentHome !== hostHome) {
+    return claudeEnvironment;
+  }
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const baseDir =
+    Option.getOrUndefined(serverConfig)?.baseDir ??
+    resolveDefaultN8gnullBaseDir(hostHome, yield* HostProcess.Environment);
+  const isolatedPaths = resolveIsolatedProviderPaths(baseDir, "claudeAgent", "claudeAgent", true);
+  return {
+    ...claudeEnvironment,
+    HOME: isolatedPaths.home,
+    USERPROFILE: isolatedPaths.home,
+    XDG_CONFIG_HOME: claudeEnvironment.XDG_CONFIG_HOME?.trim() || isolatedPaths.xdgConfig,
+    XDG_DATA_HOME: claudeEnvironment.XDG_DATA_HOME?.trim() || isolatedPaths.xdgData,
+    XDG_STATE_HOME: claudeEnvironment.XDG_STATE_HOME?.trim() || isolatedPaths.xdgState,
+    XDG_CACHE_HOME: claudeEnvironment.XDG_CACHE_HOME?.trim() || isolatedPaths.xdgCache,
+  };
+});
+
 /** A never-yielding prompt allows local initialization IPC without sending an Anthropic request. */
 const probeClaudeCapabilities = (
   claudeSettings: ClaudeSettings,
@@ -495,7 +524,9 @@ const probeClaudeCapabilities = (
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
-    const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+    const claudeEnvironment = yield* ensureIsolatedClaudeHomeEnv(
+      yield* makeClaudeEnvironment(claudeSettings, environment),
+    );
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
       claudeEnvironment,
@@ -510,12 +541,9 @@ const probeClaudeCapabilities = (
       : 0;
     const platform = yield* HostProcess.Platform;
     const isolatedHome = claudeEnvironment.HOME?.trim();
-    if (
-      platform === "darwin" &&
-      isolatedHome &&
-      isolatedHome !== HostProcess.HomeDirectory.defaultValue()
-    ) {
+    if (platform === "darwin") {
       if (
+        !isolatedHome ||
         !ensureIsolatedMacOsKeychainSync(isolatedHome, {
           platform,
           forceUnlock: true,
@@ -644,15 +672,14 @@ const runClaudeCommand = Effect.fn("runClaudeCommand")(function* (
   environment?: NodeJS.ProcessEnv,
   cwd?: string,
 ) {
-  const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+  const claudeEnvironment = yield* ensureIsolatedClaudeHomeEnv(
+    yield* makeClaudeEnvironment(claudeSettings, environment),
+  );
   const platform = yield* HostProcess.Platform;
   const isolatedHome = claudeEnvironment.HOME?.trim();
-  if (
-    platform === "darwin" &&
-    isolatedHome &&
-    isolatedHome !== HostProcess.HomeDirectory.defaultValue()
-  ) {
+  if (platform === "darwin") {
     if (
+      !isolatedHome ||
       !ensureIsolatedMacOsKeychainSync(isolatedHome, {
         platform,
         createHomeDir: true,

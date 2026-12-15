@@ -208,13 +208,21 @@ function inspectDiff(
   return rows.map((row) => ({ ...row, file: safePath(row.file) }));
 }
 
-function cleanupTempRefs() {
+function cleanupTempRefs(targetCommit?: string) {
   for (const tmpRef of [TMP_BASE_REF, TMP_TARGET_REF]) {
     tryGit(["update-ref", "-d", tmpRef]);
   }
   const gitDir = output("rev-parse", "--git-dir");
   for (const stateFile of ["CHERRY_PICK_HEAD", "MERGE_HEAD", "FETCH_HEAD"]) {
     NodeFS.rmSync(NodePath.join(root, gitDir, stateFile), { force: true });
+  }
+  // Prune ephemeral upstream objects immediately so raw upstream commits never linger in .git/objects.
+  tryGit(["reflog", "expire", "--expire=now", "--all"]);
+  tryGit(["gc", "--prune=now", "--quiet"]);
+  if (targetCommit && tryGit(["cat-file", "-e", targetCommit]).status === 0) {
+    throw new Error(
+      `Raw upstream commit ${targetCommit} remained reachable in .git/objects after ephemeral ref cleanup.`,
+    );
   }
 }
 
@@ -310,6 +318,7 @@ function sync() {
     (file !== "AGENTS.md" && /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/i.test(file));
   const matchers = signalMatchers(strip);
 
+  let target: string | undefined;
   try {
     // 1. Fetch target into an ephemeral ref (never pushed).
     const targetRefSpec = sha ? ref.toLowerCase() : "refs/tags/" + ref;
@@ -320,7 +329,7 @@ function sync() {
       "upstream",
       `+${targetRefSpec}:${TMP_TARGET_REF}`,
     ]);
-    const target = output("rev-parse", "--verify", `${TMP_TARGET_REF}^{commit}`);
+    target = output("rev-parse", "--verify", `${TMP_TARGET_REF}^{commit}`);
     if (sha && target !== ref.toLowerCase()) throw new Error("Unexpected fetched commit.");
 
     // 2. Fetch recorded baselineCommit into an ephemeral ref (falling back to baselineTag).
@@ -424,7 +433,7 @@ function sync() {
     );
     if (conflicts.length) process.exitCode = 1;
   } finally {
-    cleanupTempRefs();
+    cleanupTempRefs(target);
   }
 }
 

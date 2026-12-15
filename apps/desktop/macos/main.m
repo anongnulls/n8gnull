@@ -267,6 +267,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 @property (copy) NSString *bearerAccessToken;
 @property (copy) NSString *t3HomeDir;
 @property (copy) NSString *explicitTheme;
+@property (assign) BOOL monochromeChrome;
 @property (strong) NSMutableArray<NSString *> *pendingDeepLinks;
 @property (assign) BOOL webLinksReady;
 @property (assign) BOOL observingAppearance;
@@ -401,8 +402,8 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
   (void)notification;
-  n8gnullApplyMonochromeWindowChrome(self.window, self.explicitTheme);
-  [self.popouts applyTheme:self.explicitTheme];
+  n8gnullApplyWindowThemeChrome(self.window, self.explicitTheme, self.monochromeChrome);
+  [self.popouts applyTheme:self.explicitTheme monochrome:self.monochromeChrome];
   [self.webView evaluateJavaScript:@"document.documentElement.dataset.windowFocused='1';"
                  completionHandler:nil];
 }
@@ -519,7 +520,8 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   NSString *bundledServerHelper = [bundlePath stringByAppendingPathComponent:@"Contents/Helpers/n8gnull-server"];
   NSString *bundledServerEntry = [bundlePath stringByAppendingPathComponent:@"Contents/Resources/server/bin.mjs"];
   const char *forceNodeEnv = getenv("N8GNULL_USE_NODE_SERVER");
-  BOOL forceNode = (forceNodeEnv && strcmp(forceNodeEnv, "1") == 0);
+  BOOL hasDevHints = (hints.count > 0);
+  BOOL forceNode = hasDevHints && (forceNodeEnv && strcmp(forceNodeEnv, "1") == 0);
   BOOL useBundledHelper =
       !forceNode &&
       [fm isExecutableFileAtPath:bundledServerHelper] &&
@@ -1317,7 +1319,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     @"    toLocalBackendPath: async function(_b, p){ return p; },\n"
     @"    pickProjectFavicon: async function(){ return null; },\n"
     @"    pickThemeFiles: async function(){ return null; },\n"
-    @"    setTheme: async function(theme){ await invokeNative('window.setTheme', String(theme || 'system')); },\n"
+    @"    setTheme: async function(theme){ var tid = (typeof document !== 'undefined' && document.documentElement) ? document.documentElement.getAttribute('data-theme-id') : null; var mono = !tid || tid === 'n8gnull'; await invokeNative('window.setTheme', JSON.stringify({ theme: String(theme || 'system'), monochrome: mono })); },\n"
     @"    showContextMenu: async function(){ return null; },\n"
     @"    receiveProviderAuthCallback: async function(){ throw new Error('OAuth callback unavailable'); },\n"
     @"    cancelProviderAuthCallback: async function(){},\n"
@@ -1463,9 +1465,10 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   self.window.title = @"";
   self.window.titleVisibility = NSWindowTitleHidden;
   self.window.titlebarAppearsTransparent = YES;
+  self.monochromeChrome = YES;
   self.window.movableByWindowBackground = NO;
-  n8gnullApplyMonochromeWindowChrome(self.window, self.explicitTheme);
-  [self.popouts applyTheme:self.explicitTheme];
+  n8gnullApplyWindowThemeChrome(self.window, self.explicitTheme, self.monochromeChrome);
+  [self.popouts applyTheme:self.explicitTheme monochrome:self.monochromeChrome];
   self.window.delegate = self;
 
   // Unified transparent toolbar expands the native titlebar container to 52pt so
@@ -1553,6 +1556,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
           ? [NSURL URLWithString:devUrl]
           : [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/#/", self.serverPort]];
   self.pendingTargetUrl = targetUrl;
+  [self.popouts setAppTargetUrl:targetUrl];
   [self hostLog:@"Loading local browsing rules."];
   // No network document loads until the content rules are installed.
   n8gnullInstallLoopbackContentRuleList(ucc, ^(BOOL installed) {
@@ -1605,8 +1609,8 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 - (void)onSystemAppearanceChanged:(NSNotification *)notification {
   (void)notification;
   dispatch_async(dispatch_get_main_queue(), ^{
-    n8gnullApplyMonochromeWindowChrome(self.window, self.explicitTheme);
-    [self.popouts applyTheme:self.explicitTheme];
+    n8gnullApplyWindowThemeChrome(self.window, self.explicitTheme, self.monochromeChrome);
+    [self.popouts applyTheme:self.explicitTheme monochrome:self.monochromeChrome];
   });
 }
 
@@ -1619,8 +1623,8 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   (void)context;
   if ([keyPath isEqualToString:@"effectiveAppearance"]) {
     dispatch_async(dispatch_get_main_queue(), ^{
-      n8gnullApplyMonochromeWindowChrome(self.window, self.explicitTheme);
-      [self.popouts applyTheme:self.explicitTheme];
+      n8gnullApplyWindowThemeChrome(self.window, self.explicitTheme, self.monochromeChrome);
+      [self.popouts applyTheme:self.explicitTheme monochrome:self.monochromeChrome];
     });
   }
 }
@@ -1767,10 +1771,10 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
       }
       return;
     }
-    // Only the app document can own the native bridge.
+    // Only the app document can own the native bridge; subframes stay strictly on the active app origin.
     BOOL embedded = navigationAction.targetFrame && !navigationAction.targetFrame.mainFrame;
     if ([self.popouts allowsAction:navigationAction] ||
-        (embedded && n8gnullIsLoopbackURL(url)) ||
+        (embedded && n8gnullIsAppSubframeURL(url, self.pendingTargetUrl)) ||
         (navigationAction.targetFrame.mainFrame &&
             (n8gnullIsAppOrigin(url, self.pendingTargetUrl) || [url.absoluteString isEqualToString:@"about:blank"]))) {
       decisionHandler(WKNavigationActionPolicyAllow);
@@ -2021,6 +2025,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 }
 
 - (void)handleGuestMessage:(WKScriptMessage *)message {
+  if (!message.frameInfo.isMainFrame) return;
   NSString *tabId = [self idForChildWebView:message.webView];
   if (!tabId || ![message.body isKindOfClass:[NSString class]]) return;
   NSData *raw = [(NSString *)message.body dataUsingEncoding:NSUTF8StringEncoding];
@@ -2485,10 +2490,22 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     reply[@"ok"] = @(opened);
     reply[@"result"] = opened ? @"ok" : @"blocked_or_failed";
   } else if ([op isEqualToString:@"window.setTheme"]) {
-    NSString *theme = req[@"payload"] ?: @"system";
+    NSString *rawPayload = [req[@"payload"] isKindOfClass:[NSString class]] ? req[@"payload"] : @"system";
+    NSString *theme = rawPayload;
+    BOOL monochrome = YES;
+    if ([rawPayload hasPrefix:@"{"]) {
+      NSData *rawData = [rawPayload dataUsingEncoding:NSUTF8StringEncoding];
+      id parsed = rawData ? [NSJSONSerialization JSONObjectWithData:rawData options:0 error:nil] : nil;
+      if ([parsed isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)parsed;
+        if ([dict[@"theme"] isKindOfClass:[NSString class]]) theme = dict[@"theme"];
+        if (dict[@"monochrome"] != nil) monochrome = [dict[@"monochrome"] boolValue];
+      }
+    }
     self.explicitTheme = ([theme isEqualToString:@"dark"] || [theme isEqualToString:@"light"]) ? theme : nil;
-    n8gnullApplyMonochromeWindowChrome(self.window, self.explicitTheme);
-    [self.popouts applyTheme:self.explicitTheme];
+    self.monochromeChrome = monochrome;
+    n8gnullApplyWindowThemeChrome(self.window, self.explicitTheme, self.monochromeChrome);
+    [self.popouts applyTheme:self.explicitTheme monochrome:self.monochromeChrome];
     reply[@"result"] = @"ok";
   } else if ([op isEqualToString:@"notification.getPermission"]) {
     if ([[NSBundle mainBundle] bundleIdentifier].length == 0) {

@@ -29,6 +29,10 @@ describe("isolatedMacOsKeychain", () => {
       expect(ensureIsolatedMacOsKeychainSync(`${tmp}\nnewline`, { platform: "darwin" })).toBe(
         false,
       );
+      expect(ensureIsolatedMacOsKeychainSync(`${tmp}\\backslash`, { platform: "darwin" })).toBe(
+        false,
+      );
+      expect(ensureIsolatedMacOsKeychainSync(`${tmp}"quote`, { platform: "darwin" })).toBe(false);
       expect(ensureIsolatedMacOsKeychainSync("/", { platform: "darwin" })).toBe(false);
       expect(ensureIsolatedMacOsKeychainSync("/System", { platform: "darwin" })).toBe(false);
       expect(ensureIsolatedMacOsKeychainSync("/SYSTEM", { platform: "darwin" })).toBe(false);
@@ -195,6 +199,42 @@ describe("isolatedMacOsKeychain", () => {
         expect(hostListAfter).toBe(hostListBefore);
       } finally {
         NodeFS.rmSync(parent, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+    "never wipes an existing isolated keychain when unlock fails with a transient non-auth exit code",
+    () => {
+      resetIsolatedMacOsKeychainCache();
+      const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "isolated-kc-transient-"));
+      const fakeBin = NodePath.join(tmp, "fake-security.sh");
+      try {
+        expect(
+          ensureIsolatedMacOsKeychainSync(tmp, { platform: "darwin", createHomeDir: true }),
+        ).toBe(true);
+        const canonicalHome = NodeFS.realpathSync(tmp);
+        const paths = resolveIsolatedMacOsKeychainPaths(canonicalHome);
+        const passBefore = NodeFS.readFileSync(paths.passFilePath, "utf8");
+        const kcInodeBefore = NodeFS.statSync(paths.keychainPath).ino;
+
+        // Fake security binary returning exit code 36 (transient I/O / lock error, not auth/corrupt).
+        NodeFS.writeFileSync(fakeBin, "#!/bin/sh\nexit 36\n", { mode: 0o700 });
+        invalidateIsolatedMacOsKeychainCache(tmp);
+        expect(
+          ensureIsolatedMacOsKeychainSync(tmp, {
+            platform: "darwin",
+            forceUnlock: true,
+            securityBinary: fakeBin,
+          }),
+        ).toBe(false);
+
+        // Both the keychain file and passfile must remain completely untouched.
+        expect(NodeFS.existsSync(paths.keychainPath)).toBe(true);
+        expect(NodeFS.statSync(paths.keychainPath).ino).toBe(kcInodeBefore);
+        expect(NodeFS.readFileSync(paths.passFilePath, "utf8")).toBe(passBefore);
+      } finally {
+        NodeFS.rmSync(tmp, { recursive: true, force: true });
       }
     },
   );

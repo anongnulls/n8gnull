@@ -12,6 +12,8 @@ describe("brand", () => {
       T3CODE_HOME: "/ambient/legacy-home",
       T3CODE_PORT: "3773",
       T3CODE_WORKFLOWS: "/ambient/workflows",
+      N3CODE_HOME: "/ambient/n3-home",
+      N3_PORT: "9999",
       N8GNULL_HOME: "/explicit/n8gnull-home",
       N8GNULL_PORT: "4123",
       PATH: "/usr/bin",

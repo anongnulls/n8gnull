@@ -295,7 +295,15 @@
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_LICENSES.txt",
-    "scripts/copy-dist-notices.mjs"
+    "third-party-licenses.config.json",
+    "scripts/sync-third-party-license-notices.ts",
+    "scripts/licenses/caniuse-lite.LICENSE",
+    "scripts/copy-dist-notices.mjs",
+    "apps/web/src/components/files/pdfDocument.ts",
+    "apps/server/src/mcp/AgentMcpServers.ts",
+    "apps/server/src/mcp/AgentMcpServers.test.ts",
+    "apps/server/src/desktopSshOriginProxy.ts",
+    "apps/server/src/observability/OtlpEndpointCheck.ts"
   ],
   "preserveUntouched": [
     "Justfile",
@@ -519,6 +527,56 @@
     {
       "path": "apps/web/src/components/settings/settingsLayout.tsx",
       "reason": "Keep unavailable settings explanations and inactive values readable on the default surface.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/desktop/macos/n8gnull-popouts.h",
+      "reason": "Propagate active monochrome/non-default window chrome mode and app-origin subframe confinement to popout windows.",
+      "scope": "macos-shell"
+    },
+    {
+      "path": "apps/desktop/macos/n8gnull-popouts.m",
+      "reason": "Apply monochrome window chrome only while the default monochrome theme is active and disengage cleanly for non-default themes.",
+      "scope": "macos-shell"
+    },
+    {
+      "path": "apps/web/src/hooks/useTheme.ts",
+      "reason": "Re-sync native window chrome whenever switching between monochrome and non-default themes of the same light/dark polarity.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/projectIconColors.ts",
+      "reason": "Preserve full chromatic project icon colors for non-default themes while n8gnull-theme.css neutralizes [data-project-icon-color] under monochrome.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/pierre-icons.ts",
+      "reason": "Drive file-tree icon fills through --gnull-file-icon-color so monochrome stays 0% hue and non-default themes retain chromatic file icons.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/Icons.tsx",
+      "reason": "Mark multi-tone chrome SVGs with data-chrome-icon so monochrome grayscales them via CSS while non-default themes keep native colors.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/JetBrainsIcons.tsx",
+      "reason": "Mark multi-tone JetBrains IDE brand SVGs with data-chrome-icon so monochrome grayscales them via CSS while non-default themes retain native colors.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/mcp/mcpApps.ts",
+      "reason": "Inline neutral monogram badges replacing stripped third-party logo files.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/threadNotifications.ts",
+      "reason": "Render monochrome notification badge fill when default monochrome theme is active and chromatic red for non-default themes.",
+      "scope": "web-theme"
+    },
+    {
+      "path": "apps/web/src/components/files/office/sheet-paint.ts",
+      "reason": "Use neutral selection fill in monochrome theme and green selection fill in non-default themes.",
       "scope": "web-theme"
     },
     {

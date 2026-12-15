@@ -204,6 +204,7 @@ function ToolActivityImageIcon(props: {
             src={displayedSrc}
             alt=""
             aria-hidden
+            data-tool-activity-icon
             decoding="async"
             referrerPolicy="no-referrer"
             className={cn("block size-full object-contain", props.muted && "light:brightness-70")}
@@ -216,6 +217,7 @@ function ToolActivityImageIcon(props: {
           src={props.src}
           alt=""
           aria-hidden
+          data-tool-activity-icon
           decoding="async"
           referrerPolicy="no-referrer"
           className="hidden"

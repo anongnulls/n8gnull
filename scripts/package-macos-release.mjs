@@ -25,6 +25,10 @@ if (NodeOS.platform() !== "darwin") {
 if (!skipBuild) {
   NodeChildProcess.execFileSync("pnpm", ["build:web"], { cwd: repoRoot, stdio: "inherit" });
   NodeChildProcess.execFileSync("pnpm", ["build:server"], { cwd: repoRoot, stdio: "inherit" });
+  NodeChildProcess.execFileSync("node", ["scripts/copy-dist-notices.mjs"], {
+    cwd: repoRoot,
+    stdio: "inherit",
+  });
   NodeChildProcess.execFileSync("pnpm", ["build:desktop"], {
     cwd: repoRoot,
     env: { ...process.env, N8GNULL_OMIT_DEV_HINTS: "1" },

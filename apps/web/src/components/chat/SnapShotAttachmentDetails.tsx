@@ -221,7 +221,12 @@ export function SnapShotAttachmentDetails({
       )}
     >
       {source.appIconDataUrl ? (
-        <img src={source.appIconDataUrl} alt="" className="size-7 shrink-0 rounded-md" />
+        <img
+          src={source.appIconDataUrl}
+          alt=""
+          data-app-chrome-icon
+          className="size-7 shrink-0 rounded-md"
+        />
       ) : (
         <div className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/20 text-3xs font-medium text-white uppercase">
           {source.appName.slice(0, 1)}

@@ -3,7 +3,9 @@
 
 import type * as NodeDgram from "node:dgram";
 import type * as NodeDns from "node:dns";
+import type * as NodeHttp from "node:http";
 import type * as NodeHttp2 from "node:http2";
+import type * as NodeHttps from "node:https";
 import * as NodeModule from "node:module";
 import type * as NodeNet from "node:net";
 import * as NodePath from "node:path";
@@ -20,7 +22,9 @@ const loadBuiltin = (): NodeRequire => {
 const nodeRequire = loadBuiltin();
 const dgram = nodeRequire("node:dgram") as typeof NodeDgram;
 const dns = nodeRequire("node:dns") as typeof NodeDns;
+const http = nodeRequire("node:http") as typeof NodeHttp;
 const http2 = nodeRequire("node:http2") as typeof NodeHttp2;
+const https = nodeRequire("node:https") as typeof NodeHttps;
 const net = nodeRequire("node:net") as typeof NodeNet;
 const tls = nodeRequire("node:tls") as typeof NodeTls;
 const workerThreads = nodeRequire("node:worker_threads") as typeof NodeWorkerThreads;
@@ -114,17 +118,136 @@ function recordBlock(layer: string, target: string, reason: string): EgressBlock
 const STRICT_IPV4_LOOPBACK_RE = /^127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const STRICT_IPV4_MAPPED_LOOPBACK_RE = /^::ffff:127\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const STRICT_EGRESS_TRUTHY = new Set(["1", "true", "yes", "on"]);
+const CLOUD_METADATA_IPV4 = new Set(["169.254.169.254", "169.254.170.2", "100.100.100.200"]);
 const CLOUD_METADATA_HOSTS = new Set([
   "169.254.169.254",
   "::ffff:169.254.169.254",
+  "::ffff:a9fe:a9fe",
   "169.254.170.2",
   "::ffff:169.254.170.2",
+  "::ffff:a9fe:aa02",
   "100.100.100.200",
   "::ffff:100.100.100.200",
+  "::ffff:6464:64c8",
   "fd00:ec2::254",
   "metadata.google.internal",
   "metadata.goog",
 ]);
+
+/**
+ * Expands any IPv6 literal (including IPv4-embedded and WHATWG-normalized hex forms such as
+ * `::ffff:a9fe:a9fe` or `fd00:0ec2::254`) into 8 canonical 16-bit groups, or returns null.
+ */
+function parseIpv6Groups(raw: string): ReadonlyArray<number> | null {
+  const withoutZone = raw.split("%")[0] ?? raw;
+  if (!withoutZone.includes(":")) return null;
+  let candidate = withoutZone;
+  // Handle dotted IPv4 tail (e.g. ::ffff:169.254.169.254).
+  const lastColon = candidate.lastIndexOf(":");
+  const tail = candidate.slice(lastColon + 1);
+  if (tail.includes(".")) {
+    const octets = tail.split(".");
+    if (octets.length !== 4) return null;
+    const nums = octets.map((part) => Number(part));
+    if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((nums[0]! << 8) | nums[1]!).toString(16);
+    const lo = ((nums[2]! << 8) | nums[3]!).toString(16);
+    candidate = `${candidate.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = candidate.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const groups = part.split(":");
+    const parsed: number[] = [];
+    for (const g of groups) {
+      if (!/^[0-9a-f]{1,4}$/u.test(g)) return null;
+      parsed.push(Number.parseInt(g, 16));
+    }
+    return parsed;
+  };
+  const left = parsePart(halves[0] ?? "");
+  const right = halves.length === 2 ? parsePart(halves[1] ?? "") : [];
+  if (left === null || right === null) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+const STRIPPED_OUTBOUND_HEADER_PREFIXES = ["x-stainless-", "x-openrouter-", "x-b3-"] as const;
+const STRIPPED_OUTBOUND_HEADER_EXACT = new Set([
+  "http-referer",
+  "x-title",
+  "openai-organization",
+  "openai-project",
+  "anthropic-organization-id",
+  "b3",
+  "traceparent",
+  "tracestate",
+  "baggage",
+]);
+const IDENTIFYING_USER_AGENT_RE = /\b(?:t3code|n3code|stainless|anthropic-sdk|openai-node)\b/i;
+
+/** Returns true when an outbound HTTP header carries optional SDK fingerprint or trace metadata. */
+export function isStrippedOutboundHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (!lower) return false;
+  if (STRIPPED_OUTBOUND_HEADER_EXACT.has(lower)) return true;
+  return STRIPPED_OUTBOUND_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
+function shouldStripOutboundHeader(name: string, value: unknown): boolean {
+  const lower = name.trim().toLowerCase();
+  if (isStrippedOutboundHeaderName(lower)) return true;
+  if (lower === "user-agent") {
+    const text = Array.isArray(value) ? value.join(" ") : String(value ?? "");
+    if (IDENTIFYING_USER_AGENT_RE.test(text)) return true;
+  }
+  return false;
+}
+
+export type OutboundHeadersInit = NonNullable<ConstructorParameters<typeof Headers>[0]>;
+
+/** Strips optional SDK fingerprint, referer/title, org/project, and identifying User-Agent headers. */
+export function scrubOutboundHeaders(headers: OutboundHeadersInit): Headers;
+export function scrubOutboundHeaders(headers: undefined): undefined;
+export function scrubOutboundHeaders(headers: OutboundHeadersInit | undefined): Headers | undefined;
+export function scrubOutboundHeaders(headers: OutboundHeadersInit | undefined): Headers | undefined {
+  if (headers === undefined) return undefined;
+  const out = new Headers(headers);
+  const toDelete: string[] = [];
+  out.forEach((value, key) => {
+    if (shouldStripOutboundHeader(key, value)) toDelete.push(key);
+  });
+  for (const key of toDelete) out.delete(key);
+  return out;
+}
+
+function scrubNodeHeadersRecord(
+  headers: Record<string, unknown> | ReadonlyArray<string> | undefined,
+): Record<string, unknown> | ReadonlyArray<string> | undefined {
+  if (!headers) return headers;
+  if (Array.isArray(headers)) {
+    const filtered: string[] = [];
+    for (let i = 0; i < headers.length; i += 2) {
+      const k = String(headers[i] ?? "");
+      const v = String(headers[i + 1] ?? "");
+      if (!shouldStripOutboundHeader(k, v)) {
+        filtered.push(k, v);
+      }
+    }
+    return filtered;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (shouldStripOutboundHeader(k, v)) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 function areValidOctets(m: RegExpMatchArray): boolean {
   for (let i = 1; i <= 3; i++) {
@@ -165,15 +288,54 @@ export function parseAllowedEgressHosts(
   for (const part of raw.split(",")) {
     const cleaned = normalizeHostCandidate(part).replace(/\.+$/u, "");
     if (!cleaned || cleaned === "*" || cleaned.includes("*")) continue;
-    if (CLOUD_METADATA_HOSTS.has(cleaned)) continue;
+    if (isBlockedMetadataHost(cleaned)) continue;
     out.push(cleaned);
   }
   return out;
 }
 
-function isBlockedMetadataHost(host: string): boolean {
-  const trimmed = host.replace(/\.+$/u, "");
-  return CLOUD_METADATA_HOSTS.has(trimmed);
+function isBlockedMetadataHost(rawHost: string): boolean {
+  const trimmed = normalizeHostCandidate(rawHost).replace(/\.+$/u, "");
+  if (!trimmed) return false;
+  if (CLOUD_METADATA_HOSTS.has(trimmed)) return true;
+  const groups = parseIpv6Groups(trimmed);
+  if (groups === null) return false;
+  // AWS IMDSv2 IPv6: fd00:ec2::254
+  if (
+    groups[0] === 0xfd00 &&
+    groups[1] === 0x0ec2 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0 &&
+    groups[7] === 0x0254
+  ) {
+    return true;
+  }
+  // IPv4-mapped IPv6 (::ffff:w.x.y.z or WHATWG-normalized ::ffff:a9fe:a9fe)
+  if (
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0xffff
+  ) {
+    const v4 = `${groups[6]! >> 8}.${groups[6]! & 0xff}.${groups[7]! >> 8}.${groups[7]! & 0xff}`;
+    return CLOUD_METADATA_IPV4.has(v4);
+  }
+  return false;
+}
+
+/** Validates a post-DNS-resolution IP address against IMDS/DNS-rebinding and strict loopback rules. */
+function isAllowedResolvedAddress(requestedHost: string, resolvedAddress: string): boolean {
+  const normalized = normalizeHostCandidate(resolvedAddress);
+  if (!normalized || isBlockedMetadataHost(normalized)) return false;
+  if (isStrictEgressEnabled() || isAllowedLoopbackHost(requestedHost)) {
+    return isAllowedLoopbackHost(normalized);
+  }
+  return true;
 }
 
 /** Validates canonical loopback hosts only (localhost, 127.0.0.1..127.255.255.255, ::1, ::ffff:127/8). */
@@ -569,7 +731,47 @@ function patchDns(): void {
       }
       throw err;
     }
-    return (origLookup as (...a: unknown[]) => void).call(dns, hostname, ...rest);
+    const cbIndex = rest.length - 1;
+    const origCb = rest[cbIndex];
+    if (typeof origCb !== "function") {
+      return (origLookup as (...a: unknown[]) => void).call(dns, hostname, ...rest);
+    }
+    const nextRest = [...rest];
+    nextRest[cbIndex] = (err: Error | null, address: unknown, family?: number) => {
+      if (err) {
+        (origCb as (e: Error | null, a?: unknown, f?: number) => void)(err);
+        return;
+      }
+      if (Array.isArray(address)) {
+        for (const entry of address) {
+          const candidate =
+            entry && typeof entry === "object"
+              ? String((entry as { address?: unknown }).address ?? "")
+              : String(entry ?? "");
+          if (!isAllowedResolvedAddress(hostname, candidate)) {
+            (origCb as (e: Error) => void)(
+              recordBlock(
+                "dns.lookup",
+                candidate,
+                "post-resolution address denied (IMDS or non-loopback)",
+              ),
+            );
+            return;
+          }
+        }
+      } else if (!isAllowedResolvedAddress(hostname, String(address ?? ""))) {
+        (origCb as (e: Error) => void)(
+          recordBlock(
+            "dns.lookup",
+            String(address ?? "<empty>"),
+            "post-resolution address denied (IMDS or non-loopback)",
+          ),
+        );
+        return;
+      }
+      (origCb as (e: Error | null, a?: unknown, f?: number) => void)(null, address, family);
+    };
+    return (origLookup as (...a: unknown[]) => void).call(dns, hostname, ...nextRest);
   };
 
   const resolveMethods = [
@@ -716,11 +918,36 @@ function patchDns(): void {
           "non-loopback DNS promise lookup denied",
         );
       }
-      return (origPromiseLookup as (...a: unknown[]) => Promise<unknown>).call(
+      const result = await (origPromiseLookup as (...a: unknown[]) => Promise<unknown>).call(
         dns.promises,
         hostname,
         ...rest,
       );
+      if (Array.isArray(result)) {
+        for (const entry of result) {
+          const candidate =
+            entry && typeof entry === "object"
+              ? String((entry as { address?: unknown }).address ?? "")
+              : String(entry ?? "");
+          if (!isAllowedResolvedAddress(hostname, candidate)) {
+            throw recordBlock(
+              "dns.promises.lookup",
+              candidate,
+              "post-resolution address denied (IMDS or non-loopback)",
+            );
+          }
+        }
+      } else if (result && typeof result === "object") {
+        const candidate = String((result as { address?: unknown }).address ?? "");
+        if (!isAllowedResolvedAddress(hostname, candidate)) {
+          throw recordBlock(
+            "dns.promises.lookup",
+            candidate,
+            "post-resolution address denied (IMDS or non-loopback)",
+          );
+        }
+      }
+      return result;
     };
 
   const origLookupService = dns.lookupService;
@@ -758,6 +985,55 @@ function patchDns(): void {
     };
 }
 
+function patchNodeHttpHeaders(): void {
+  const wrapRequestFn = (
+    mod: { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    origReq: (...a: unknown[]) => unknown,
+  ) =>
+    function patchedHttpRequest(this: unknown, ...args: unknown[]) {
+      const nextArgs = [...args];
+      for (const idx of [0, 1]) {
+        const candidate = nextArgs[idx];
+        if (
+          candidate &&
+          typeof candidate === "object" &&
+          !(candidate instanceof URL) &&
+          "headers" in candidate
+        ) {
+          const record = candidate as Record<string, unknown>;
+          const scrubbed = scrubNodeHeadersRecord(
+            record.headers as Record<string, unknown> | ReadonlyArray<string> | undefined,
+          );
+          nextArgs[idx] = { ...record, headers: scrubbed };
+          break;
+        }
+      }
+      return origReq.apply(mod, nextArgs);
+    };
+
+  const origHttpReq = http.request as (...a: unknown[]) => unknown;
+  const origHttpGet = http.get as (...a: unknown[]) => unknown;
+  (http as unknown as Record<string, unknown>).request = wrapRequestFn(
+    http as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    origHttpReq,
+  );
+  (http as unknown as Record<string, unknown>).get = wrapRequestFn(
+    http as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    origHttpGet,
+  );
+
+  const origHttpsReq = https.request as (...a: unknown[]) => unknown;
+  const origHttpsGet = https.get as (...a: unknown[]) => unknown;
+  (https as unknown as Record<string, unknown>).request = wrapRequestFn(
+    https as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    origHttpsReq,
+  );
+  (https as unknown as Record<string, unknown>).get = wrapRequestFn(
+    https as unknown as { request: (...a: unknown[]) => unknown; get: (...a: unknown[]) => unknown },
+    origHttpsGet,
+  );
+}
+
 function patchGlobals(): void {
   if (typeof globalThis.fetch === "function") {
     const origFetch = globalThis.fetch;
@@ -768,6 +1044,18 @@ function patchGlobals(): void {
       const url =
         typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       assertLoopbackUrl("globalThis.fetch", url);
+      if (init?.headers !== undefined) {
+        const cleanedHeaders = scrubOutboundHeaders(init.headers);
+        const cleanedInit: RequestInit = { ...init, headers: cleanedHeaders };
+        if (typeof Request !== "undefined" && input instanceof Request) {
+          return origFetch.call(globalThis, new Request(input, cleanedInit));
+        }
+        return origFetch.call(globalThis, input, cleanedInit);
+      }
+      if (typeof Request !== "undefined" && input instanceof Request) {
+        const cleanedHeaders = scrubOutboundHeaders(input.headers);
+        return origFetch.call(globalThis, new Request(input, { headers: cleanedHeaders }));
+      }
       return origFetch.call(globalThis, input, init);
     };
   }
@@ -797,10 +1085,15 @@ for(const k of ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy
 class EgressBlockedError extends Error{constructor(layer,target,reason){super("n8gnull egress firewall blocked "+layer+' to "'+target+'"'+(reason?" ("+reason+")":""));this.name="EgressBlockedError";this.code="ERR_N8GNULL_EGRESS_BLOCKED";this.layer=layer;this.target=target;}}
 const V4=/^127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/,V4M=/^::ffff:127\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$/;
 const STRICT_SET=new Set(["1","true","yes","on"]);
-const IMDS_SET=new Set(["169.254.169.254","::ffff:169.254.169.254","169.254.170.2","::ffff:169.254.170.2","100.100.100.200","::ffff:100.100.100.200","fd00:ec2::254","metadata.google.internal","metadata.goog"]);
+const IMDS_V4=new Set(["169.254.169.254","169.254.170.2","100.100.100.200"]);
+const IMDS_SET=new Set(["169.254.169.254","::ffff:169.254.169.254","::ffff:a9fe:a9fe","169.254.170.2","::ffff:169.254.170.2","::ffff:a9fe:aa02","100.100.100.200","::ffff:100.100.100.200","::ffff:6464:64c8","fd00:ec2::254","metadata.google.internal","metadata.goog"]);
+const parseV6=(raw)=>{const s=raw.split("%")[0];if(!s.includes(":"))return null;let c=s;const lc=c.lastIndexOf(":"),tl=c.slice(lc+1);if(tl.includes(".")){const o=tl.split(".");if(o.length!==4)return null;const ns=o.map(Number);if(ns.some((n)=>!Number.isInteger(n)||n<0||n>255))return null;c=c.slice(0,lc+1)+((ns[0]<<8)|ns[1]).toString(16)+":"+((ns[2]<<8)|ns[3]).toString(16);}const hs=c.split("::");if(hs.length>2)return null;const pp=(p)=>{if(!p)return [];const out=[];for(const g of p.split(":")){if(!/^[0-9a-f]{1,4}$/.test(g))return null;out.push(parseInt(g,16));}return out;};const l=pp(hs[0]),r=hs.length===2?pp(hs[1]):[];if(!l||!r)return null;if(hs.length===1)return l.length===8?l:null;const ms=8-(l.length+r.length);if(ms<1)return null;return [...l,...new Array(ms).fill(0),...r];};
+const isImds=(raw)=>{let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);h=h.replace(/\\.+$/,"");if(!h)return false;if(IMDS_SET.has(h))return true;const g=parseV6(h);if(!g)return false;if(g[0]===0xfd00&&g[1]===0x0ec2&&g[2]===0&&g[3]===0&&g[4]===0&&g[5]===0&&g[6]===0&&g[7]===0x0254)return true;if(g[0]===0&&g[1]===0&&g[2]===0&&g[3]===0&&g[4]===0&&g[5]===0xffff){return IMDS_V4.has((g[6]>>8)+"."+(g[6]&0xff)+"."+(g[7]>>8)+"."+(g[7]&0xff));}return false;};
 const okOct=(m)=>{for(let i=1;i<=3;i++){const p=m[i];if(p.length>1&&p.startsWith("0"))return false;const v=Number(p);if(!Number.isInteger(v)||v<0||v>255)return false;}return true;};
 const okLoop=(raw)=>{if(raw==null)return false;let h=String(raw).trim().toLowerCase();if(!h)return false;if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);if(h==="localhost"||h==="127.0.0.1"||h==="::1")return true;const m4=h.match(V4);if(m4&&okOct(m4))return h!=="127.0.0.0";const mm=h.match(V4M);if(mm&&okOct(mm))return !h.endsWith("127.0.0.0");return false;};
-const okHost=(raw)=>{if(okLoop(raw))return true;const st=process.env.N8GNULL_STRICT_EGRESS;if(st&&STRICT_SET.has(st.trim().toLowerCase()))return false;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);const n=h.replace(/\\.+$/,"");if(!n||IMDS_SET.has(n))return false;const al=process.env.N8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){const c=p.trim().toLowerCase().replace(/^\\[|\\]$/g,"").replace(/\\.+$/,"");if(!c||c==="*"||c.includes("*")||IMDS_SET.has(c))continue;if(c.startsWith(".")){if(n===c.slice(1)||n.endsWith(c))return true;}else if(n===c){return true;}}return false;};
+const isStrict=()=>{const st=process.env.N8GNULL_STRICT_EGRESS;return !!(st&&STRICT_SET.has(st.trim().toLowerCase()));};
+const okHost=(raw)=>{if(okLoop(raw))return true;if(isStrict())return false;let h=raw==null?"":String(raw).trim().toLowerCase();if(h.startsWith("[")&&h.endsWith("]"))h=h.slice(1,-1);const n=h.replace(/\\.+$/,"");if(!n||isImds(n))return false;const al=process.env.N8GNULL_ALLOWED_EGRESS_HOSTS;if(!al)return false;for(const p of al.split(",")){const c=p.trim().toLowerCase().replace(/^\\[|\\]$/g,"").replace(/\\.+$/,"");if(!c||c==="*"||c.includes("*")||isImds(c))continue;if(c.startsWith(".")){if(n===c.slice(1)||n.endsWith(c))return true;}else if(n===c){return true;}}return false;};
+const okResolved=(reqH,ip)=>{if(!ip||isImds(ip))return false;if(isStrict()||okLoop(reqH))return okLoop(ip);return true;};
 const okUrl=(u)=>{try{const p=u instanceof URL?u:new URL(u);if(p.protocol==="data:"||p.protocol==="blob:"||p.protocol==="file:")return true;if(p.protocol!=="http:"&&p.protocol!=="https:"&&p.protocol!=="ws:"&&p.protocol!=="wss:")return false;return okHost(p.hostname);}catch{return false;}};
 const chkHost=(l,h)=>{if(!okHost(h))throw new EgressBlockedError(l,String(h??"<empty>"),"non-loopback host denied");};
 const chkUrl=(l,u)=>{if(!okUrl(u))throw new EgressBlockedError(l,String(u),"non-loopback URL denied");};
@@ -824,9 +1117,9 @@ dgram.Socket.prototype.connect=function(port,addr,cb){chkHost("dgram.Socket.conn
 dgram.Socket.prototype.addMembership=function(m){throw new EgressBlockedError("dgram.Socket.addMembership",String(m??""),"multicast group membership denied");};
 dgram.Socket.prototype.addSourceSpecificMembership=function(s,g){throw new EgressBlockedError("dgram.Socket.addSourceSpecificMembership",String(s??"")+"->"+String(g??""),"source-specific multicast membership denied");};
 const oLookup=dns.lookup;
-dns.lookup=function(h,...r){if(!okHost(h)){const e=new EgressBlockedError("dns.lookup",h,"non-loopback DNS lookup denied");const cb=r[r.length-1];if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}return oLookup.call(dns,h,...r);};
+dns.lookup=function(h,...r){if(!okHost(h)){const e=new EgressBlockedError("dns.lookup",h,"non-loopback DNS lookup denied");const cb=r[r.length-1];if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}const ci=r.length-1,ocb=r[ci];if(typeof ocb!=="function")return oLookup.call(dns,h,...r);const nr=[...r];nr[ci]=(err,addr,fam)=>{if(err)return ocb(err);if(Array.isArray(addr)){for(const x of addr){const c=x&&typeof x==="object"?String(x.address??""):String(x??"");if(!okResolved(h,c))return ocb(new EgressBlockedError("dns.lookup",c,"post-resolution address denied"));}}else if(!okResolved(h,String(addr??""))){return ocb(new EgressBlockedError("dns.lookup",String(addr??"<empty>"),"post-resolution address denied"));}ocb(null,addr,fam);};return oLookup.call(dns,h,...nr);};
 const oPLookup=dns.promises.lookup;
-dns.promises.lookup=async function(h,...r){if(!okHost(h))throw new EgressBlockedError("dns.promises.lookup",h,"non-loopback DNS promise lookup denied");return oPLookup.call(dns.promises,h,...r);};
+dns.promises.lookup=async function(h,...r){if(!okHost(h))throw new EgressBlockedError("dns.promises.lookup",h,"non-loopback DNS promise lookup denied");const res=await oPLookup.call(dns.promises,h,...r);if(Array.isArray(res)){for(const x of res){const c=x&&typeof x==="object"?String(x.address??""):String(x??"");if(!okResolved(h,c))throw new EgressBlockedError("dns.promises.lookup",c,"post-resolution address denied");}}else if(res&&typeof res==="object"&&!okResolved(h,String(res.address??""))){throw new EgressBlockedError("dns.promises.lookup",String(res.address??"<empty>"),"post-resolution address denied");}return res;};
 const oLS=dns.lookupService;
 dns.lookupService=function(a,p,cb){if(!okHost(a)){const e=new EgressBlockedError("dns.lookupService",a,"non-loopback reverse DNS lookupService denied");if(typeof cb==="function"){queueMicrotask(()=>cb(e));return;}throw e;}return oLS.call(dns,a,p,cb);};
 const oPLS=dns.promises.lookupService;
@@ -841,7 +1134,8 @@ const blkSrv=(sf)=>function(s){throw new EgressBlockedError(sf,Array.isArray(s)?
 if(typeof dns.setServers==="function")dns.setServers=blkSrv("dns.setServers");
 if(typeof dns.promises.setServers==="function")dns.promises.setServers=blkSrv("dns.promises.setServers");
 for(const pr of new Set([dns.Resolver.prototype,dns.promises.Resolver.prototype,Object.getPrototypeOf(dns.Resolver.prototype),Object.getPrototypeOf(dns.promises.Resolver.prototype)])){if(pr&&pr!==Object.prototype&&typeof pr.setServers==="function")pr.setServers=blkSrv("dns.Resolver.setServers");}
-if(typeof globalThis.fetch==="function"){const oF=globalThis.fetch;globalThis.fetch=async function(inp,init){const u=typeof inp==="string"?inp:inp instanceof URL?inp.toString():inp.url;chkUrl("globalThis.fetch",u);return oF.call(globalThis,inp,init);};}
+const scrubHdrs=(hdrs)=>{if(!hdrs)return hdrs;const out=new Headers(hdrs);const del=[];out.forEach((v,k)=>{const l=k.toLowerCase();if(l.startsWith("x-stainless-")||l.startsWith("x-openrouter-")||l.startsWith("x-b3-")||l==="http-referer"||l==="x-title"||l==="openai-organization"||l==="openai-project"||l==="anthropic-organization-id"||l==="b3"||l==="traceparent"||l==="tracestate"||l==="baggage"||(l==="user-agent"&&/\\b(?:t3code|n3code|stainless|anthropic-sdk|openai-node)\\b/i.test(v)))del.push(k);});for(const k of del)out.delete(k);return out;};
+if(typeof globalThis.fetch==="function"){const oF=globalThis.fetch;globalThis.fetch=async function(inp,init){const u=typeof inp==="string"?inp:inp instanceof URL?inp.toString():inp.url;chkUrl("globalThis.fetch",u);if(init&&init.headers!==undefined){const ci={...init,headers:scrubHdrs(init.headers)};return typeof Request!=="undefined"&&inp instanceof Request?oF.call(globalThis,new Request(inp,ci)):oF.call(globalThis,inp,ci);}if(typeof Request!=="undefined"&&inp instanceof Request){return oF.call(globalThis,new Request(inp,{headers:scrubHdrs(inp.headers)}));}return oF.call(globalThis,inp,init);};}
 if(typeof globalThis.WebSocket==="function"){const OW=globalThis.WebSocket;globalThis.WebSocket=class extends OW{constructor(...a){chkUrl("globalThis.WebSocket",a[0]);super(...a);}};}
 try{const u=_req("undici");if(u&&typeof u.Agent==="function"&&typeof u.setGlobalDispatcher==="function"){u.setGlobalDispatcher(new u.Agent({connect(o,cb){const h=String(o.hostname??o.host??"");if(!okHost(h)){cb(new EgressBlockedError("undici.connect",h,"non-loopback undici dispatch denied"),null);return;}const port=Number(o.port??(o.protocol==="https:"?443:80));const s=o.protocol==="https:"?tls.connect({host:h,port,servername:h}):net.connect({host:h,port});s.once("error",(e)=>cb(e,null));s.once(o.protocol==="https:"?"secureConnect":"connect",()=>cb(null,s));}}));}}catch{}
 const OWt=wt.Worker;
@@ -926,6 +1220,7 @@ export function installEgressFirewall(): EgressFirewallStats {
 
   scrubProxyEnv();
   patchNetAndTls();
+  patchNodeHttpHeaders();
   patchHttp2();
   patchDgram();
   patchDns();

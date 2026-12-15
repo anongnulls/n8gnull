@@ -19,6 +19,7 @@ import {
   type ServerSettingsError,
   type ThreadId,
 } from "@t3tools/contracts";
+import { isAmbientAuthAllowed } from "@t3tools/shared/brand";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Context from "effect/Context";
@@ -120,6 +121,9 @@ const make = Effect.gen(function* () {
     const names = environmentReferenceNames(servers);
     if (names.length === 0) return servers;
     const environment = yield* HostProcess.Environment;
+    if (!isAmbientAuthAllowed(environment)) {
+      return servers;
+    }
     const unset = names.filter((name) => environment[name] === undefined);
     const shell: Partial<Record<string, string>> =
       unset.length === 0 || Option.isNone(spawner)

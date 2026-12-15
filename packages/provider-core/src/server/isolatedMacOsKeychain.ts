@@ -14,7 +14,12 @@ const SECURITY_BINARY = "/usr/bin/security";
 const KEYCHAIN_CACHE_TTL_MS = 60_000;
 const KEYCHAIN_COMMAND_TIMEOUT_MS = 5_000;
 const PASS_HEX_PATTERN = /^[0-9a-f]{32,128}$/u;
-const CONTROL_CHAR_PATTERN = /[\r\n\0]/u;
+// Reject control characters, backslashes, and double quotes so `/usr/bin/security -i`
+// line tokenization can never mis-parse or corrupt keychain paths.
+const UNSAFE_PATH_CHAR_PATTERN = /[\r\n\0\\"]/u;
+// Security.framework unlock-keychain exit codes that warrant recreation (never wipe on transient errors):
+// 49 = errSecInvalidKeychain, 50 = errSecNoSuchKeychain, 51 = errSecAuthFailed.
+const AUTH_OR_CORRUPT_UNLOCK_EXIT_CODES = new Set([49, 50, 51]);
 const FORBIDDEN_ROOTS = ["/", "/System", "/Library", "/Users", "/private"];
 
 const configuredKeychains = new Map<string, number>();
@@ -228,8 +233,11 @@ function fchmodNoFollowSync(targetPath: string, mode: number, expectDirectory: b
   }
 }
 
-function escapeSecurityInteractiveArg(value: string): string {
-  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+function escapeSecurityInteractiveArg(value: string): string | null {
+  if (UNSAFE_PATH_CHAR_PATTERN.test(value)) {
+    return null;
+  }
+  return `"${value}"`;
 }
 
 function ensurePrivateDirectorySync(canonicalHome: string, dir: string): boolean {
@@ -339,6 +347,9 @@ function unlockAndConfigureKeychain(
   skipConfigure: boolean,
 ): KeychainOpOutcome {
   const quotedKeychain = escapeSecurityInteractiveArg(paths.keychainPath);
+  if (quotedKeychain === null) {
+    return "transient_error";
+  }
 
   if (createFirst) {
     const createResult = runSecurityCommand(
@@ -368,7 +379,9 @@ function unlockAndConfigureKeychain(
     return "transient_error";
   }
   if (unlockResult.status !== 0) {
-    return "auth_or_corrupt";
+    return unlockResult.status !== null && AUTH_OR_CORRUPT_UNLOCK_EXIT_CODES.has(unlockResult.status)
+      ? "auth_or_corrupt"
+      : "transient_error";
   }
 
   if (!skipConfigure) {
@@ -426,7 +439,7 @@ export function ensureIsolatedMacOsKeychainSync(
     return false;
   }
   const trimmedHome = homeDir?.trim();
-  if (!trimmedHome || CONTROL_CHAR_PATTERN.test(trimmedHome)) {
+  if (!trimmedHome || UNSAFE_PATH_CHAR_PATTERN.test(trimmedHome)) {
     return false;
   }
   if (isForbiddenTargetHome(trimmedHome) || hasUnsafeSymlinkAncestor(trimmedHome)) {
@@ -451,7 +464,7 @@ export function ensureIsolatedMacOsKeychainSync(
     return false;
   }
 
-  if (CONTROL_CHAR_PATTERN.test(canonicalHome) || isForbiddenTargetHome(canonicalHome)) {
+  if (UNSAFE_PATH_CHAR_PATTERN.test(canonicalHome) || isForbiddenTargetHome(canonicalHome)) {
     return false;
   }
 

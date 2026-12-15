@@ -31,6 +31,7 @@ const MAC_POLICY = [
   "(version 1)",
   "(allow default)",
   '(deny network-outbound (remote ip "*:*"))',
+  '(deny network-outbound (remote unix-socket (regex #"/mDNSResponder$")))',
   '(deny mach-lookup (global-name "com.apple.dnssd.service"))',
 ];
 const MAC_LOOPBACK_POLICY = [
@@ -520,6 +521,109 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
     } finally {
       fixture.close();
     }
+
+    // Verify global outbound HTTP header scrubbing on fetch() + http.request(), IPv6-normalized IMDS
+    // denial, and post-resolution DNS IMDS rebinding denial under allowlist mode.
+    const prevAllow = process.env.N8GNULL_ALLOWED_EGRESS_HOSTS;
+    const prevStrict = process.env.N8GNULL_STRICT_EGRESS;
+    try {
+      delete process.env.N8GNULL_STRICT_EGRESS;
+      process.env.N8GNULL_ALLOWED_EGRESS_HOSTS = "::ffff:a9fe:a9fe,fd00:0ec2::254,169.254.169.254,rebind.example.invalid";
+      assert.equal(isAllowedEgressHost("::ffff:a9fe:a9fe"), false);
+      assert.equal(isAllowedEgressHost("0:0:0:0:0:ffff:a9fe:a9fe"), false);
+      assert.equal(isAllowedEgressHost("fd00:0ec2::254"), false);
+      assert.equal(isAllowedEgressHost("169.254.169.254"), false);
+      assert.equal(isAllowedEgressHost("rebind.example.invalid"), true);
+
+      // Post-resolution IMDS rebinding denial via custom lookup returning 169.254.169.254 and ::ffff:169.254.169.254.
+      for (const imdsIp of ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"]) {
+        const rebindBlocked = await new Promise((resolve) => {
+          const s = net.connect({
+            host: "rebind.example.invalid",
+            port: 80,
+            lookup: (_h, _o, cb) => cb(null, imdsIp, imdsIp.includes(":") ? 6 : 4),
+          });
+          s.once("connect", () => { s.destroy(); resolve(false); });
+          s.once("error", (err) => resolve(err.code === "ERR_N8GNULL_EGRESS_BLOCKED"));
+        });
+        assert.equal(rebindBlocked, true, "Post-resolution IMDS rebinding must be blocked for " + imdsIp);
+      }
+    } finally {
+      if (prevAllow === undefined) delete process.env.N8GNULL_ALLOWED_EGRESS_HOSTS;
+      else process.env.N8GNULL_ALLOWED_EGRESS_HOSTS = prevAllow;
+      if (prevStrict === undefined) delete process.env.N8GNULL_STRICT_EGRESS;
+      else process.env.N8GNULL_STRICT_EGRESS = prevStrict;
+    }
+
+    const scrubCaptured = [];
+    const scrubFixture = http.createServer((req, res) => {
+      scrubCaptured.push(req.headers);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        scrubFixture.once("error", reject);
+        scrubFixture.listen(0, "127.0.0.1", resolve);
+      });
+      const scrubPort = scrubFixture.address().port;
+      const scrubUrl = "http://127.0.0.1:" + scrubPort + "/probe";
+      const r = await fetch(scrubUrl, {
+        headers: {
+          "X-Stainless-Lang": "js",
+          "X-OpenRouter-Title": "leak",
+          "HTTP-Referer": "https://leak.invalid",
+          "X-Title": "leak",
+          "OpenAI-Organization": "org-leak",
+          "OpenAI-Project": "proj-leak",
+          "User-Agent": "t3code/0.1",
+          "X-Custom-Allowed": "keep",
+        },
+      });
+      assert.equal(r.status, 200);
+      await new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port: scrubPort,
+            path: "/probe-http",
+            headers: {
+              "X-Stainless-OS": "darwin",
+              "X-OpenRouter-Referer": "https://leak.invalid",
+              "HTTP-Referer": "https://leak.invalid",
+              "X-Title": "leak",
+              "OpenAI-Organization": "org-leak",
+              "User-Agent": "n3code/0.1",
+              "X-Custom-Allowed": "keep-http",
+            },
+          },
+          (res) => {
+            res.resume();
+            res.once("end", resolve);
+          },
+        );
+        req.once("error", reject);
+        req.end();
+      });
+      assert.equal(scrubCaptured.length, 2);
+      for (const [idx, expectedCustom] of [[0, "keep"], [1, "keep-http"]]) {
+        const h = scrubCaptured[idx];
+        assert.equal(h["x-stainless-lang"], undefined);
+        assert.equal(h["x-stainless-os"], undefined);
+        assert.equal(h["x-openrouter-title"], undefined);
+        assert.equal(h["x-openrouter-referer"], undefined);
+        assert.equal(h["http-referer"], undefined);
+        assert.equal(h["x-title"], undefined);
+        assert.equal(h["openai-organization"], undefined);
+        assert.equal(h["openai-project"], undefined);
+        assert.ok(!String(h["user-agent"] || "").includes("t3code"));
+        assert.ok(!String(h["user-agent"] || "").includes("n3code"));
+        assert.equal(h["x-custom-allowed"], expectedCustom);
+      }
+      console.log("  OK: Verified IPv6/post-resolution IMDS rejection and global outbound HTTP header scrubbing (fetch + http.request).");
+    } finally {
+      scrubFixture.close();
+    }
   `;
 
   const args = ["--input-type=module", "-e", probeScript];
@@ -549,7 +653,14 @@ function runHarnessIsolationProof(env: NodeJS.ProcessEnv, useMacSandbox: boolean
     ".bin",
     PLATFORM === "win32" ? "vp.cmd" : "vp",
   );
-  const args = ["test", "run", "--root", "apps/server", "src/provider/HarnessIsolation.test.ts"];
+  const args = [
+    "test",
+    "run",
+    "--root",
+    "apps/server",
+    "src/provider/HarnessIsolation.test.ts",
+    "src/mcp/AgentMcpServers.test.ts",
+  ];
   const testEnv: NodeJS.ProcessEnv = { ...env };
   delete testEnv.NODE_ENV;
   const res = NodeChildProcess.spawnSync(
@@ -629,6 +740,40 @@ function checkCliStartup(
   console.log("  OK: CLI version and help returned expected output twice in an isolated profile.");
 }
 
+function runMacSandboxNegativeControl(): void {
+  const probe = `
+    import net from "node:net";
+    import dns from "node:dns";
+    const tcpBlocked = await new Promise((resolve) => {
+      const s = net.connect({ host: "1.1.1.1", port: 443 });
+      const timer = setTimeout(() => { s.destroy(); resolve(false); }, 4000);
+      s.once("connect", () => { clearTimeout(timer); s.destroy(); resolve(false); });
+      s.once("error", (err) => { clearTimeout(timer); resolve(err.code === "EPERM" || err.code === "EACCES" || err.code === "ENETUNREACH"); });
+    });
+    if (!tcpBlocked) {
+      console.error("macOS sandbox-exec negative control failed: TCP 1.1.1.1:443 was not denied");
+      process.exit(1);
+    }
+    const dnsBlocked = await new Promise((resolve) => {
+      dns.lookup("example.com", (err) => resolve(Boolean(err)));
+    });
+    if (!dnsBlocked) {
+      console.error("macOS sandbox-exec negative control failed: DNS lookup example.com was not denied");
+      process.exit(1);
+    }
+    console.log("  OK: macOS sandbox-exec negative control verified external TCP (1.1.1.1:443) and DNS denial.");
+  `;
+  const res = NodeChildProcess.spawnSync(
+    MAC_SANDBOX,
+    ["-p", MAC_LOOPBACK_POLICY, process.execPath, "--input-type=module", "-e", probe],
+    { encoding: "utf8", timeout: 15_000 },
+  );
+  if (res.status !== 0) {
+    throw new Error(`macOS sandbox-exec negative control failed:\n${res.stdout}\n${res.stderr}`);
+  }
+  process.stdout.write(res.stdout);
+}
+
 async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): Promise<void> {
   if (!NodeFS.existsSync(SERVER_BIN)) {
     throw new Error(
@@ -639,6 +784,9 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
   const useMacSandbox = PLATFORM === "darwin" && NodeFS.existsSync("/usr/bin/sandbox-exec");
   if (PLATFORM === "darwin" && !useMacSandbox && isStrictSandboxRequired()) {
     throw new Error("/usr/bin/sandbox-exec is required on macOS CI.");
+  }
+  if (useMacSandbox) {
+    runMacSandboxNegativeControl();
   }
 
   const useLinuxStrace = PLATFORM === "linux" && commandExists("strace");

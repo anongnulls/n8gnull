@@ -362,12 +362,9 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
       );
       const platform = yield* HostProcess.Platform;
       const childHome = childEnvironment.HOME?.trim();
-      if (
-        platform === "darwin" &&
-        childHome &&
-        childHome !== HostProcess.HomeDirectory.defaultValue()
-      ) {
+      if (platform === "darwin") {
         if (
+          !childHome ||
           !ensureIsolatedMacOsKeychainSync(childHome, {
             platform,
             forceUnlock: true,

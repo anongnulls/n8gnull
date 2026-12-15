@@ -4,6 +4,13 @@ import {
   AuthSessionId,
   AuthStandardClientScopes,
 } from "@t3tools/contracts";
+import {
+  buildIsolatedHarnessEnv,
+  ensureIsolatedMacOsKeychainSync,
+} from "@t3tools/provider-core/server/instanceEnvironment";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -276,7 +283,76 @@ const sessionCommand = Command.make("session").pipe(
   Command.withSubcommands([sessionIssueCommand, sessionListCommand, sessionRevokeCommand]),
 );
 
+class ClaudeLoginCliError extends Schema.TaggedError<ClaudeLoginCliError>()("ClaudeLoginCliError", {
+  detail: Schema.String,
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+const claudeLoginCommand = Command.make("claude-login", {
+  instanceId: Flag.String("instance-id").pipe(
+    Flag.withDescription("Optional Claude provider instance ID (defaults to default profile)."),
+    Flag.withDefault("claudeAgent"),
+  ),
+  binary: Flag.String("binary").pipe(
+    Flag.withDescription("Path or name of the Claude CLI executable."),
+    Flag.withDefault("claude"),
+  ),
+}).pipe(
+  Command.withDescription(
+    "Unlock the isolated macOS keychain (if applicable) and run `claude auth login` in the isolated profile.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const platform = yield* HostProcess.Platform;
+      const isDefault = flags.instanceId === "claudeAgent" || flags.instanceId === "claude";
+      const isolated = yield* buildIsolatedHarnessEnv({
+        driver: "claudeAgent",
+        instanceId: flags.instanceId,
+        isDefault,
+        preserveMacOsUser: true,
+      });
+      if (platform === "darwin") {
+        if (
+          !ensureIsolatedMacOsKeychainSync(isolated.paths.home, {
+            platform,
+            forceUnlock: true,
+            createHomeDir: true,
+          })
+        ) {
+          return yield* new ClaudeLoginCliError({
+            detail:
+              "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+          });
+        }
+      }
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const exitCode = yield* spawner
+        .spawn(
+          ChildProcess.make(flags.binary, ["auth", "login"], {
+            env: {
+              ...isolated.env,
+              CLAUDE_CONFIG_DIR: isolated.paths.root,
+            },
+            extendEnv: false,
+            stdin: "inherit",
+            stdout: "inherit",
+            stderr: "inherit",
+          }),
+        )
+        .pipe(Effect.flatMap((child) => child.exitCode));
+      if (exitCode !== 0) {
+        return yield* new ClaudeLoginCliError({
+          detail: `claude auth login exited with status ${String(exitCode)}`,
+        });
+      }
+    }),
+  ),
+);
+
 export const authCommand = Command.make("auth").pipe(
   Command.withDescription("Manage the local auth control plane for headless deployments."),
-  Command.withSubcommands([pairingCommand, sessionCommand]),
+  Command.withSubcommands([pairingCommand, sessionCommand, claudeLoginCommand]),
 );

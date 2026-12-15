@@ -127,3 +127,46 @@ it("carries WebSocket upgrades from the renderer and refuses foreign ones", asyn
   const refused = await upgrade("http://127.0.0.1:8080");
   assert.match(refused, /^HTTP\/1\.1 403/u);
 });
+
+it("refuses forged non-loopback Host headers and cross-site Sec-Fetch-Site on HTTP and WS", async () => {
+  const upstream = await startStrictUpstream();
+  const proxy = await startProxy(upstream.baseUrl);
+  const port = Number(new URL(proxy.httpBaseUrl).port);
+  const rawRequest = (payload: string) =>
+    new Promise<string>((resolve, reject) => {
+      const socket = NodeNet.connect(port, "127.0.0.1", () => socket.write(payload));
+      let received = "";
+      socket.on("data", (chunk) => {
+        received += chunk.toString();
+        if (received.includes("\r\n\r\n")) {
+          socket.destroy();
+          resolve(received);
+        }
+      });
+      socket.on("error", reject);
+    });
+
+  const before = upstream.seen.length;
+  // DNS rebinding: forged Host with no Origin header must be rejected instead of rewritten.
+  const rebindHttp = await rawRequest(
+    `GET /api/x HTTP/1.1\r\nHost: attacker.example:${port}\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(rebindHttp, /^HTTP\/1\.1 403/u);
+
+  const crossSiteHttp = await rawRequest(
+    `GET /api/x HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(crossSiteHttp, /^HTTP\/1\.1 403/u);
+
+  const rebindWs = await rawRequest(
+    `GET /ws HTTP/1.1\r\nHost: attacker.example:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+  );
+  assert.match(rebindWs, /^HTTP\/1\.1 403/u);
+
+  const crossSiteWs = await rawRequest(
+    `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
+  );
+  assert.match(crossSiteWs, /^HTTP\/1\.1 403/u);
+
+  assert.strictEqual(upstream.seen.length, before, "rejected requests must never reach upstream");
+});

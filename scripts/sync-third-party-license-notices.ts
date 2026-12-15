@@ -80,8 +80,13 @@ their own respective licenses:
   n8gnull.app/Contents/Helpers/ during local macOS packaging (libnode,
   libicu*, libabsl_*, libcrypto/libssl, libzstd; MIT / Unicode-3.0 /
   Apache-2.0 / BSD-3-Clause; see NODE_LICENSE.txt below).
-- pdfjs-dist standard fonts: Red Hat Liberation Sans (GPL-2.0 with Font
-  Exception; verbatim license shipped alongside the font files).
+- pdfjs-dist bundled assets: PDFium Foxit standard fonts (BSD-3-Clause;
+  GPL-2.0 LiberationSans fonts are strictly excluded) and WASM decoders
+  (jbig2.wasm BSD-3-Clause/Apache-2.0, openjpeg.wasm BSD-2-Clause,
+  qcms_bg.wasm MIT, quickjs-eval.wasm MIT/Apache-2.0; notices included below).
+- @pierre/diffs@1.7.0-beta.4 (Apache-2.0, modified): patched via
+  patches/@pierre__diffs@1.7.0-beta.4.patch with Apache-2.0 §4(b)
+  modification notices on all modified JS/TS files.
 - @anthropic-ai/claude-agent-sdk (unmodified, externalized in node_modules with
   Anthropic's verbatim LICENSE.md; Copyright (c) Anthropic PBC, All rights
   reserved, subject to Anthropic's Commercial / SDK Terms of Service).
@@ -89,7 +94,8 @@ their own respective licenses:
   that copy node_modules are strictly for personal local use and must NOT be
   redistributed.
 - Build-time devDependencies include lightningcss (MPL-2.0;
-  https://github.com/parcel-bundler/lightningcss) and @pierre/wat-tools
+  https://github.com/parcel-bundler/lightningcss), caniuse-lite (CC-BY-4.0;
+  https://github.com/browserslist/caniuse-lite), and @pierre/wat-tools
   (Apache-2.0; vendored under apps/web/deps/words).
 - Dual-licensed dependencies: dompurify is elected under Apache-2.0 (of
   MPL-2.0 OR Apache-2.0) and jszip is elected under MIT (of MIT OR
@@ -105,14 +111,24 @@ Copyright (c) 2026 Jason Kneen and n3code contributors
 Copyright (c) 2026 n8gnull contributors (fork modifications)
 Licensed under the MIT License. See LICENSE in the repository root.
 
-2. Retained Official Lab Agent SDKs (Local Agent Integration)
--------------------------------------------------------------
-- @anthropic-ai/claude-agent-sdk (Anthropic PBC — Proprietary / Commercial SDK
-  license terms; kept external & unmodified in node_modules)
-- @muse-code/sdk (Meta Platforms, Inc. — MIT)
-- OpenAI Codex CLI / MCP protocol adapters
-- Optional Cursor provider: @cursor/sdk is NOT bundled or redistributed; users
-  who opt in install @cursor/sdk locally under Cursor's Terms of Service.
+2. Retained Official Lab Agent SDKs & Provider Terms of Service Boundaries
+--------------------------------------------------------------------------
+n8gnull is independent and not affiliated with any model or agent provider.
+Use of any external provider CLI, subscription, or API key remains governed
+by that provider's own Terms of Service:
+- Anthropic Claude (@anthropic-ai/claude-agent-sdk — Proprietary / Commercial
+  SDK license terms; kept external & unmodified in node_modules; Claude Code
+  CLI governed by Anthropic Terms of Service)
+- OpenAI Codex (local Codex CLI / MCP protocol adapters; governed by OpenAI
+  Terms of Use)
+- Meta Muse (@muse-code/sdk — MIT; service governed by Meta terms)
+- Google Antigravity / Gemini (optional local CLI integration; governed by
+  Google Terms of Service)
+- Cursor (optional provider: @cursor/sdk is NOT bundled or redistributed;
+  users who opt in install @cursor/sdk locally under Cursor's Terms of Service)
+- Additional optional local CLI/ACP providers (xAI Grok, Kiro, Pi, OpenCode,
+  Kimi, Qwen, MiniMax): invoked strictly from user-installed local binaries
+  under each provider's respective terms.
 
 3. WebAssembly source and build provenance
 ---------------------------------------

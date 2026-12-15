@@ -242,17 +242,20 @@ export const makeAcpRegistryAuth = Effect.fn("makeAcpRegistryAuth")(function* (o
     const output = yield* Queue.sliding<string>(64);
     const terminalEnv = { ...options.environment, ...resolved.spawn.env, ...method.env };
     const platform = yield* HostProcess.Platform;
-    if (
-      platform === "darwin" &&
-      terminalEnv.HOME?.trim() &&
-      terminalEnv.USER?.trim() &&
-      terminalEnv.CLAUDE_CONFIG_DIR?.trim()
-    ) {
-      ensureIsolatedMacOsKeychainSync(terminalEnv.HOME, {
-        platform,
-        forceUnlock: true,
-        createHomeDir: true,
-      });
+    if (platform === "darwin" && terminalEnv.CLAUDE_CONFIG_DIR?.trim()) {
+      if (
+        !terminalEnv.HOME?.trim() ||
+        !ensureIsolatedMacOsKeychainSync(terminalEnv.HOME, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        })
+      ) {
+        return yield* failure(
+          "start",
+          "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+        );
+      }
     }
     const process = yield* pty.value
       .spawn({

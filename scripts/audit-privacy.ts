@@ -57,6 +57,7 @@ const FALSE_CLAIMS_AND_STORE_PATTERNS: ReadonlyArray<PatternSpec> = [
   { pattern: /\bplay\.google\.com\b/i, label: "Upstream Google Play Store URL" },
 ];
 
+const MACOS_RAW_TMP_PATTERN = new RegExp(`/${"private"}/${"tmp"}\\b`);
 const PERSONAL_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
   { pattern: /\/Users\/[A-Za-z0-9._-]+\//, label: "macOS absolute user path (/Users/...)" },
   {
@@ -67,6 +68,7 @@ const PERSONAL_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
     pattern: /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\/,
     label: "Windows absolute user path (C:\\Users\\...)",
   },
+  { pattern: MACOS_RAW_TMP_PATTERN, label: "macOS raw system tmp path literal" },
 ];
 
 const BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
@@ -87,7 +89,7 @@ const USER_FACING_BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
   },
   {
     pattern:
-      /["'`][^"'`\n]*(?:T3's browser|\bthe T3 server\b|This environment's T3 server|T3 server is running as root|not a signalable T3 backend|owns this T3 home|for this T3 home|\bthe T3 home is free|inside a T3 thread|running in a T3 thread|a T3 thread for|imported T3 thread|T3 cannot hold)/,
+      /["'`][^"'`\n]*(?:T3's browser|T3's pull request watch|\bthe T3 server\b|This environment's T3 server|T3 server is running as root|not a signalable T3 backend|owns this T3 home|for this T3 home|separate T3 home|share this T3 home|\bthe T3 home is free|Restart T3|T3 wakes you|for a T3 tool|inside a T3 thread|running in a T3 thread|a T3 thread|T3 threads|T3 thread metadata|imported T3 thread|T3 cannot hold)/,
     label: "Upstream product name in user-facing message",
   },
   {
@@ -96,10 +98,49 @@ const USER_FACING_BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
     label: "Upstream CLI command name in user-facing message",
   },
   {
-    pattern: /["'`][^"'`\n]*(?:\.t3code\b|\/t3code\/|t3code-backend-recovery|t3code-certificate-approvals\.json|t3code-cookie-import-|t3code-app-|\/tmp\/t3code-)[^"'`\n]*["'`]|(?:NodePath|path)\.join\([^)\n]*["'`]t3code["'`]/,
-    label: "Upstream dotdir or host path leak (t3code)",
+    pattern: /["'`][^"'`\n]*(?:\.t3code\b|\/t3code\/|t3code\/moved|t3code\/pr-|t3code-pr-|t3code-peer\b|t3code-peer-link\b|t3_session\b|t3code-backend-recovery|t3code-certificate-approvals\.json|t3code-cookie-import-|t3code-app-|\/tmp\/t3code-)[^"'`\n]*["'`]|(?:NodePath|path)\.join\([^)\n]*["'`]t3code["'`]/,
+    label: "Upstream dotdir, branch, wire identifier, or cookie leak (t3code/t3_session)",
   },
 ];
+
+const CANONICAL_MIT_PERMISSION_BLOCK = [
+  "Permission is hereby granted, free of charge, to any person obtaining a copy",
+  'of this software and associated documentation files (the "Software"), to deal',
+  "in the Software without restriction, including without limitation the rights",
+  "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+  "copies of the Software, and to permit persons to whom the Software is",
+  "furnished to do so, subject to the following conditions:",
+  "",
+  "The above copyright notice and this permission notice shall be included in all",
+  "copies or substantial portions of the Software.",
+  "",
+  'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+  "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+  "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+  "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+  "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+  "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+  "SOFTWARE.",
+].join("\n");
+
+const PROVENANCE_AND_LEAK_PATTERNS: ReadonlyArray<PatternSpec> = [
+  { pattern: /sourceMappingURL=data:/i, label: "Inline base64 sourcemap in tracked source" },
+  { pattern: /anthropic\.slack\.com/i, label: "Internal corporate Slack reference" },
+  { pattern: /\.slack\.com\/archives\//i, label: "Internal Slack archive URL" },
+  { pattern: /\bCLAUDE_CODE_DISABLE_MOUSE\b/, label: "Leaked internal marker" },
+  { pattern: /\bCLAUDE_CODE_ACCESSIBILITY\b/, label: "Leaked internal marker" },
+  { pattern: /\bGitHubCopilotChat\//, label: "Spoofed third-party OAuth/client header" },
+  {
+    pattern: /\b681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j\b|\b1071006060591-tmhssin2h21lcre235vtolojh4g403ep\b/,
+    label: "Upstream registered Google OAuth client ID",
+  },
+];
+
+const TIER3_DISALLOWED_LICENSE_RE =
+  /\b(?:A?GPL|SSPL|BSL|BUSL|FSL|PolyForm|Elastic-2\.0|Commons-Clause|UNLICENSED)\b|CC-BY-NC/i;
+const TIER3_DISALLOWED_PACKAGE_RE = /^(?:gsap|nvidia-|cudart-)/i;
+const PERMISSIVE_SPDX_TOKEN_RE =
+  /^(?:MIT|MIT-0|Apache-2\.0|BSD-[123]-Clause|ISC|Zlib|0BSD|Unlicense|CC0-1\.0|BlueOak-1\.0\.0|Unicode-3\.0|Python-2\.0|PSF-2\.0|BSL-1\.0|NCSA|Artistic-2\.0|HPND|WTFPL|PostgreSQL|bzip2-1\.0\.6|libpng-2\.0)$/i;
 
 const PINNED_WASM_BLOBS: ReadonlyArray<{
   readonly path: string;
@@ -126,6 +167,17 @@ const { strip, files, stubs } = inspectRepository() as {
     bannedDomains: string[];
     devOnlyLockfileAllowlist: string[];
     explicitNetworkActions: Action[];
+    allowedVendorDirs?: string[];
+    allowedOAuthClientIds?: string[];
+    allowedWeakCopyleft?: Array<{ package: string; license: string; scope?: string; reason?: string }>;
+    allowedSourceOnlyExternalDeps?: Array<{
+      package: string;
+      license: string;
+      reason: string;
+      externalizedIn: string[];
+      strippedOptionalDeps?: string[];
+      noticeRef: string;
+    }>;
     pinnedBinaryDigests?: Record<string, string>;
     requiredDistNotices?: string[];
   };
@@ -149,8 +201,17 @@ function checkDependencies(): void {
   const projects = new Set([".", "apps/server", "apps/web", "apps/desktop", "packages/shared", "scripts"]);
   const manifests = files.filter((file) => NodePath.basename(file) === "package.json");
   for (const file of manifests) {
-    if (/^(?:packages|apps)\/[^/]+\/package\.json$/.test(file)) projects.add(NodePath.dirname(file));
     const pkg = JSON.parse(textFile(file));
+    if (/^(?:packages|apps)\/[^/]+\/package\.json$/.test(file)) {
+      projects.add(NodePath.dirname(file));
+      if (pkg.private !== true) {
+        findings.push({
+          rule: "public-workspace-package",
+          file,
+          detail: 'Workspace package.json must set "private": true',
+        });
+      }
+    }
     for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
       if (!(section in pkg)) continue;
       const map = pkg[section];
@@ -204,6 +265,19 @@ function auditSources(): void {
     scanned++;
     if (controls.test(source) && controls.test(source.replace(flags, ""))) {
       findings.push({ rule: "trojan-source-unicode", file, detail: "Unexpected Unicode control" });
+    }
+    if (!metadata.has(file)) {
+      for (const { pattern, label } of PROVENANCE_AND_LEAK_PATTERNS) {
+        const leakMatch = pattern.exec(source);
+        if (leakMatch) {
+          const line = source.slice(0, leakMatch.index).split("\n").length;
+          findings.push({ rule: "provenance-leak", file, line, detail: label });
+        }
+      }
+      if (MACOS_RAW_TMP_PATTERN.test(source)) {
+        const line = source.split("\n").findIndex((v) => MACOS_RAW_TMP_PATTERN.test(v)) + 1;
+        findings.push({ rule: "personal-path", file, line, detail: "macOS raw system tmp path literal" });
+      }
     }
     // Fixtures describe remote traffic and simulated developer environments.
     if (fixture.test(file) || file === "apps/server/scripts/acp-mock-agent.ts") continue;
@@ -314,6 +388,14 @@ function auditCompiledDist(): void {
     for (const entry of NodeFS.readdirSync(full, { recursive: true, withFileTypes: true })) {
       if (!entry.isFile()) continue;
       const file = NodePath.relative(REPO_ROOT, NodePath.join(entry.parentPath, entry.name));
+      const baseName = NodePath.basename(file);
+      if (/^LiberationSans-.*\.ttf$/i.test(baseName) || /^LICENSE_LIBERATION\b/i.test(baseName)) {
+        findings.push({
+          rule: "gpl-font-in-dist",
+          file,
+          detail: "Strong-copyleft GPL-2.0 LiberationSans font or license bundled into build output",
+        });
+      }
       const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
       const text = bytes.toString("latin1");
       checkDistText(file, text, /\/server\/(?:dist\/)?[^/]+\.mjs(?:\.map)?$/.test(file));
@@ -322,6 +404,41 @@ function auditCompiledDist(): void {
     console.log("Inspected " + count + " files in " + root);
   }
 
+  // Verify every registered dist notice exists and is non-empty when dist outputs are present.
+  if (!ALLOW_MISSING_DIST) {
+    for (const noticePath of strip.requiredDistNotices ?? []) {
+      const stat = NodeFS.statSync(NodePath.join(REPO_ROOT, noticePath), { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size === 0) {
+        findings.push({
+          rule: "missing-dist-notice",
+          file: noticePath,
+          detail: "Required build-output legal notice is missing or empty",
+        });
+      }
+    }
+  }
+  const appPlist = NodePath.join(REPO_ROOT, "release/n8gnull.app/Contents/Info.plist");
+  if (NodeFS.existsSync(appPlist)) {
+    const plistText = NodeFS.readFileSync(appPlist, "utf8");
+    if (!/<key>NSHumanReadableCopyright<\/key>\s*<string>[^<]+<\/string>/.test(plistText)) {
+      findings.push({
+        rule: "app-copyright-missing",
+        file: "release/n8gnull.app/Contents/Info.plist",
+        detail: "macOS .app Info.plist must set a non-empty NSHumanReadableCopyright",
+      });
+    }
+    for (const appNotice of ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
+      const rel = `release/n8gnull.app/Contents/Resources/${appNotice}`;
+      const stat = NodeFS.statSync(NodePath.join(REPO_ROOT, rel), { throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.size === 0) {
+        findings.push({
+          rule: "app-notice-missing",
+          file: rel,
+          detail: `macOS .app bundle must include non-empty ${appNotice} in Contents/Resources/`,
+        });
+      }
+    }
+  }
 }
 
 function auditVendoredWasmIntegrity(): void {
@@ -409,9 +526,295 @@ function auditDefaultColors(): void {
       }
     }
   }
+
+  // Verify default monochrome CSS neutralizes viewer highlights, PR badges, blur overlays, and chrome icons.
+  const requiredCssRules: ReadonlyArray<{ readonly pattern: RegExp; readonly detail: string }> = [
+    {
+      pattern: /\[class\*="backdrop-blur"\][\s\S]*?backdrop-filter:\s*none\s*!important/,
+      detail: "n8gnull-theme.css must disable backdrop-blur filters in default monochrome mode",
+    },
+    {
+      pattern: /\[data-pdf-text-layer\]\s+\.pdf-find-match[\s\S]*?background:\s*rgba\(128,\s*128,\s*128,/,
+      detail: "n8gnull-theme.css must neutralize PDF find-match highlight color in default monochrome mode",
+    },
+    {
+      pattern: /\[data-pdf-text-layer\]\s+::selection[\s\S]*?background:\s*rgba\(128,\s*128,\s*128,/,
+      detail: "n8gnull-theme.css must neutralize PDF selection highlight color in default monochrome mode",
+    },
+    {
+      pattern: /\[data-pr-label\][\s\S]*?--label:\s*var\(--gnull-fg-muted\)\s*!important/,
+      detail: "n8gnull-theme.css must neutralize chromatic --label PR badges in default monochrome mode",
+    },
+    {
+      pattern: /\[data-chrome-icon\][\s\S]*?filter:\s*grayscale\(1\)\s*!important/,
+      detail: "n8gnull-theme.css must grayscale [data-chrome-icon] in default monochrome mode",
+    },
+    {
+      pattern: /\[data-provider-accent-color\][\s\S]*?filter:\s*grayscale\(1\)\s*!important/,
+      detail: "n8gnull-theme.css must grayscale [data-provider-accent-color] in default monochrome mode",
+    },
+  ];
+  for (const { pattern, detail } of requiredCssRules) {
+    if (!pattern.test(css)) {
+      findings.push({ rule: "monochrome-css-guard", file: "apps/web/src/n8gnull-theme.css", detail });
+    }
+  }
+  const requiredComponentMarkers: ReadonlyArray<{
+    readonly file: string;
+    readonly marker: string;
+    readonly detail: string;
+  }> = [
+    {
+      file: "apps/web/src/components/ProjectFavicon.tsx",
+      marker: "data-project-favicon",
+      detail: "ProjectFavicon must mark emoji and favicon chrome with data-project-favicon",
+    },
+    {
+      file: "apps/web/src/components/settings/ProjectIconPickerDialog.tsx",
+      marker: "data-project-icon-color",
+      detail: "ProjectIconPickerDialog must mark icon colors with data-project-icon-color",
+    },
+    {
+      file: "apps/web/src/components/settings/ProjectFaviconThumbnail.tsx",
+      marker: "data-project-favicon",
+      detail: "ProjectFaviconThumbnail must mark favicon thumbnails with data-project-favicon",
+    },
+    {
+      file: "apps/web/src/components/chat/TimelineToolActivityIcon.tsx",
+      marker: "data-tool-activity-icon",
+      detail: "TimelineToolActivityIcon must mark tool icon images with data-tool-activity-icon",
+    },
+    {
+      file: "apps/web/src/components/chat/SnapShotAttachmentDetails.tsx",
+      marker: "data-app-chrome-icon",
+      detail: "SnapShotAttachmentDetails must mark app icon images with data-app-chrome-icon",
+    },
+    {
+      file: "apps/web/src/components/settings/ProviderAccentColorPicker.tsx",
+      marker: "data-provider-accent-color",
+      detail: "ProviderAccentColorPicker must mark accent swatches with data-provider-accent-color",
+    },
+    {
+      file: "apps/web/src/components/pullRequest/pullRequestPresentation.tsx",
+      marker: "data-pr-label",
+      detail: "pullRequestPresentation must mark PR label chips with data-pr-label",
+    },
+  ];
+  for (const { file, marker, detail } of requiredComponentMarkers) {
+    if (!textFile(file).includes(marker)) {
+      findings.push({ rule: "monochrome-chrome-marker", file, detail });
+    }
+  }
+}
+
+function auditLicenseAndProvenance(): void {
+  // 1. Canonical SPDX MIT root LICENSE body check (no custom OAuth/trademark clauses appended).
+  const rootLicense = textFile("LICENSE").replace(/\r\n/g, "\n").trim();
+  const blockIdx = rootLicense.indexOf(CANONICAL_MIT_PERMISSION_BLOCK);
+  if (blockIdx === -1 || rootLicense.slice(blockIdx) !== CANONICAL_MIT_PERMISSION_BLOCK) {
+    findings.push({
+      rule: "canonical-mit-license",
+      file: "LICENSE",
+      detail: "Root LICENSE must match canonical SPDX MIT body verbatim with no trailing clauses",
+    });
+  }
+  for (const noticeFile of ["NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
+    const stat = NodeFS.statSync(NodePath.join(REPO_ROOT, noticeFile), { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size === 0) {
+      findings.push({
+        rule: "missing-legal-notice",
+        file: noticeFile,
+        detail: `Required root legal notice file ${noticeFile} is missing or empty`,
+      });
+    }
+  }
+  // 2. Every allowedVendorDirs directory must contain a non-empty LICENSE* file.
+  for (const vendorDir of strip.allowedVendorDirs ?? []) {
+    const fullDir = NodePath.join(REPO_ROOT, vendorDir);
+    if (!NodeFS.existsSync(fullDir)) {
+      findings.push({
+        rule: "vendor-dir-missing",
+        file: vendorDir,
+        detail: "Registered allowedVendorDirs directory is missing",
+      });
+      continue;
+    }
+    const entries = NodeFS.readdirSync(fullDir);
+    const hasLicense = entries.some((name) => /^LICENSE(?:[._-].*)?$/i.test(name));
+    if (!hasLicense) {
+      findings.push({
+        rule: "vendor-license-missing",
+        file: vendorDir,
+        detail: "Vendored directory must include a LICENSE* file",
+      });
+    }
+  }
+  // 3. Every checked-in font (.woff*, .ttf, .otf) must have an adjacent OFL/LICENSE notice file.
+  for (const file of files) {
+    if (!/\.(?:woff2?|ttf|otf)$/i.test(file)) continue;
+    const dir = NodePath.join(REPO_ROOT, NodePath.dirname(file));
+    const siblings = NodeFS.readdirSync(dir);
+    if (!siblings.some((name) => /(?:^|[-.])(?:OFL|LICENSE)(?:[-.]|$)/i.test(name))) {
+      findings.push({
+        rule: "font-license-missing",
+        file,
+        detail: "Checked-in font must ship an adjacent OFL/LICENSE notice file",
+      });
+    }
+  }
+
+  // 4. Validate allowedOAuthClientIds and allowedSourceOnlyExternalDeps invariants.
+  if (
+    strip.allowedOAuthClientIds !== undefined &&
+    (!Array.isArray(strip.allowedOAuthClientIds) ||
+      strip.allowedOAuthClientIds.some((id) => typeof id !== "string" || id.trim().length === 0))
+  ) {
+    findings.push({
+      rule: "oauth-allowlist-invalid",
+      file: "strip-manifest.json",
+      detail: "allowedOAuthClientIds must be an array of non-empty strings",
+    });
+  }
+
+  const patchFiles = files.filter((f) => f.startsWith("patches/"));
+  const allowedSourceOnlyNames = new Set<string>();
+  for (const entry of strip.allowedSourceOnlyExternalDeps ?? []) {
+    const pkgName = entry.package?.trim() ?? "";
+    if (!pkgName || pkgName.includes("*")) {
+      findings.push({
+        rule: "source-only-dep-invalid",
+        file: "strip-manifest.json",
+        detail: `allowedSourceOnlyExternalDeps entry must declare an exact non-wildcard package name`,
+      });
+      continue;
+    }
+    allowedSourceOnlyNames.add(pkgName);
+    if (TIER3_DISALLOWED_PACKAGE_RE.test(pkgName) || TIER3_DISALLOWED_LICENSE_RE.test(entry.license ?? "")) {
+      findings.push({
+        rule: "source-only-dep-forbidden",
+        file: "strip-manifest.json",
+        detail: `Disallowed package or Tier-3 license in allowedSourceOnlyExternalDeps: ${pkgName}`,
+      });
+    }
+    if (!Array.isArray(entry.externalizedIn) || entry.externalizedIn.length === 0) {
+      findings.push({
+        rule: "source-only-dep-externalized",
+        file: "strip-manifest.json",
+        detail: `${pkgName} must declare non-empty externalizedIn build config paths`,
+      });
+    } else {
+      for (const cfgPath of entry.externalizedIn) {
+        if (!NodeFS.existsSync(NodePath.join(REPO_ROOT, cfgPath))) {
+          findings.push({
+            rule: "source-only-dep-externalized",
+            file: cfgPath,
+            detail: `externalizedIn path for ${pkgName} does not exist`,
+          });
+        }
+      }
+    }
+    const noticePath = entry.noticeRef?.trim() ?? "";
+    if (!noticePath || !NodeFS.existsSync(NodePath.join(REPO_ROOT, noticePath)) || !textFile(noticePath).includes(pkgName)) {
+      findings.push({
+        rule: "source-only-dep-notice",
+        file: noticePath || "strip-manifest.json",
+        detail: `noticeRef for ${pkgName} must exist and name the package`,
+      });
+    }
+    const patchSlug = pkgName.replaceAll("/", "__");
+    for (const patchFile of patchFiles) {
+      if (patchFile.includes(patchSlug)) {
+        findings.push({
+          rule: "source-only-dep-patched",
+          file: patchFile,
+          detail: `allowedSourceOnlyExternalDeps package ${pkgName} must remain unmodified (no patches/)`,
+        });
+      }
+    }
+  }
+
+  // 5. Static Tier-3 SPDX license scan across installed node_modules referenced by pnpm-lock.yaml.
+  const pnpmStoreDir = NodePath.join(REPO_ROOT, "node_modules/.pnpm");
+  if (NodeFS.existsSync(pnpmStoreDir)) {
+    const allowedWeakNames = new Set((strip.allowedWeakCopyleft ?? []).map((item) => item.package));
+    const isDevAllowlisted = (pkgName: string): boolean =>
+      strip.devOnlyLockfileAllowlist.some((pattern) =>
+        pattern.endsWith("*") ? pkgName.startsWith(pattern.slice(0, -1)) : pkgName === pattern,
+      );
+    const hasPermissiveOrAlternative = (expr: string): boolean => {
+      if (!/\bOR\b/i.test(expr)) return false;
+      const parts = expr
+        .replace(/[()]/g, " ")
+        .split(/\bOR\b/i)
+        .map((part) => part.trim())
+        .filter(Boolean);
+      return parts.some((part) => PERMISSIVE_SPDX_TOKEN_RE.test(part));
+    };
+    const seen = new Set<string>();
+    for (const storeEntry of NodeFS.readdirSync(pnpmStoreDir, { withFileTypes: true })) {
+      if (!storeEntry.isDirectory() || storeEntry.name === "node_modules") continue;
+      const innerNodeModules = NodePath.join(pnpmStoreDir, storeEntry.name, "node_modules");
+      if (!NodeFS.existsSync(innerNodeModules)) continue;
+      const scanPkgDir = (pkgDir: string, pkgName: string) => {
+        const key = `${storeEntry.name}/${pkgName}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const manifestPath = NodePath.join(pkgDir, "package.json");
+        if (!NodeFS.existsSync(manifestPath)) return;
+        let pkgJson: { license?: unknown; licenses?: unknown };
+        try {
+          pkgJson = JSON.parse(NodeFS.readFileSync(manifestPath, "utf8")) as {
+            license?: unknown;
+            licenses?: unknown;
+          };
+        } catch {
+          return;
+        }
+        const rawLicense =
+          typeof pkgJson.license === "string"
+            ? pkgJson.license
+            : pkgJson.license && typeof pkgJson.license === "object" && "type" in pkgJson.license
+              ? String((pkgJson.license as { type?: unknown }).type ?? "")
+              : "";
+        if (!rawLicense) return;
+        if (allowedSourceOnlyNames.has(pkgName) || allowedWeakNames.has(pkgName) || isDevAllowlisted(pkgName)) {
+          return;
+        }
+        if (TIER3_DISALLOWED_PACKAGE_RE.test(pkgName)) {
+          findings.push({
+            rule: "tier3-dependency-license",
+            file: "pnpm-lock.yaml",
+            detail: `Disallowed proprietary package resolved in lockfile: ${pkgName}`,
+          });
+          return;
+        }
+        if (TIER3_DISALLOWED_LICENSE_RE.test(rawLicense) && !hasPermissiveOrAlternative(rawLicense)) {
+          findings.push({
+            rule: "tier3-dependency-license",
+            file: "pnpm-lock.yaml",
+            detail: `Disallowed Tier-3 license "${rawLicense}" on resolved package ${pkgName}`,
+          });
+        }
+      };
+      for (const child of NodeFS.readdirSync(innerNodeModules, { withFileTypes: true })) {
+        if (!child.isDirectory() && !child.isSymbolicLink()) continue;
+        if (child.name.startsWith("@")) {
+          const scopeDir = NodePath.join(innerNodeModules, child.name);
+          if (!NodeFS.existsSync(scopeDir)) continue;
+          for (const scoped of NodeFS.readdirSync(scopeDir, { withFileTypes: true })) {
+            if (!scoped.isDirectory() && !scoped.isSymbolicLink()) continue;
+            scanPkgDir(NodePath.join(scopeDir, scoped.name), `${child.name}/${scoped.name}`);
+          }
+        } else {
+          scanPkgDir(NodePath.join(innerNodeModules, child.name), child.name);
+        }
+      }
+    }
+  }
 }
 
 checkDependencies();
+auditLicenseAndProvenance();
 auditSources();
 auditDefaultColors();
 NodeChildProcess.execFileSync(process.execPath, [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")], { stdio: "inherit" });

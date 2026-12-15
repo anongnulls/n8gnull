@@ -77,6 +77,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
+import { isAmbientAuthAllowed, isAmbientAuthEnvKey } from "@t3tools/shared/brand";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import {
@@ -1928,16 +1929,21 @@ function toSessionKey(threadId: string, terminalId: string): string {
   return `${threadId}\u0000${terminalId}`;
 }
 
-function shouldExcludeTerminalEnvKey(key: string): boolean {
+function shouldExcludeTerminalEnvKey(key: string, allowAmbientAuth: boolean): boolean {
   const normalizedKey = key.toUpperCase();
   if (
     normalizedKey.startsWith("T3CODE_") ||
+    normalizedKey.startsWith("N3CODE_") ||
+    normalizedKey.startsWith("N3_") ||
     normalizedKey.startsWith("N8GNULL_") ||
     normalizedKey.startsWith("OTEL_")
   ) {
     return true;
   }
   if (normalizedKey.startsWith("VITE_")) {
+    return true;
+  }
+  if (!allowAmbientAuth && isAmbientAuthEnvKey(normalizedKey)) {
     return true;
   }
   return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
@@ -1963,11 +1969,12 @@ function createTerminalSpawnEnv(
   threadId: string,
 ): NodeJS.ProcessEnv {
   const envName = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
+  const allowAmbientAuth = isAmbientAuthAllowed(baseEnv);
   const unset = new Set(runtimeUnsetEnv.map(envName));
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (shouldExcludeTerminalEnvKey(key)) continue;
+    if (shouldExcludeTerminalEnvKey(key, allowAmbientAuth)) continue;
     if (unset.has(envName(key))) continue;
     if (platform === "win32") {
       const normalizedKey = key.toUpperCase();
@@ -2118,28 +2125,48 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
       );
     }
     const platform = yield* HostProcess.Platform;
-    if (platform === "darwin") {
-      const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
-      const baseDir =
-        Option.getOrUndefined(serverConfig)?.baseDir ??
-        resolveDefaultN8gnullBaseDir(
-          yield* HostProcess.HomeDirectory,
-          yield* HostProcess.Environment,
-        );
-      const isDefault = providerInstanceId === "claudeAgent" || providerInstanceId === "claude";
-      const isolatedPaths = resolveIsolatedProviderPaths(
-        baseDir,
-        "claudeAgent",
-        providerInstanceId,
-        isDefault,
+    const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const baseDir =
+      Option.getOrUndefined(serverConfig)?.baseDir ??
+      resolveDefaultN8gnullBaseDir(
+        yield* HostProcess.HomeDirectory,
+        yield* HostProcess.Environment,
       );
-      yield* ensureIsolatedProviderDirectories(isolatedPaths);
-      const keychainHome = resolved.HOME?.trim() || isolatedPaths.home;
-      ensureIsolatedMacOsKeychainSync(keychainHome, {
-        platform,
-        forceUnlock: true,
-        createHomeDir: true,
-      });
+    const isDefault = providerInstanceId === "claudeAgent" || providerInstanceId === "claude";
+    const isolatedPaths = resolveIsolatedProviderPaths(
+      baseDir,
+      "claudeAgent",
+      providerInstanceId,
+      isDefault,
+    );
+    yield* ensureIsolatedProviderDirectories(isolatedPaths);
+    const keychainHome = resolved.HOME?.trim() || isolatedPaths.home;
+    // Propagate the isolated synthetic HOME and XDG directories into the sign-in terminal
+    // so `claude auth login` never falls back to the real host HOME or macOS Login Keychain.
+    resolved = {
+      ...resolved,
+      HOME: keychainHome,
+      USERPROFILE: keychainHome,
+      XDG_CONFIG_HOME: resolved.XDG_CONFIG_HOME?.trim() || isolatedPaths.xdgConfig,
+      XDG_DATA_HOME: resolved.XDG_DATA_HOME?.trim() || isolatedPaths.xdgData,
+      XDG_STATE_HOME: resolved.XDG_STATE_HOME?.trim() || isolatedPaths.xdgState,
+      XDG_CACHE_HOME: resolved.XDG_CACHE_HOME?.trim() || isolatedPaths.xdgCache,
+    };
+    if (platform === "darwin") {
+      if (
+        !ensureIsolatedMacOsKeychainSync(keychainHome, {
+          platform,
+          forceUnlock: true,
+          createHomeDir: true,
+        })
+      ) {
+        return yield* new TerminalProviderEnvironmentError({
+          providerInstanceId,
+          cause: new Error(
+            "Failed to initialize and unlock the isolated macOS keychain for Claude Code.",
+          ),
+        });
+      }
     }
   }
   if (vendorCli) {

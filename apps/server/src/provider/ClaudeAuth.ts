@@ -132,12 +132,9 @@ export const makeClaudeAuth = Effect.fn("ClaudeAuth.make")(function* (options: {
     cwd: string,
   ) {
     const isolatedHome = env.HOME?.trim();
-    if (
-      platform === "darwin" &&
-      isolatedHome &&
-      isolatedHome !== HostProcess.HomeDirectory.defaultValue()
-    ) {
+    if (platform === "darwin") {
       if (
+        !isolatedHome ||
         !ensureIsolatedMacOsKeychainSync(isolatedHome, {
           platform,
           forceUnlock: true,

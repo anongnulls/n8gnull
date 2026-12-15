@@ -1,5 +1,12 @@
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { isAmbientAuthAllowed } from "@t3tools/shared/brand";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import {
+  ensureIsolatedMcpServerDirectories,
+  isolatedMcpServerEnvVars,
+  resolveDefaultN8gnullBaseDir,
+  resolveIsolatedMcpServerPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -70,6 +77,7 @@ import {
   expandEnvironmentReferences,
 } from "../mcp/mcpEnvironmentReferences.ts";
 import { readLoginShellVariables } from "../os-jank.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -503,31 +511,76 @@ export const layerWithOptions = (
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
+      const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
       const withEnvironmentReferences = Effect.fn(
         "ProviderSessionManagerV2.withEnvironmentReferences",
       )(function* (threadId: ThreadId, tools: McpProviderSessionTools) {
-        const names = environmentReferenceNames(tools.servers);
-        if (names.length === 0) return tools;
         const environment = yield* HostProcess.Environment;
-        // Read each time, so a token rotated in the shell profile reaches the next session.
-        const unset = names.filter((name) => environment[name] === undefined);
-        const shell: Partial<Record<string, string>> =
-          unset.length === 0 || Option.isNone(spawner)
-            ? {}
-            : yield* readLoginShellVariables(unset).pipe(
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+        const home = yield* HostProcess.HomeDirectory;
+        const baseDir =
+          Option.getOrUndefined(serverConfigOption)?.baseDir ??
+          resolveDefaultN8gnullBaseDir(home, environment);
+        let servers = tools.servers;
+        const names = environmentReferenceNames(servers);
+        if (names.length > 0) {
+          // Only read ambient host env vars or login shell profile variables when
+          // N8GNULL_ALLOW_AMBIENT_AUTH is explicitly opted in.
+          if (isAmbientAuthAllowed(environment)) {
+            const unset = names.filter((name) => environment[name] === undefined);
+            const shell: Partial<Record<string, string>> =
+              unset.length === 0 || Option.isNone(spawner)
+                ? {}
+                : yield* readLoginShellVariables(unset).pipe(
+                    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+                  );
+            const expanded = expandEnvironmentReferences(
+              servers,
+              (name) => environment[name] ?? shell[name],
+            );
+            if (expanded.missing.length > 0) {
+              yield* Effect.logWarning(
+                "Left out MCP servers whose environment variables aren't set.",
+                {
+                  threadId,
+                  missing: expanded.missing,
+                },
               );
-        const expanded = expandEnvironmentReferences(
-          tools.servers,
-          (name) => environment[name] ?? shell[name],
-        );
-        if (expanded.missing.length > 0) {
-          yield* Effect.logWarning("Left out MCP servers whose environment variables aren't set.", {
-            threadId,
-            missing: expanded.missing,
-          });
+            }
+            servers = expanded.servers;
+          } else {
+            const expanded = expandEnvironmentReferences(servers, () => undefined);
+            if (expanded.missing.length > 0) {
+              yield* Effect.logWarning(
+                "Left out MCP servers referencing host environment variables (set N8GNULL_ALLOW_AMBIENT_AUTH=1 to opt in).",
+                {
+                  threadId,
+                  missing: expanded.missing,
+                },
+              );
+            }
+            servers = expanded.servers;
+          }
         }
-        return agentTools(expanded.servers, tools.disabledSkills);
+        // Isolate every local stdio MCP server under <N8GNULL_HOME>/mcp/<server-id>/{home,xdg,tmp}.
+        const isolatedServers = yield* Effect.forEach(servers, (server) =>
+          Effect.gen(function* () {
+            if (server.transport.type !== "stdio") return server;
+            const mcpPaths = resolveIsolatedMcpServerPaths(baseDir, server.name);
+            yield* ensureIsolatedMcpServerDirectories(mcpPaths);
+            const explicitNames = new Set(server.transport.env.map((entry) => entry.name));
+            const isolatedEntries = Object.entries(isolatedMcpServerEnvVars(mcpPaths))
+              .filter(([name]) => !explicitNames.has(name))
+              .map(([name, value]) => ({ name, value, sensitive: false }));
+            return {
+              ...server,
+              transport: {
+                ...server.transport,
+                env: [...isolatedEntries, ...server.transport.env],
+              },
+            };
+          }),
+        );
+        return agentTools(isolatedServers, tools.disabledSkills);
       });
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;

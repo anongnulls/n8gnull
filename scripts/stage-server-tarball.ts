@@ -263,7 +263,13 @@ const stageServerTarball = Effect.fn("stageServerTarball")(function* (input: {
     });
   }
 
-  const requiredDocs = ["LICENSE", "THIRD_PARTY_LICENSES.txt", "PRIVACY_AUDIT.md", "SECURITY.md"];
+  const requiredDocs = [
+    "LICENSE",
+    "NOTICE",
+    "THIRD_PARTY_LICENSES.txt",
+    "PRIVACY_AUDIT.md",
+    "SECURITY.md",
+  ];
   for (const doc of requiredDocs) {
     if (!(yield* fs.exists(path.join(repoRoot, doc)))) {
       return yield* new StageServerTarballError({

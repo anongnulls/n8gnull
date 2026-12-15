@@ -11,6 +11,10 @@ import {
 } from "@t3tools/contracts";
 import type { CursorSettings } from "../settings.ts";
 
+import {
+  resolveDefaultN8gnullBaseDir,
+  resolveIsolatedProviderPaths,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import { cursorSdkModelSelection } from "./sdkModel.ts";
 import type { CursorAuth } from "./auth.ts";
@@ -236,12 +240,21 @@ export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(fu
       const apiKey = yield* resolveCursorApiKey(operation);
       const sdkFailure = (detail: string) => (cause: unknown) =>
         new TextGenerationError({ operation, detail, cause });
-      // sandbox.json expands writable paths independently of settingSources; the public API cannot override it.
-      if (yield* fs.exists(`${yield* HostProcess.HomeDirectory}/.cursor/sandbox.json`)) {
+      // Check only inside n8gnull's isolated Cursor provider home — never probe host ~/.cursor/sandbox.json.
+      const isolatedCursorHome = resolveIsolatedProviderPaths(
+        resolveDefaultN8gnullBaseDir(
+          yield* HostProcess.HomeDirectory,
+          yield* HostProcess.Environment,
+        ),
+        "cursor",
+        "cursor",
+        true,
+      ).home;
+      if (yield* fs.exists(`${isolatedCursorHome}/.cursor/sandbox.json`)) {
         return yield* new TextGenerationError({
           operation,
           detail:
-            "Grok Build text generation cannot enforce workspace isolation with a custom ~/.cursor/sandbox.json. Use another text-generation provider.",
+            "Grok Build text generation cannot enforce workspace isolation with a custom sandbox.json in its isolated provider home. Use another text-generation provider.",
         });
       }
       const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cursor-text-" });

@@ -1,9 +1,10 @@
 // Adapted from opencode (MIT). Copyright (c) 2025 opencode. See LICENSE.opencode.
 import { rangeRect, type CellRange, type GridMeta } from "@betteroffice/xlsx/headless";
+import { isMonochromeTheme } from "~/lib/isMonochromeTheme";
 import { columnName } from "./sheet-cells";
 import type { SheetFrame, SheetFrameRequest } from "./sheet-protocol";
 
-/** Excel's light headers and green selection. The sheet keeps them on its white paper in every theme. */
+/** Excel's light headers and selection tint (neutral in monochrome mode, green in non-default themes). */
 const colours = {
   header: "#f5f5f5",
   label: "#5c5c5c",
@@ -13,6 +14,7 @@ const colours = {
   selectedHeader: "#e6e6e6",
   selectedLabel: "#4b4b4b",
   accent: "#5e5e5e",
+  monochromeSelection: "rgba(0, 0, 0, 0.12)",
   selection: "rgba(33, 115, 70, 0.12)",
 };
 
@@ -299,7 +301,7 @@ export function paintSelection(
 
     if (active) context.rect(active.x, active.y, active.w, active.h);
 
-    context.fillStyle = colours.selection;
+    context.fillStyle = isMonochromeTheme() ? colours.monochromeSelection : colours.selection;
     context.fill("evenodd");
   }
 

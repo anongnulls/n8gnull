@@ -13,7 +13,7 @@ export const AquaIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("aqua", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -23,8 +23,8 @@ export const AquaIcon: Icon = (props) => {
           y2="1.079"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".25" stopColor="#686868" />
-          <stop offset=".73" stopColor="#6c6c6c" />
+          <stop offset=".25" stopColor="#087CFA" />
+          <stop offset=".73" stopColor="#FE2857" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -34,8 +34,8 @@ export const AquaIcon: Icon = (props) => {
           y2="39.609"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".3" stopColor="#a4a4a4" />
-          <stop offset=".54" stopColor="#686868" />
+          <stop offset=".3" stopColor="#00E5B0" />
+          <stop offset=".54" stopColor="#087CFA" />
         </linearGradient>
       </defs>
       <path
@@ -47,7 +47,7 @@ export const AquaIcon: Icon = (props) => {
         d="M6 49.015v10.862a4.125 4.125 0 0 0 4.125 4.125h12.566q.3 0 .598-.044l37.185-5.448A4.125 4.125 0 0 0 64 54.429V39.03a4.125 4.125 0 0 0-4.127-4.125l-18.504.005c-.426 0-.849.066-1.254.195L8.871 45.085A4.13 4.13 0 0 0 6 49.015z"
       />
       <path
-        fill="#a4a4a4"
+        fill="#00E5B0"
         d="M6 47.55v12.259a4.125 4.125 0 0 0 4.19 4.124L21 64c1.181-.019 2.531-.786 3.3-1.683l32.707-38.158c.64-.748.993-1.7.993-2.685V10.125A4.125 4.125 0 0 0 53.875 6H42.872c-1.19 0-2.321.514-3.105 1.409L7.021 44.834A4.12 4.12 0 0 0 6 47.55"
       />
       <path fill="#000" d="M52 12H12v40h40z" />
@@ -63,7 +63,7 @@ export const CLionIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("clion", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -73,8 +73,8 @@ export const CLionIcon: Icon = (props) => {
           y2="62.923"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".29" stopColor="#7f7f7f" />
-          <stop offset=".7" stopColor="#a4a4a4" />
+          <stop offset=".29" stopColor="#009AE5" />
+          <stop offset=".7" stopColor="#21D789" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -84,8 +84,8 @@ export const CLionIcon: Icon = (props) => {
           y2="24.393"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".3" stopColor="#616161" />
-          <stop offset=".54" stopColor="#7f7f7f" />
+          <stop offset=".3" stopColor="#DD1265" />
+          <stop offset=".54" stopColor="#009AE5" />
         </linearGradient>
       </defs>
       <path
@@ -97,7 +97,7 @@ export const CLionIcon: Icon = (props) => {
         d="M58 14.988V4.125A4.125 4.125 0 0 0 53.875 0H41.309q-.3 0-.598.044L3.527 5.492A4.125 4.125 0 0 0 0 9.573v15.398a4.125 4.125 0 0 0 4.126 4.125l18.505-.005c.425 0 .848-.066 1.253-.195l31.246-9.98A4.13 4.13 0 0 0 58 14.988"
       />
       <path
-        fill="#616161"
+        fill="#DD1265"
         d="M58 16.453V4.194A4.125 4.125 0 0 0 53.81.07L43.003.008c-1.18.019-2.535.781-3.304 1.678L6.993 39.844c-.64.748-.993 1.7-.993 2.684v11.35a4.125 4.125 0 0 0 4.125 4.125h11.003c1.19 0 2.321-.514 3.105-1.409L56.979 19.17A4.12 4.12 0 0 0 58 16.453"
       />
       <path fill="#000" d="M52 12H12v40h40z" />
@@ -113,7 +113,7 @@ export const DataGripIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("datagrip", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -123,8 +123,8 @@ export const DataGripIcon: Icon = (props) => {
           y2="62.663"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".28" stopColor="#686868" />
-          <stop offset=".66" stopColor="#a4a4a4" />
+          <stop offset=".28" stopColor="#9775F8" />
+          <stop offset=".66" stopColor="#22D88F" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -134,8 +134,8 @@ export const DataGripIcon: Icon = (props) => {
           y2="2.874"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".3" stopColor="#787878" />
-          <stop offset=".54" stopColor="#686868" />
+          <stop offset=".3" stopColor="#FF318C" />
+          <stop offset=".54" stopColor="#9775F8" />
         </linearGradient>
       </defs>
       <path
@@ -147,7 +147,7 @@ export const DataGripIcon: Icon = (props) => {
         d="M49.013 58h10.862A4.125 4.125 0 0 0 64 53.875V41.309q0-.3-.044-.598L58.508 3.527A4.125 4.125 0 0 0 54.427 0H39.029a4.125 4.125 0 0 0-4.125 4.126l.005 18.505c0 .425.066.848.195 1.253l9.979 31.246a4.13 4.13 0 0 0 3.93 2.87"
       />
       <path
-        fill="#787878"
+        fill="#FF318C"
         d="M47.55 58h12.259a4.125 4.125 0 0 0 4.124-4.19L64 43c-.018-1.181-.785-2.531-1.682-3.3L24.159 6.993A4.13 4.13 0 0 0 21.474 6H10.125A4.125 4.125 0 0 0 6 10.125v11.003c0 1.19.514 2.321 1.409 3.105l37.425 32.746A4.12 4.12 0 0 0 47.55 58"
       />
       <path fill="#000" d="M52 12H12v40h40z" />
@@ -163,7 +163,7 @@ export const DataSpellIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("dataspell", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -173,8 +173,8 @@ export const DataSpellIcon: Icon = (props) => {
           y2="62.923"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".28" stopColor="#6c6c6c" />
-          <stop offset=".73" stopColor="#a4a4a4" />
+          <stop offset=".28" stopColor="#087CFA" />
+          <stop offset=".73" stopColor="#21D789" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -184,8 +184,8 @@ export const DataSpellIcon: Icon = (props) => {
           y2="24.392"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".32" stopColor="#dddddd" />
-          <stop offset=".55" stopColor="#6c6c6c" />
+          <stop offset=".32" stopColor="#FCF84A" />
+          <stop offset=".55" stopColor="#087CFA" />
         </linearGradient>
       </defs>
       <path
@@ -197,7 +197,7 @@ export const DataSpellIcon: Icon = (props) => {
         d="M58 14.988V4.125A4.125 4.125 0 0 0 53.875 0H41.309q-.3 0-.598.044L3.527 5.492A4.125 4.125 0 0 0 0 9.573v15.398a4.125 4.125 0 0 0 4.126 4.125l18.505-.005c.425 0 .848-.066 1.253-.195l31.246-9.98A4.13 4.13 0 0 0 58 14.988"
       />
       <path
-        fill="#dddddd"
+        fill="#FCF84A"
         d="M58 16.45V4.191A4.125 4.125 0 0 0 53.81.067L43 0c-1.181.019-2.531.786-3.3 1.683L6.993 39.84c-.64.748-.993 1.7-.993 2.685v11.349A4.125 4.125 0 0 0 10.125 58h11.003c1.19 0 2.321-.514 3.105-1.409l32.746-37.425A4.12 4.12 0 0 0 58 16.45"
       />
       <path fill="#000" d="M52 12H12v40h40z" />
@@ -213,7 +213,7 @@ export const GoLandIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("goland", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -223,8 +223,8 @@ export const GoLandIcon: Icon = (props) => {
           y2="2.874"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".24" stopColor="#a4a4a4" />
-          <stop offset=".51" stopColor="#6c6c6c" />
+          <stop offset=".24" stopColor="#00D79D" />
+          <stop offset=".51" stopColor="#087CFA" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -234,12 +234,12 @@ export const GoLandIcon: Icon = (props) => {
           y2="62.663"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".27" stopColor="#6c6c6c" />
-          <stop offset=".7" stopColor="#737373" />
+          <stop offset=".27" stopColor="#087CFA" />
+          <stop offset=".7" stopColor="#B74AF7" />
         </linearGradient>
       </defs>
       <path
-        fill="#a4a4a4"
+        fill="#00D79D"
         d="M47.55 58h12.259a4.125 4.125 0 0 0 4.124-4.19l-.176-11.044a4.13 4.13 0 0 0-1.44-3.066L24.159 6.993A4.13 4.13 0 0 0 21.474 6H10.125A4.125 4.125 0 0 0 6 10.125v11.003c0 1.19.514 2.321 1.409 3.105l37.425 32.746A4.12 4.12 0 0 0 47.55 58"
       />
       <path
@@ -263,7 +263,7 @@ export const IntelliJIdeaIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("intellij-idea", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -273,8 +273,8 @@ export const IntelliJIdeaIcon: Icon = (props) => {
           y2="61.126"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".1" stopColor="#939393" />
-          <stop offset=".59" stopColor="#595959" />
+          <stop offset=".1" stopColor="#F97A12" />
+          <stop offset=".59" stopColor="#FE315D" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -284,12 +284,12 @@ export const IntelliJIdeaIcon: Icon = (props) => {
           y2="1.336"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".21" stopColor="#595959" />
-          <stop offset=".7" stopColor="#6d6d6d" />
+          <stop offset=".21" stopColor="#FE315D" />
+          <stop offset=".7" stopColor="#087CFA" />
         </linearGradient>
       </defs>
       <path
-        fill="#929292"
+        fill="#F97A12"
         d="M16.45 6H4.191a4.125 4.125 0 0 0-4.124 4.19l.176 11.044a4.13 4.13 0 0 0 1.44 3.066l38.159 32.707c.747.64 1.7.993 2.684.993h11.35A4.125 4.125 0 0 0 58 53.875V42.872c0-1.19-.514-2.321-1.41-3.105L19.167 7.021A4.12 4.12 0 0 0 16.45 6"
       />
       <path
@@ -313,7 +313,7 @@ export const PhpStormIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("phpstorm", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -323,8 +323,8 @@ export const PhpStormIcon: Icon = (props) => {
           y2="24.392"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".16" stopColor="#737373" />
-          <stop offset=".55" stopColor="#616161" />
+          <stop offset=".16" stopColor="#B345F1" />
+          <stop offset=".55" stopColor="#FF318C" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -334,12 +334,12 @@ export const PhpStormIcon: Icon = (props) => {
           y2="62.923"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".3" stopColor="#616161" />
-          <stop offset=".7" stopColor="#686868" />
+          <stop offset=".3" stopColor="#FF318C" />
+          <stop offset=".7" stopColor="#765AF8" />
         </linearGradient>
       </defs>
       <path
-        fill="#737373"
+        fill="#B345F1"
         d="M58 16.446V4.187A4.125 4.125 0 0 0 53.81.063L42.765.239A4.13 4.13 0 0 0 39.7 1.68L6.993 39.837c-.64.748-.993 1.7-.993 2.685v11.35a4.125 4.125 0 0 0 4.125 4.124h11.003c1.19 0 2.321-.514 3.105-1.409l32.746-37.425A4.12 4.12 0 0 0 58 16.446"
       />
       <path
@@ -363,7 +363,7 @@ export const PyCharmIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("pycharm", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -373,8 +373,8 @@ export const PyCharmIcon: Icon = (props) => {
           y2="39.609"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".1" stopColor="#a4a4a4" />
-          <stop offset=".59" stopColor="#dddddd" />
+          <stop offset=".1" stopColor="#21D789" />
+          <stop offset=".59" stopColor="#FCF84A" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -384,12 +384,12 @@ export const PyCharmIcon: Icon = (props) => {
           y2="1.08"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".3" stopColor="#dddddd" />
-          <stop offset=".7" stopColor="#9e9e9e" />
+          <stop offset=".3" stopColor="#FCF84A" />
+          <stop offset=".7" stopColor="#07C3F2" />
         </linearGradient>
       </defs>
       <path
-        fill="#a4a4a4"
+        fill="#21D789"
         d="M6 47.55v12.259a4.125 4.125 0 0 0 4.19 4.124l11.044-.176a4.13 4.13 0 0 0 3.066-1.44l32.707-38.158c.64-.748.993-1.7.993-2.685V10.125A4.125 4.125 0 0 0 53.875 6H42.872c-1.19 0-2.321.514-3.105 1.409L7.021 44.834A4.12 4.12 0 0 0 6 47.55"
       />
       <path
@@ -413,7 +413,7 @@ export const RiderIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("rider", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -423,8 +423,8 @@ export const RiderIcon: Icon = (props) => {
           y2="2.874"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".21" stopColor="#6c6c6c" />
-          <stop offset=".55" stopColor="#b9b9b9" />
+          <stop offset=".21" stopColor="#087CFA" />
+          <stop offset=".55" stopColor="#FDB60D" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -434,12 +434,12 @@ export const RiderIcon: Icon = (props) => {
           y2="62.663"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".23" stopColor="#b9b9b9" />
-          <stop offset=".73" stopColor="#454545" />
+          <stop offset=".23" stopColor="#FDB60D" />
+          <stop offset=".73" stopColor="#DD1265" />
         </linearGradient>
       </defs>
       <path
-        fill="#6c6c6c"
+        fill="#087CFA"
         d="M47.55 58h12.258a4.125 4.125 0 0 0 4.124-4.19l-.176-11.044a4.12 4.12 0 0 0-1.44-3.066L24.158 6.993A4.13 4.13 0 0 0 21.474 6H10.125A4.125 4.125 0 0 0 6 10.125v11.003c0 1.19.514 2.321 1.409 3.105l37.425 32.746A4.12 4.12 0 0 0 47.55 58"
       />
       <path
@@ -463,7 +463,7 @@ export const RubyMineIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("rubymine", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -473,8 +473,8 @@ export const RubyMineIcon: Icon = (props) => {
           y2="1.337"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".29" stopColor="#565656" />
-          <stop offset=".75" stopColor="#686868" />
+          <stop offset=".29" stopColor="#FE2857" />
+          <stop offset=".75" stopColor="#6B57FF" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -484,8 +484,8 @@ export const RubyMineIcon: Icon = (props) => {
           y2="61.125"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".29" stopColor="#929292" />
-          <stop offset=".56" stopColor="#565656" />
+          <stop offset=".29" stopColor="#FC801D" />
+          <stop offset=".56" stopColor="#FE2857" />
         </linearGradient>
       </defs>
       <path
@@ -497,7 +497,7 @@ export const RubyMineIcon: Icon = (props) => {
         d="M14.987 6H4.126A4.125 4.125 0 0 0 0 10.125v12.566q0 .3.044.598l5.448 37.184A4.125 4.125 0 0 0 9.572 64H24.97a4.125 4.125 0 0 0 4.125-4.126l-.004-18.504c0-.426-.067-.85-.196-1.254L18.917 8.87A4.13 4.13 0 0 0 14.987 6z"
       />
       <path
-        fill="#929292"
+        fill="#FC801D"
         d="M16.45 6H4.19a4.125 4.125 0 0 0-4.124 4.19L0 21c.019 1.181.786 2.531 1.683 3.3l38.158 32.706c.748.641 1.7.993 2.684.993h11.35A4.125 4.125 0 0 0 58 53.875V42.872c0-1.189-.514-2.32-1.41-3.104L19.167 7.021A4.12 4.12 0 0 0 16.45 6"
       />
       <path fill="#000" d="M52 12H12v40h40z" />
@@ -513,7 +513,7 @@ export const RustRoverIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("rustrover", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -523,8 +523,8 @@ export const RustRoverIcon: Icon = (props) => {
           y2="39.609"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".08" stopColor="#a4a4a4" />
-          <stop offset=".46" stopColor="#b1b1b1" />
+          <stop offset=".08" stopColor="#21D789" />
+          <stop offset=".46" stopColor="#FC801D" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -534,12 +534,12 @@ export const RustRoverIcon: Icon = (props) => {
           y2="1.08"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".19" stopColor="#b1b1b1" />
-          <stop offset=".83" stopColor="#3c3c3c" />
+          <stop offset=".19" stopColor="#FC801D" />
+          <stop offset=".83" stopColor="#FE2857" />
         </linearGradient>
       </defs>
       <path
-        fill="#a4a4a4"
+        fill="#21D789"
         d="M6 47.55v12.258a4.125 4.125 0 0 0 4.19 4.124l11.044-.176a4.12 4.12 0 0 0 3.066-1.44l32.707-38.158c.64-.747.993-1.7.993-2.684V10.125A4.125 4.125 0 0 0 53.875 6H42.872c-1.19 0-2.321.514-3.105 1.409L7.021 44.833A4.12 4.12 0 0 0 6 47.55"
       />
       <path
@@ -563,7 +563,7 @@ export const WebStormIcon: Icon = (props) => {
   const [gradientAId, gradientBId] = useSvgGradientIds("webstorm", 2);
 
   return (
-    <svg {...props} viewBox="0 0 64 64" fill="none">
+    <svg data-chrome-icon {...props} viewBox="0 0 64 64" fill="none">
       <defs>
         <linearGradient
           id={gradientAId}
@@ -573,8 +573,8 @@ export const WebStormIcon: Icon = (props) => {
           y2="39.609"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".22" stopColor="#dddddd" />
-          <stop offset=".59" stopColor="#9e9e9e" />
+          <stop offset=".22" stopColor="#FCF84A" />
+          <stop offset=".59" stopColor="#00CDD7" />
         </linearGradient>
         <linearGradient
           id={gradientBId}
@@ -584,12 +584,12 @@ export const WebStormIcon: Icon = (props) => {
           y2="1.079"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset=".19" stopColor="#9e9e9e" />
-          <stop offset=".83" stopColor="#6c6c6c" />
+          <stop offset=".19" stopColor="#00CDD7" />
+          <stop offset=".83" stopColor="#087CFA" />
         </linearGradient>
       </defs>
       <path
-        fill="#dddddd"
+        fill="#FCF84A"
         d="M6 47.55v12.258a4.125 4.125 0 0 0 4.19 4.124l11.044-.176a4.12 4.12 0 0 0 3.066-1.44l32.707-38.158c.64-.747.993-1.7.993-2.684V10.125A4.125 4.125 0 0 0 53.875 6H42.872c-1.19 0-2.321.514-3.105 1.409L7.021 44.833A4.12 4.12 0 0 0 6 47.55"
       />
       <path

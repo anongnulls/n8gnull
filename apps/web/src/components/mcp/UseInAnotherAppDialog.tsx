@@ -546,6 +546,7 @@ function AppStep({
             <img
               src={app.logo}
               alt=""
+              data-chrome-icon
               className="size-10 rounded-lg ring-1 ring-black/10 dark:ring-white/12"
             />
             <span className="max-w-full truncate whitespace-nowrap text-xs font-medium">

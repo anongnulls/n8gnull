@@ -1,6 +1,7 @@
 /**
- * Reads the MCP servers agents load from their own config files, so Settings → Tools can offer
- * to add them to T3's list. Read-only: T3 never writes a provider's config.
+ * Reads the MCP servers agents load from n8gnull's own isolated provider config files, so
+ * Settings → Tools can offer to add them to n8gnull's list. Read-only: n8gnull never reads
+ * host dotdirs (~/.claude.json, ~/.codex, ~/.cursor, ~/.kiro, ~/.gemini, ~/.fx) automatically.
  */
 import {
   ProviderDriverKind,
@@ -8,6 +9,7 @@ import {
   type AgentMcpServerSource,
   McpServerTransport,
 } from "@t3tools/contracts";
+import { resolveDefaultN8gnullBaseDir } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -212,51 +214,59 @@ const configFiles = Effect.gen(function* () {
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
   const env = yield* HostProcess.Environment;
-  const dir = (variable: string, fallback: string) => {
-    const value = env[variable]?.trim();
-    return value === undefined || value.length === 0 ? path.join(home, fallback) : value;
-  };
+  // Never probe host dotdirs (~/.claude.json, ~/.codex, ~/.cursor, ~/.kiro, ~/.gemini, ~/.fx)
+  // or ambient CLAUDE_CONFIG_DIR/CODEX_HOME/CURSOR_CONFIG_DIR/FX_HOME automatically; scan only
+  // n8gnull's own isolated provider directories under <N8GNULL_HOME>/providers/.
+  const baseDir = resolveDefaultN8gnullBaseDir(home, env);
+  const providersDir = path.join(baseDir, "providers");
   return [
     {
       agent: "Claude",
       driver: ProviderDriverKind.make("claudeAgent"),
-      path: path.join(dir("CLAUDE_CONFIG_DIR", ""), ".claude.json"),
+      path: path.join(providersDir, "claude", ".claude.json"),
       parse: parseClaudeJson,
     },
     {
       agent: "Codex",
       driver: ProviderDriverKind.make("codex"),
-      path: path.join(dir("CODEX_HOME", ".codex"), "config.toml"),
+      path: path.join(providersDir, "codex", "config.toml"),
       parse: parseCodexToml,
     },
     {
       agent: "Grok Build",
       driver: ProviderDriverKind.make("cursor"),
-      path: path.join(dir("CURSOR_CONFIG_DIR", ".cursor"), "mcp.json"),
+      path: path.join(providersDir, "cursor", "home", ".cursor", "mcp.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "Kiro",
       driver: ProviderDriverKind.make("kiro"),
-      path: path.join(home, ".kiro", "settings", "mcp.json"),
+      path: path.join(providersDir, "kiro", "home", ".kiro", "settings", "mcp.json"),
       parse: parseMcpServersJson,
     },
     {
       agent: "Antigravity",
       driver: ProviderDriverKind.make("antigravity"),
-      path: path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+      path: path.join(
+        providersDir,
+        "antigravity",
+        "home",
+        ".gemini",
+        "antigravity",
+        "mcp_config.json",
+      ),
       parse: parseMcpServersJson,
     },
     {
       agent: "fx",
       driver: ProviderDriverKind.make("fx"),
-      path: path.join(dir("FX_HOME", ".fx"), "mcp.json"),
+      path: path.join(providersDir, "fx", "home", ".fx", "mcp.json"),
       parse: parseMcpServersJson,
     },
   ] satisfies ReadonlyArray<ConfigFile>;
 });
 
-/** Two files name the same server when everything T3 would save matches. */
+/** Two files name the same server when everything n8gnull would save matches. */
 function sameServerKey({ name, transport, unsupported }: Omit<FoundMcpServer, "disabled">) {
   if (transport === undefined) return [name, unsupported].join("\n");
   const values = transport.type === "stdio" ? transport.env : transport.headers;

@@ -4,6 +4,7 @@ import { msg, type Msg } from "gt-react";
 
 import completionUrl from "./assets/notification-completion.mp3";
 import inputUrl from "./assets/notification-input.mp3";
+import { isMonochromeTheme } from "./lib/isMonochromeTheme";
 
 type NotificationMode = ClientSettings["notificationMode"];
 export const NOTIFICATION_MODE_LABELS = {
@@ -47,7 +48,7 @@ export function setNotificationBadge(count: number) {
     canvas.width = canvas.height = 64;
     const context = canvas.getContext("2d");
     if (context) {
-      context.fillStyle = "#000000";
+      context.fillStyle = isMonochromeTheme() ? "#000000" : "#ef4444";
       context.beginPath();
       context.arc(32, 32, 28, 0, Math.PI * 2);
       context.fill();

@@ -37,6 +37,90 @@ export {
   resolveIsolatedMacOsKeychainPaths,
 };
 
+export interface IsolatedMcpServerPaths {
+  readonly root: string;
+  readonly home: string;
+  readonly xdgConfig: string;
+  readonly xdgData: string;
+  readonly xdgState: string;
+  readonly xdgCache: string;
+  readonly tmp: string;
+}
+
+function normalizeMcpServerDirectoryName(serverId: string): string {
+  const cleaned = serverId
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  const suffix = NodeCrypto.createHash("sha256").update(serverId).digest("hex").slice(0, 12);
+  return cleaned.length > 0 ? `${cleaned.slice(0, 40)}-${suffix}` : `mcp-${suffix}`;
+}
+
+/**
+ * Resolves per-server isolated HOME/XDG/TMP directories for a local stdio MCP server
+ * under `<baseDir>/mcp/<server-id>/`.
+ */
+export function resolveIsolatedMcpServerPaths(
+  baseDir: string,
+  serverId: string,
+): IsolatedMcpServerPaths {
+  const root = NodePath.resolve(baseDir, "mcp", normalizeMcpServerDirectoryName(serverId));
+  return {
+    root,
+    home: NodePath.join(root, "home"),
+    xdgConfig: NodePath.join(root, "xdg", "config"),
+    xdgData: NodePath.join(root, "xdg", "data"),
+    xdgState: NodePath.join(root, "xdg", "state"),
+    xdgCache: NodePath.join(root, "xdg", "cache"),
+    tmp: NodePath.join(root, "tmp"),
+  };
+}
+
+export const ensureIsolatedMcpServerDirectories = Effect.fnUntraced(function* (
+  paths: IsolatedMcpServerPaths,
+) {
+  const fsOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const platform = yield* HostProcess.Platform;
+  const dirs = [
+    paths.root,
+    paths.home,
+    paths.xdgConfig,
+    paths.xdgData,
+    paths.xdgState,
+    paths.xdgCache,
+    paths.tmp,
+  ];
+  if (Option.isNone(fsOption)) {
+    ensureDirectoriesSyncBestEffort(dirs, platform);
+    return;
+  }
+  const fs = fsOption.value;
+  for (const dir of dirs) {
+    yield* fs.makeDirectory(dir, { recursive: true, mode: 0o700 }).pipe(Effect.ignore);
+    if (platform !== "win32") {
+      yield* fs.chmod(dir, 0o700).pipe(Effect.ignore);
+    }
+  }
+});
+
+/**
+ * Returns the isolated HOME/XDG/TMP environment overlay for a local stdio MCP server.
+ */
+export function isolatedMcpServerEnvVars(paths: IsolatedMcpServerPaths): Readonly<Record<string, string>> {
+  return {
+    HOME: paths.home,
+    USERPROFILE: paths.home,
+    XDG_CONFIG_HOME: paths.xdgConfig,
+    XDG_DATA_HOME: paths.xdgData,
+    XDG_STATE_HOME: paths.xdgState,
+    XDG_CACHE_HOME: paths.xdgCache,
+    TMPDIR: paths.tmp,
+    TMP: paths.tmp,
+    TEMP: paths.tmp,
+  };
+}
+
 export interface IsolatedProviderPaths {
   readonly root: string;
   readonly home: string;

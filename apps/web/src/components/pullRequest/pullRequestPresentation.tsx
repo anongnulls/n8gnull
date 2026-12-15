@@ -61,7 +61,7 @@ export function PullRequestLabelChip({
       variant={color ? "label" : "secondary"}
       className={cn("min-w-0 max-w-40 shrink justify-start", className)}
       {...(focusable && label.description ? { tabIndex: 0 } : {})}
-      {...(color ? { style: { "--label": color } as CSSProperties } : {})}
+      {...(color ? { "data-pr-label": "", style: { "--label": color } as CSSProperties } : {})}
     >
       <span className="truncate">{label.name}</span>
       {label.description ? <span className="sr-only">: {label.description}</span> : null}
@@ -484,6 +484,7 @@ export function PullRequestActorAvatar({
     <img
       aria-hidden
       alt=""
+      data-slot="avatar-image"
       src={avatarUrl}
       loading="lazy"
       className={cn("size-4 shrink-0 rounded-full bg-muted object-cover", className)}

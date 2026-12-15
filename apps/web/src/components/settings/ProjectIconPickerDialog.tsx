@@ -165,7 +165,10 @@ function ProjectIconPickerBody({
                   )}
                   onClick={() => setColor(option.value)}
                 >
-                  <span className={cn("size-4 rounded-full", option.swatchClassName)} />
+                  <span
+                    data-project-icon-color
+                    className={cn("size-4 rounded-full", option.swatchClassName)}
+                  />
                 </button>
               ))}
             </div>
@@ -208,6 +211,7 @@ function ProjectIconPickerBody({
                       <button
                         key={name}
                         type="button"
+                        data-project-icon-color
                         aria-label={iconLabel(name)}
                         aria-pressed={iconName === name}
                         className={cn(
@@ -257,6 +261,7 @@ function ProjectIconPickerBody({
                   <button
                     key={option.emoji}
                     type="button"
+                    data-project-favicon
                     aria-label={m(option.label)}
                     aria-pressed={emoji === option.emoji}
                     className={cn(
@@ -275,6 +280,7 @@ function ProjectIconPickerBody({
                 <T>Or paste any emoji</T>
               </div>
               <Input
+                data-project-favicon
                 value={customEmoji}
                 aria-label={gt`Custom emoji`}
                 placeholder={gt`Paste an emoji`}

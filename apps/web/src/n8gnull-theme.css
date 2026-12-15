@@ -433,6 +433,7 @@ html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="context-chip-l
  * Keep spacing, pointer targets, and the dimensions of resize handles intact. */
 :root:is(:not([data-theme-id]), [data-theme-id="n8gnull"]) {
   accent-color: var(--gnull-fg-strong);
+  --gnull-file-icon-color: light-dark(#525252, #b0b0b0);
 
   & *,
   & *::before,
@@ -440,6 +441,25 @@ html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="context-chip-l
     border-width: 0 !important;
     box-shadow: none !important;
     text-shadow: none !important;
+  }
+
+  & [class*="backdrop-blur"] {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  & [data-pdf-text-layer] ::selection {
+    background: rgba(128, 128, 128, 0.34) !important;
+  }
+
+  & [data-pdf-text-layer] .pdf-find-match {
+    background: rgba(128, 128, 128, 0.42) !important;
+  }
+
+  & :is([data-pr-label], [data-slot="badge"][style*="--label"]) {
+    --label: var(--gnull-fg-muted) !important;
+    background: var(--gnull-pill-bg) !important;
+    color: var(--gnull-fg) !important;
   }
 
   & :is(hr, [role="separator"]:not([tabindex]), .h-px.bg-border, .w-px.bg-border) {
@@ -459,7 +479,12 @@ html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="context-chip-l
       diffs-container,
       svg.lucide,
       [data-slot="avatar"],
-      [data-slot="avatar-image"]
+      [data-slot="avatar-image"],
+      [data-project-icon-color],
+      [data-tool-activity-icon],
+      [data-app-chrome-icon],
+      [data-chrome-icon],
+      [data-provider-accent-color]
     ) {
     filter: grayscale(1) !important;
   }

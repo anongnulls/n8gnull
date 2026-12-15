@@ -134,6 +134,12 @@ export const AMBIENT_AUTH_ENV_KEYS = new Set([
 
 export const AMBIENT_AUTH_ENV_PREFIXES = ["AWS_", "AZURE_"] as const;
 
+export function isAmbientAuthEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  if (AMBIENT_AUTH_ENV_KEYS.has(upper)) return true;
+  return AMBIENT_AUTH_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
 export interface BareHostAllowlistOptions {
   readonly injectTelemetryOptOut?: boolean | undefined;
   readonly baseDir?: string | undefined;
@@ -165,12 +171,17 @@ export function registerChildTelemetryOptOutPolicyReader(
   childTelemetryOptOutPolicyReader = reader;
 }
 
+const LEGACY_ENV_ADAPTER_PREFIXES = [BRAND.legacyEnvPrefix, "N3CODE_", "N3_"] as const;
+
 /** Keep explicit runtime settings and discard inherited legacy settings before CLI dispatch. */
 export function applyN8gnullEnvAdapter(
   env: Record<string, string | undefined> = process.env,
 ): void {
   for (const key of Object.keys(env)) {
-    if (key.toUpperCase().startsWith(BRAND.legacyEnvPrefix)) delete env[key];
+    const upper = key.toUpperCase();
+    if (LEGACY_ENV_ADAPTER_PREFIXES.some((prefix) => upper.startsWith(prefix))) {
+      delete env[key];
+    }
   }
 }
 

@@ -197,10 +197,13 @@ export function resolvePiSessionsDir(
   const sessionDir = environment.PI_CODING_AGENT_SESSION_DIR?.trim();
   if (sessionDir) return path.resolve(expandHomePath(sessionDir, home));
   const agentDir = environment.PI_CODING_AGENT_DIR?.trim();
-  return path.resolve(
-    agentDir
-      ? expandHomePath(agentDir, home)
-      : (defaultAgentDir ?? path.join(home, ".pi", "agent")),
-    "sessions",
-  );
+  const fallbackAgentDir =
+    defaultAgentDir ??
+    resolveIsolatedProviderPaths(
+      resolveDefaultN8gnullBaseDir(home, environment),
+      "pi",
+      "pi",
+      true,
+    ).root;
+  return path.resolve(agentDir ? expandHomePath(agentDir, home) : fallbackAgentDir, "sessions");
 }

@@ -574,6 +574,11 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
               new Promise<NodeHttp.Server>((resolve, reject) => {
                 const callbackBase = "http://127.0.0.1/auth/callback";
                 const server = NodeHttp.createServer((request, response) => {
+                  const rawHost = request.headers.host?.trim() ?? "";
+                  if (!/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i.test(rawHost)) {
+                    response.writeHead(403).end("Forbidden: non-loopback Host header rejected.");
+                    return;
+                  }
                   const url = URL.parse(request.url ?? "/", callbackBase);
                   if (request.method !== "GET" || url?.pathname !== "/auth/callback") {
                     response.writeHead(404).end();

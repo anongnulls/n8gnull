@@ -249,6 +249,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
       expect(darwinMsg).toContain(
         "`HOME=/tmp/example/.n8gnull/providers/claude/home CLAUDE_CONFIG_DIR=/tmp/example/.n8gnull/providers/claude claude auth login`",
       );
+      expect(darwinMsg).toContain("`n8gnull auth claude-login`");
 
       const linuxMsg = claudeSignedOutMessage({
         configDir: "/tmp/example/.n8gnull/providers/claude",
@@ -260,6 +261,7 @@ it.layer(NodeServices.layer)("ClaudeHome", (it) => {
         "`CLAUDE_CONFIG_DIR=/tmp/example/.n8gnull/providers/claude claude auth login`",
       );
       expect(linuxMsg).not.toContain("HOME=");
+      expect(linuxMsg).not.toContain("n8gnull auth claude-login");
     });
   });
 

@@ -128,7 +128,7 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
           expect(devCookie).toContain("SameSite=Strict");
           expect(devCookie).toContain(`=${DEV_TOKEN};`);
           expect(devCookies).toContainEqual(
-            expect.stringMatching(/^t3_session_[^=]*=;.*Max-Age=0/),
+            expect.stringMatching(/^n8gnull_session_[^=]*=;.*Max-Age=0/),
           );
           expect(devCookies.filter((cookie) => /;\s*Secure/i.test(cookie))).toEqual([]);
           // Untrusted X-Forwarded-Proto headers on loopback HTTP must NOT mark cookies Secure.
@@ -193,7 +193,7 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
           expect(restrictedResponse.status).toBe(200);
           const restrictedCookies = restrictedResponse.headers.getSetCookie();
           expect(restrictedCookies).toHaveLength(1);
-          expect(restrictedCookies[0]).toMatch(/^t3_session_/);
+          expect(restrictedCookies[0]).toMatch(/^n8gnull_session_/);
           expect(restrictedCookies[0]).toContain("HttpOnly");
           expect(restrictedCookies[0]).toContain("SameSite=Strict");
           expect(restrictedCookies[0]).not.toContain("t3_dev_session_");

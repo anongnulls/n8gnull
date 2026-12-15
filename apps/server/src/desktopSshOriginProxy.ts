@@ -33,6 +33,40 @@ const HOP_BY_HOP_HEADERS = [
   "upgrade",
 ];
 
+const ALLOWED_SEC_FETCH_SITES = new Set(["same-origin", "same-site", "none"]);
+
+function isAllowedLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return false;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed || /[@/?#\s]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(trimmed)
+    ) {
+      return false;
+    }
+    if (parsed.port !== "") {
+      const port = Number(parsed.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedSecFetchSite(secFetchSite: string | ReadonlyArray<string> | undefined): boolean {
+  if (secFetchSite === undefined) return true;
+  const value = Array.isArray(secFetchSite) ? secFetchSite[0] : secFetchSite;
+  if (typeof value !== "string") return false;
+  return ALLOWED_SEC_FETCH_SITES.has(value.trim().toLowerCase());
+}
+
 function forwardedRequestHeaders(
   request: NodeHttp.IncomingMessage,
   upstream: URL,
@@ -62,6 +96,16 @@ export function startSshOriginProxy(options: SshOriginProxyOptions): Promise<Ssh
     origin === undefined || options.isAllowedOrigin(origin);
 
   const server = NodeHttp.createServer((request, response) => {
+    if (!isAllowedLoopbackHostHeader(request.headers.host)) {
+      response.writeHead(403, { "content-type": "text/plain" });
+      response.end("Forbidden: missing or non-loopback Host header rejected.");
+      return;
+    }
+    if (!isAllowedSecFetchSite(request.headers["sec-fetch-site"])) {
+      response.writeHead(403, { "content-type": "text/plain" });
+      response.end("Forbidden: cross-site request rejected.");
+      return;
+    }
     const origin = request.headers.origin;
     if (!originAllowed(origin)) {
       response.writeHead(403, { "content-type": "text/plain" });
@@ -106,7 +150,11 @@ export function startSshOriginProxy(options: SshOriginProxyOptions): Promise<Ssh
 
   server.on("connection", track);
   server.on("upgrade", (request: NodeHttp.IncomingMessage, socket: NodeNet.Socket, head) => {
-    if (!originAllowed(request.headers.origin)) {
+    if (
+      !isAllowedLoopbackHostHeader(request.headers.host) ||
+      !isAllowedSecFetchSite(request.headers["sec-fetch-site"]) ||
+      !originAllowed(request.headers.origin)
+    ) {
       refuse(socket, "403 Forbidden");
       return;
     }

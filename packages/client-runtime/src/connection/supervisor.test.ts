@@ -1437,7 +1437,7 @@ describe("EnvironmentSupervisor", () => {
                   policy: "loopback-browser",
                   bootstrapMethods: ["one-time-token"],
                   sessionMethods: ["dpop-access-token"],
-                  sessionCookieName: "t3_session_test",
+                  sessionCookieName: "n8gnull_session_test",
                 },
                 scopes: AuthStandardClientScopes,
               }),

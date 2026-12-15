@@ -163,7 +163,7 @@ export function AddProviderInstanceDialog({
   onOpenChange,
   onCreated,
   showMoreProviders: initialShowMoreProviders = false,
-  offerChatGptAccount = true,
+  offerChatGptAccount = false,
 }: AddProviderInstanceDialogProps) {
   const gt = useGT();
   const m = useMessages();

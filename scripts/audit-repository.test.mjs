@@ -168,3 +168,19 @@ NodeTest.test("a recording overlay may retain its alternate palette only on the 
   const active = "this.theme.monochrome ? " + color + " : this.theme.primary";
   NodeAssert.ok(defaultColors(path, active).includes(color));
 });
+
+NodeTest.test("multi-tone chrome SVGs require data-chrome-icon and grayscale CSS rule", () => {
+  const css = "[data-chrome-icon] { filter: grayscale(1) !important; }";
+  const okSvg = '<svg data-chrome-icon viewBox="0 0 64 64"><path fill="#087CFA" /></svg>';
+  const badSvg = '<svg viewBox="0 0 64 64"><path fill="#087CFA" /></svg>';
+  NodeAssert.ok(!defaultColors("apps/web/src/components/JetBrainsIcons.tsx", okSvg, css).includes("#087CFA"));
+  NodeAssert.throws(
+    () => defaultColors("apps/web/src/components/JetBrainsIcons.tsx", badSvg, css),
+    /data-chrome-icon/,
+  );
+  NodeAssert.throws(
+    () => defaultColors("apps/web/src/components/JetBrainsIcons.tsx", okSvg, ""),
+    /data-chrome-icon/,
+  );
+  NodeAssert.ok(!defaultColors("apps/web/src/components/Icons.tsx", okSvg, css).includes("#087CFA"));
+});
