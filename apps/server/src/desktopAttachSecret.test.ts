@@ -21,6 +21,10 @@ describe("writeDesktopAttachSecret", () => {
         // 1. Pre-existing symlink must be replaced, never followed.
         const decoyPath = path.join(stateDir, "decoy-target");
         yield* fs.writeFileString(decoyPath, "untouched", { mode: 0o644 });
+        // A restrictive umask can mask off the read bits on creation.
+        if (platform !== "win32") {
+          yield* fs.chmod(decoyPath, 0o644);
+        }
         yield* fs.symlink(decoyPath, targetPath);
 
         yield* writeDesktopAttachSecret({
