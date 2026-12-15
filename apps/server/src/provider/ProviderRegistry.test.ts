@@ -3293,6 +3293,12 @@ it.layer(
           yield* registry.refresh(ProviderDriverKind.make("codex"));
           assert.deepStrictEqual(spawnedCommands, [firstMissing]);
 
+          const instanceRegistry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+          const firstCodexInstance = yield* instanceRegistry.getInstance(
+            ProviderInstanceId.make("codex"),
+          );
+          const instanceChanges = yield* instanceRegistry.subscribeChanges;
+
           yield* serverSettings.updateSettings({
             providerInstances: {
               ...disabledDefaultSlots("claudeAgent", "cursor", "grok", "opencode"),
@@ -3304,10 +3310,19 @@ it.layer(
             },
           });
           yield* Deferred.succeed(allowLazySettingsStream, undefined);
-          // Wait for the rebuilt offline snapshot after settings change before explicit refresh.
-          yield* Stream.runHead(
-            codexSnapshots.pipe(Stream.filter((provider) => provider.status === "error")),
+          // Wait for the settings-change rebuild in ProviderInstanceRegistry before explicit refresh.
+          let rebuiltCodexInstance = yield* instanceRegistry.getInstance(
+            ProviderInstanceId.make("codex"),
           );
+          while (
+            rebuiltCodexInstance === undefined ||
+            rebuiltCodexInstance === firstCodexInstance
+          ) {
+            yield* PubSub.take(instanceChanges);
+            rebuiltCodexInstance = yield* instanceRegistry.getInstance(
+              ProviderInstanceId.make("codex"),
+            );
+          }
           const refreshFiber = yield* registry
             .refresh(ProviderDriverKind.make("codex"))
             .pipe(Effect.forkChild);
