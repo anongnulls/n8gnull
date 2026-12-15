@@ -29,7 +29,7 @@ When the desktop bridge opens an SSH environment, the remote runner script (`~/.
 
 Install these build and runtime prerequisites on the remote host before building from source:
 
-- **Common (Linux and macOS):** Git, Bash, `just` 1.59.0, Node.js 26.15.0, `pnpm` 12.26.0, `curl`, `tar` with `xz` support, and `shasum` or `sha256sum`.
+- **Common (Linux and macOS):** Git, Bash, `just` 1.59.0, Node.js 26.15.0, `pnpm` 12.29.0, `curl`, `tar` with `xz` support, and `shasum` or `sha256sum`.
 - **Terminal native build:** Zig 0.17.0 (point `GHOSTTY_ZIG` at an existing executable or let `just install` fetch the pinned toolchain; supply a local terminal checkout via `GHOSTTY_SOURCE_DIR` if needed).
 - **Linux:** GCC, `pkg-config`, and `libsecret-1-dev` (Debian/Ubuntu) or equivalent libsecret development headers. Running `just check` also requires `iproute2`, `util-linux`, `strace`, and unprivileged user/network namespaces.
 - **macOS remote:** Xcode Command Line Tools, `sandbox-exec`, and `scriptc` 0.5.2 (`npm install --global scriptc@0.5.2`) when building the macOS `.app` target.

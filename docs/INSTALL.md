@@ -13,7 +13,7 @@ Ensure the following tools are installed before cloning the repository.
 - Git and Bash
 - `just` **1.59.0**
 - Node.js **26.15.0**
-- `pnpm` **12.26.0**
+- `pnpm` **12.29.0**
 - `curl`, `tar` with `xz` support, and `shasum` or `sha256sum`
 - Network access during initial dependency installation and first terminal WASM build (see [Offline / pre-seeded terminal build](#offline--pre-seeded-terminal-build) to supply Zig and terminal sources locally)
 

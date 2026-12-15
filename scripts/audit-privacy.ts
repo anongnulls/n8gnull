@@ -229,14 +229,21 @@ function checkDependencies(): void {
   }
   // Before installation require the same dependency inputs checked by the full audit.
   const patches = files.filter((file) => file.startsWith("patches/") && file.endsWith(".patch"));
-  const inputs = [...manifests, ...patches, "pnpm-lock.yaml", "pnpm-workspace.yaml", "strip-manifest.json"].sort();
+  const inputs = [
+    ...manifests,
+    ...patches,
+    ".pnpmfile.cjs",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "strip-manifest.json",
+  ].sort();
   const hash = NodeCrypto.createHash("sha256");
   for (const file of inputs) {
     const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
     hash.update(file + "\0" + NodeCrypto.createHash("sha256").update(bytes).digest("hex") + "\n");
   }
   const digest = hash.digest("hex");
-  if (digest !== "57a5219865a03917169f3adaf0df70c2f5af76cfdc9ff8acb6dd98f97365eb40") {
+  if (digest !== "d351748af17c3dba75f8e213653b2ae374995040347aebd267e9867ac43ec21c") {
     throw new Error("Dependency inputs changed. Review lockfile and manifests before updating the pin. SHA-256 " + digest);
   }
   if (sourceOnly) {

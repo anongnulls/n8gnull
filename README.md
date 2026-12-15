@@ -14,7 +14,7 @@ A coding workspace for the browser and macOS. A local Node.js server runs the ag
 
 Requirements for macOS and Linux:
 
-- Git, Bash, `just` 1.59.0, Node.js 26.15.0, `pnpm` 12.26.0, `curl`, `tar` (with `xz` support), and `shasum` or `sha256sum`.
+- Git, Bash, `just` 1.59.0, Node.js 26.15.0, `pnpm` 12.29.0, `curl`, `tar` (with `xz` support), and `shasum` or `sha256sum`.
 - On macOS (14 or later): Xcode Command Line Tools, `sandbox-exec`, and `scriptc` 0.5.2 (`npm install --global scriptc@0.5.2`).
 - On Linux: GCC, `iproute2`, `util-linux`, `strace`, and unprivileged user/network namespace support.
 
