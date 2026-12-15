@@ -45,7 +45,7 @@ jobs:
           sudo apt-get update -o Acquire::Languages=none \
             -o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false \
             -o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false
-          sudo apt-get install -y pkg-config libsecret-1-dev gcc iproute2 util-linux strace curl tar xz-utils
+          sudo apt-get install -y gcc iproute2 util-linux strace curl tar xz-utils
 
       - name: Install just 1.59.0
         shell: bash

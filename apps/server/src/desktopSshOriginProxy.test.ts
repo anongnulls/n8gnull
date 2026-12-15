@@ -163,6 +163,19 @@ it("refuses forged non-loopback Host headers and cross-site Sec-Fetch-Site on HT
   );
   assert.match(rebindWs, /^HTTP\/1\.1 403/u);
 
+  for (const headers of ["Connection: close", "Upgrade: websocket\r\nConnection: Upgrade"]) {
+    for (const origin of ["", "Origin: \r\n", "Origin: null\r\n"]) {
+      const denied = await rawRequest(
+        `GET /api/x HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${origin}${headers}\r\n\r\n`,
+      );
+      assert.match(denied, /^HTTP\/1\.1 403/u);
+    }
+    const wrongPort = await rawRequest(
+      `GET /api/x HTTP/1.1\r\nHost: 127.0.0.1:1\r\nOrigin: http://127.0.0.1:${UI_PORT}\r\n${headers}\r\n\r\n`,
+    );
+    assert.match(wrongPort, /^HTTP\/1\.1 403/u);
+  }
+
   const crossSiteWs = await rawRequest(
     `GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nSec-Fetch-Site: cross-site\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`,
   );

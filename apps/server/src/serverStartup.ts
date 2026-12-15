@@ -9,12 +9,13 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
-import { HttpRouter, HttpServer } from "effect/http";
+import { HttpRouter, HttpServerRequest, HttpServer } from "effect/http";
 
 import * as AsarSafeFileSystem from "./AsarSafeFileSystem.ts";
 import { resolveServerAuthPolicy } from "./auth/serverAuthPolicy.ts";
 import { layerBrowserApiCors } from "./browserApiCors.ts";
 import * as ServerConfig from "./config.ts";
+import { isDesktopStartupRequest } from "./desktopStartupHttp.ts";
 import { desktopAttachSecretPath } from "./desktopAttachSecret.ts";
 import {
   exemptLongUploadsFromRequestTimeout,
@@ -117,8 +118,24 @@ export const runServer = Layer.launch(
         yield* Effect.addFinalizer(() => fs.remove(attachSecretPath).pipe(Effect.ignore));
       }
       const backend = yield* Deferred.make<BackendHandler>();
+      const desktop = config.mode === "desktop" && config.desktopBootstrapToken !== undefined;
+      const auth = yield* Deferred.make<BackendHandler>();
+      let exchange: Deferred.Deferred<void> | undefined;
+      const route = Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const early =
+          desktop && isDesktopStartupRequest(request) && !(yield* Deferred.isDone(backend));
+        if (!early) return yield* yield* Deferred.await(backend);
+        if (request.method !== "POST" || exchange) return yield* yield* Deferred.await(auth);
+        const finished = yield* Deferred.make<void>();
+        exchange = finished;
+        return yield* Deferred.await(auth).pipe(
+          Effect.flatten,
+          Effect.ensuring(Deferred.succeed(finished, undefined)),
+        );
+      });
       const listener = HttpRouter.serve(
-        layerStartupRoutes(Deferred.await(backend).pipe(Effect.flatten)).pipe(
+        layerStartupRoutes(route).pipe(
           Layer.provide(layerBrowserApiCors),
           Layer.provide(layerHttpCompression),
         ),
@@ -128,8 +145,20 @@ export const runServer = Layer.launch(
         Effect.gen(function* () {
           const { address } = yield* HttpServer.HttpServer;
           signalListening(config, "port" in address ? address.port : config.port);
-          const { layerBackend } = yield* Effect.promise(() => import("./server.ts"));
-          return layerBackend(ownership, backend);
+          const runtime = Layer.unwrap(
+            Effect.gen(function* () {
+              // The import occupies the event loop. Let an in-flight desktop token
+              // exchange finish first, with a bound even if its client stalls.
+              if (exchange) yield* Deferred.await(exchange).pipe(Effect.timeoutOption("30 millis"));
+              const { layerBackend } = yield* Effect.promise(() => import("./server.ts"));
+              return layerBackend(ownership, backend);
+            }),
+          );
+          if (!desktop) return runtime;
+          const { layerDesktopAuth } = yield* Effect.promise(
+            () => import("./desktopAuthStartup.ts"),
+          );
+          return runtime.pipe(Layer.provide(layerDesktopAuth(auth)));
         }),
       ).pipe(Layer.provide(listener), Layer.provide(DatabaseMigrationProgress.layer));
     }),

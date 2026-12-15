@@ -131,234 +131,139 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 it.layer(layerTest)("CodexDriver", (it) => {
-  const checkManagedAccount = (replacementTiming: "unchanged" | "during-probe") =>
-    Effect.gen(function* () {
-      const instanceId = ProviderInstanceId.make("restored-managed-account");
-      const credentials = new Map<string, Uint8Array>();
-      const catalogTokens: Array<string | undefined> = [];
-      const probeEntered = yield* Deferred.make<void>();
-      const resumeProbe = yield* Deferred.make<void>();
-      const secrets = ServerSecretStore.ServerSecretStore.of({
-        get: (key) => Effect.sync(() => Option.fromUndefinedOr(credentials.get(key))),
-        set: (key, value) =>
-          Effect.sync(() => {
-            credentials.set(key, value);
-          }),
-        remove: (key) =>
-          Effect.sync(() => {
-            credentials.delete(key);
-          }),
-        create: () => Effect.die("unused"),
-        getOrCreateRandom: () => Effect.die("unused"),
-      });
-      yield* Effect.gen(function* () {
-        const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId);
-        const json = yield* encodeCredentials({
-          clientId: "oaiapp_test",
-          accessToken: "dummy-owned-access",
-          refreshToken: "dummy-refresh",
-          expiresAt: Number.MAX_SAFE_INTEGER,
-          earliestRefreshAt: null,
-          scopes: ["chatgpt.tokens.use.direct"],
-          subject: "test-user",
-          email: "account@example.test",
+  it.effect(
+    "persisted managed Codex instances fail fast without spawning a deleted token helper",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("restored-managed-account");
+        const credentials = new Map<string, Uint8Array>();
+        const secrets = ServerSecretStore.ServerSecretStore.of({
+          get: (key) => Effect.sync(() => Option.fromUndefinedOr(credentials.get(key))),
+          set: (key, value) =>
+            Effect.sync(() => {
+              credentials.set(key, value);
+            }),
+          remove: (key) =>
+            Effect.sync(() => {
+              credentials.delete(key);
+            }),
+          create: () => Effect.die("unused"),
+          getOrCreateRandom: () => Effect.die("unused"),
         });
-        yield* store.set(new TextEncoder().encode(json));
-        const replacement = yield* encodeCredentials({
-          clientId: "oaiapp_replacement",
-          subject: "replacement-user",
-          email: "replacement@example.test",
-          accessToken: "replacement-access",
-          refreshToken: "replacement-refresh",
-          expiresAt: Number.MAX_SAFE_INTEGER,
-          earliestRefreshAt: null,
-          scopes: ["chatgpt.tokens.use.direct"],
-        });
-        const replaceAccount = store.set(new TextEncoder().encode(replacement)).pipe(Effect.orDie);
-        const executable = {
-          executablePath: "/user/bin/codex",
-          managedVersionDirectory: null,
-          source: "local" as const,
-          version: "0.156.1",
-        };
-        const installation = yield* CodexInstallation.CodexInstallation;
-        const serverConfig = yield* ServerConfig.ServerConfig;
-        const sharedHome = NodePath.join(serverConfig.stateDir, "shared-codex-home");
-        const launches: Array<
-          Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
-        > = [];
-
-        let acquisitions = 0;
-        let failAcquire = false;
-        const acquire = () =>
-          Effect.suspend(() => {
-            if (failAcquire)
-              return Effect.fail(
-                new CodexInstallation.CodexInstallationError({
-                  operation: "acquire",
-                  detail: "The fixture runtime is unavailable",
-                }),
-              );
-            acquisitions++;
-            return Effect.succeed(executable);
+        yield* Effect.gen(function* () {
+          const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId);
+          const json = yield* encodeCredentials({
+            clientId: "oaiapp_test",
+            accessToken: "dummy-owned-access",
+            refreshToken: "dummy-refresh",
+            expiresAt: Number.MAX_SAFE_INTEGER,
+            earliestRefreshAt: null,
+            scopes: ["chatgpt.tokens.use.direct"],
+            subject: "test-user",
+            email: "account@example.test",
           });
-        const instance = yield* CodexDriver.create({
-          instanceId,
-          displayName: "Restored account",
-          enabled: true,
-          environment: [{ name: "OPENAI_API_KEY", value: "ambient-key", sensitive: true }],
-          config: { ...CodexDriver.defaultConfig(), setupMode: "managed", homePath: sharedHome },
-        }).pipe(
-          Effect.provideService(
-            CodexAdapterV2.CodexAppServerClientFactory,
-            CodexAdapterV2.CodexAppServerClientFactory.of({
-              open: (launch) =>
-                Effect.sync(() => launches.push(launch)).pipe(
-                  Effect.andThen(Effect.die("The fixture stops after recording the launch")),
-                ),
-            }),
-          ),
-          Effect.provideService(
-            CodexInstallation.CodexInstallation,
-            CodexInstallation.CodexInstallation.of({
-              ...installation,
-              managedDirectory: "unused-managed-installation",
-              resolve: () => Effect.succeed(executable),
-              acquire,
-            }),
-          ),
-          Effect.provideService(
-            ChildProcessSpawner.ChildProcessSpawner,
-            ChildProcessSpawner.make(() =>
-              Effect.gen(function* () {
-                if (replacementTiming === "during-probe") {
-                  yield* Deferred.succeed(probeEntered, undefined);
-                  yield* Deferred.await(resumeProbe);
-                }
-                return yield* PlatformError.badArgument({
-                  module: "ChildProcessSpawner",
-                  method: "spawn",
-                  description: "The fixture app-server is unavailable",
-                });
+          yield* store.set(new TextEncoder().encode(json));
+          const executable = {
+            executablePath: "/user/bin/codex",
+            managedVersionDirectory: null,
+            source: "local" as const,
+            version: "0.156.1",
+          };
+          const installation = yield* CodexInstallation.CodexInstallation;
+          const serverConfig = yield* ServerConfig.ServerConfig;
+          const sharedHome = NodePath.join(serverConfig.stateDir, "shared-codex-home");
+          const launches: Array<
+            Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
+          > = [];
+          let acquisitions = 0;
+
+          const instance = yield* CodexDriver.create({
+            instanceId,
+            displayName: "Restored account",
+            enabled: true,
+            environment: [{ name: "OPENAI_API_KEY", value: "ambient-key", sensitive: true }],
+            config: { ...CodexDriver.defaultConfig(), setupMode: "managed", homePath: sharedHome },
+          }).pipe(
+            Effect.provideService(
+              CodexAdapterV2.CodexAppServerClientFactory,
+              CodexAdapterV2.CodexAppServerClientFactory.of({
+                open: (launch) =>
+                  Effect.sync(() => launches.push(launch)).pipe(
+                    Effect.andThen(Effect.die("Managed Codex must not launch")),
+                  ),
               }),
+            ),
+            Effect.provideService(
+              CodexInstallation.CodexInstallation,
+              CodexInstallation.CodexInstallation.of({
+                ...installation,
+                managedDirectory: "unused-managed-installation",
+                resolve: () => Effect.succeed(executable),
+                acquire: () =>
+                  Effect.sync(() => {
+                    acquisitions++;
+                    return executable;
+                  }),
+              }),
+            ),
+          );
+
+          yield* TestClock.adjust("1 second");
+          const restored = yield* instance.snapshot.refresh;
+          expect(acquisitions).toBe(0);
+          expect(restored.models).toEqual([]);
+          expect(restored.status).toBe("error");
+          expect(restored.message).toMatch(/existing Codex CLI/);
+          expect(restored.auth.status).toBe("unknown");
+          expect(restored.auth.email).toBe("account@example.test");
+          expect(restored.setup?.canAuthenticate).toBe(false);
+          expect(Exit.isFailure(yield* instance.auth!.start("owner").pipe(Effect.exit))).toBe(true);
+          expect(acquisitions).toBe(0);
+
+          const scan = yield* instance.snapshotForCwd!(serverConfig.stateDir).pipe(Effect.exit);
+          expect(Exit.isFailure(scan)).toBe(true);
+
+          const openExit = yield* instance.orchestrationAdapter
+            .openSession({
+              threadId: ThreadId.make("managed-account-thread"),
+              providerSessionId: ProviderSessionId.make("managed-account-session"),
+              modelSelection: { instanceId, model: "gpt-5.4" },
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: serverConfig.stateDir,
+              }),
+            })
+            .pipe(Effect.scoped, Effect.exit);
+          expect(Exit.isFailure(openExit)).toBe(true);
+          expect(launches).toHaveLength(0);
+          expect(acquisitions).toBe(0);
+
+          yield* instance.auth!.logout(Effect.void);
+          expect(Option.isNone(yield* store.get)).toBe(true);
+        }).pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.sync(() =>
+                HttpClientResponse.fromWeb(
+                  request,
+                  request.url.endsWith("/revoke")
+                    ? new Response(null, { status: 200 })
+                    : Response.json({
+                        issuer: "https://auth.openai.com",
+                        authorization_endpoint: "https://auth.openai.com/api/accounts/authorize",
+                        token_endpoint: "https://auth.openai.com/api/accounts/oauth/token",
+                        jwks_uri: "https://auth.openai.com/jwks",
+                        revocation_endpoint: "https://auth.openai.com/revoke",
+                      }),
+                ),
+              ),
             ),
           ),
         );
-        const observedAccount = yield* Deferred.make<void>();
-        const disconnected = yield* instance.snapshot.streamChanges.pipe(
-          Stream.tap((provider) =>
-            provider.auth.status === "authenticated"
-              ? Deferred.succeed(observedAccount, undefined).pipe(Effect.asVoid)
-              : Effect.void,
-          ),
-          Stream.filter((provider) => provider.auth.status === "unauthenticated"),
-          Stream.runHead,
-          Effect.forkScoped,
-        );
-        yield* TestClock.adjust("1 second");
-        expect(acquisitions).toBe(0);
-        expect(catalogTokens).toEqual([]);
-        const refresh = yield* instance.snapshot.refresh.pipe(Effect.forkChild);
-        if (replacementTiming === "during-probe") {
-          yield* Deferred.await(probeEntered);
-          yield* replaceAccount;
-          yield* Deferred.succeed(resumeProbe, undefined);
-        }
-        const restored = yield* Fiber.join(refresh);
-        if (replacementTiming === "during-probe") {
-          expect(catalogTokens).toEqual([]);
-          expect(restored.models).toEqual([]);
-          expect(restored.auth.email).toBe("replacement@example.test");
-          expect(restored.auth.profileId).toBe("oaiapp_replacement");
-          return;
-        }
-        expect(acquisitions).toBe(1);
-        expect(catalogTokens).toEqual([]);
-        expect(restored.auth.email).toBe("account@example.test");
-        expect(restored.runtimePaths?.homePath).toBe(sharedHome);
-        expect(restored.runtimePaths?.shadowHomePath).toContain(
-          NodePath.join("providers", "codex", instanceId, "shadow"),
-        );
-        const scan = yield* instance.snapshotForCwd!(serverConfig.stateDir).pipe(Effect.exit);
-        expect(Exit.isFailure(scan)).toBe(true);
-        failAcquire = true;
-        const runtimeScan = yield* instance.snapshotForCwd!(serverConfig.stateDir).pipe(
-          Effect.exit,
-        );
-        failAcquire = false;
-        expect(Exit.isFailure(runtimeScan)).toBe(true);
-        yield* Deferred.await(observedAccount);
-
-        const threadId = ThreadId.make("managed-account-thread");
-        yield* instance.orchestrationAdapter
-          .openSession({
-            threadId,
-            providerSessionId: ProviderSessionId.make("managed-account-session"),
-            modelSelection: { instanceId, model: "gpt-5.4" },
-            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              cwd: serverConfig.stateDir,
-            }),
-          })
-          .pipe(Effect.scoped, Effect.exit);
-        expect(launches).toHaveLength(1);
-        const launch = launches[0]!;
-        expect(launch.settings.binaryPath).toBe(executable.executablePath);
-        expect(launch.settings.launchArgs).toContain("openai_token_sharing");
-        expect(launch.environment.ACCESS_TOKEN).toBeUndefined();
-        expect(launch.settings.launchArgs).toContain("__managed-chatgpt-token");
-        expect(launch.settings.launchArgs).not.toContain("dummy-owned-access");
-        expect(launch.environment.OPENAI_API_KEY).toBeUndefined();
-        expect(launch.environment.CODEX_HOME).toBe(launch.settings.homePath);
-        const before = yield* instance.auth!.subscribe("test-owner").pipe(Stream.runHead);
-        expect(Option.getOrThrow(before).phase).toBe("idle");
-        yield* instance.auth!.logout(Effect.void);
-        const after = Option.getOrThrow(yield* Fiber.join(disconnected));
-        expect(after.auth.status).toBe("unauthenticated");
-        expect(after.auth.email).toBeUndefined();
-        expect(after.installed).toBe(true);
-        expect(after.models).toEqual([]);
-        expect(Option.isNone(yield* store.get)).toBe(true);
-        const signedOutScan = yield* instance.snapshotForCwd!(serverConfig.stateDir);
-        expect(signedOutScan.skills).toEqual([]);
-      }).pipe(
-        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
-        Effect.provideService(
-          HttpClient.HttpClient,
-          HttpClient.make((request) =>
-            Effect.sync(() => {
-              expect([
-                "https://auth.openai.com/.well-known/openid-configuration",
-                "https://auth.openai.com/revoke",
-                "https://api.openai.com/v1/models",
-              ]).toContain(request.url);
-              if (request.url.endsWith("/models")) {
-                catalogTokens.push(request.headers.authorization);
-                return HttpClientResponse.fromWeb(request, Response.json({ models: [] }));
-              }
-              return HttpClientResponse.fromWeb(
-                request,
-                request.url.endsWith("/revoke")
-                  ? new Response(null, { status: 200 })
-                  : Response.json({
-                      issuer: "https://auth.openai.com",
-                      authorization_endpoint: "https://auth.openai.com/api/accounts/authorize",
-                      token_endpoint: "https://auth.openai.com/api/accounts/oauth/token",
-                      jwks_uri: "https://auth.openai.com/jwks",
-                      revocation_endpoint: "https://auth.openai.com/revoke",
-                    }),
-              );
-            }),
-          ),
-        ),
-      );
-    }).pipe(Effect.scoped);
-  // regression: a sign-in that replaces the account mid-probe must not label the old
-  // account's catalog with the new identity.
-  it.effect.each(["unchanged", "during-probe"] as const)(
-    "managed catalog keeps its account label and token together: %s",
-    checkManagedAccount,
+      }).pipe(Effect.scoped),
   );
 
   it.effect.skipIf(windowsHost)(
@@ -654,6 +559,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const capabilities = yield* instance.snapshot
           .resolveMaintenance()
           .pipe(Effect.provideService(HostProcess.Environment, { PATH: "" }));
+        expect(capabilities.lookupLatestVersion).toBeUndefined();
+        expect(yield* resolveLatestProviderVersion(capabilities)).toBeNull();
         const latestVersion = yield* resolveLatestProviderVersion(capabilities).pipe(
           Effect.provideServiceEffect(
             ProviderLatestVersions.ProviderLatestVersions,

@@ -166,10 +166,11 @@
       "bundles": [
         "web"
       ],
-      "license": "MIT",
+      "license": "MIT AND OFL-1.1 AND CC-BY-4.0 AND Apache-2.0 AND Unlicense",
       "name": "Symbols Nerd Font Mono",
-      "noticeFile": "apps/web/src/terminal/ghostty/fonts/LICENSE",
-      "sourceUrl": "https://github.com/ryanoasis/nerd-fonts"
+      "noticeFile": "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt",
+      "sourceUrl": "https://github.com/ryanoasis/nerd-fonts/tree/v3.4.0/patched-fonts/NerdFontsSymbolsOnly",
+      "version": "3.4.0"
     },
     {
       "bundles": [
@@ -349,6 +350,18 @@
             "qcms_bg.wasm (QCMS color management) and quickjs-eval.wasm (QuickJS PDF scripting engine)."
           ]
         }
+      ]
+    },
+    {
+      "bundles": [
+        "source"
+      ],
+      "license": "BSD-3-Clause",
+      "name": "Hyprland Wayland protocol specifications (hyprland-toplevel-export-v1, hyprland-toplevel-mapping-v1)",
+      "noticeFile": "native/hyprland-snap-shot/protocols/LICENSE",
+      "sourceUrl": "https://github.com/hyprwm/hyprland-protocols",
+      "includeInBundles": [
+        "desktop"
       ]
     }
   ],

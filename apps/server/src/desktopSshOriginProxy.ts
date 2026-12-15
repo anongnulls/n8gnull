@@ -35,29 +35,13 @@ const HOP_BY_HOP_HEADERS = [
 
 const ALLOWED_SEC_FETCH_SITES = new Set(["same-origin", "same-site", "none"]);
 
-function isAllowedLoopbackHostHeader(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return false;
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (!trimmed || /[@/?#\s]/.test(trimmed)) return false;
-  try {
-    const parsed = new URL(`http://${trimmed}`);
-    if (
-      parsed.username !== "" ||
-      parsed.password !== "" ||
-      !/^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(trimmed)
-    ) {
-      return false;
-    }
-    if (parsed.port !== "") {
-      const port = Number(parsed.port);
-      if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
+function isAllowedLoopbackHostHeader(request: NodeHttp.IncomingMessage): boolean {
+  const host = request.headers.host?.trim().toLowerCase();
+  const port = request.socket.localPort;
+  return (
+    !!port &&
+    (host === `127.0.0.1:${port}` || host === `localhost:${port}` || host === `[::1]:${port}`)
+  );
 }
 
 function isAllowedSecFetchSite(secFetchSite: string | ReadonlyArray<string> | undefined): boolean {
@@ -92,11 +76,10 @@ export function startSshOriginProxy(options: SshOriginProxyOptions): Promise<Ssh
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
   };
-  const originAllowed = (origin: string | undefined) =>
-    origin === undefined || options.isAllowedOrigin(origin);
+  const originAllowed = (origin: string | undefined) => !!origin && options.isAllowedOrigin(origin);
 
   const server = NodeHttp.createServer((request, response) => {
-    if (!isAllowedLoopbackHostHeader(request.headers.host)) {
+    if (!isAllowedLoopbackHostHeader(request)) {
       response.writeHead(403, { "content-type": "text/plain" });
       response.end("Forbidden: missing or non-loopback Host header rejected.");
       return;
@@ -151,7 +134,7 @@ export function startSshOriginProxy(options: SshOriginProxyOptions): Promise<Ssh
   server.on("connection", track);
   server.on("upgrade", (request: NodeHttp.IncomingMessage, socket: NodeNet.Socket, head) => {
     if (
-      !isAllowedLoopbackHostHeader(request.headers.host) ||
+      !isAllowedLoopbackHostHeader(request) ||
       !isAllowedSecFetchSite(request.headers["sec-fetch-site"]) ||
       !originAllowed(request.headers.origin)
     ) {

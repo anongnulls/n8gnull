@@ -295,6 +295,8 @@
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_LICENSES.txt",
+    "native/hyprland-snap-shot/protocols/LICENSE",
+    "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt",
     "third-party-licenses.config.json",
     "scripts/sync-third-party-license-notices.ts",
     "scripts/licenses/caniuse-lite.LICENSE",

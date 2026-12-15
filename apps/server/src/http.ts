@@ -27,14 +27,13 @@ import {
   HTML_RENDER_FULLSCREEN_PARAM,
 } from "@t3tools/shared/htmlRender";
 import { hostPreviewMimeTypeFromExtension } from "@t3tools/shared/filePreview";
-import {
-  DESKTOP_READINESS_CHALLENGE_MAX_LENGTH,
-  DESKTOP_READINESS_CHALLENGE_PARAM,
-  DESKTOP_READINESS_PROOF_PATH,
-  desktopReadinessProof,
-} from "@t3tools/shared/desktopReadinessProof";
+import { API_MAX_BODY_BYTES } from "./desktopStartupHttp.ts";
+export {
+  API_MAX_BODY_BYTES,
+  layerApiBodyLimit,
+  layerDesktopReadinessProofRoute,
+} from "./desktopStartupHttp.ts";
 import { decodeOtlpTraceRecords } from "@t3tools/shared/observability";
-import * as ByteSize from "effect/ByteSize";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -52,7 +51,6 @@ import {
   HttpServerRequest,
   HttpServerRespondable,
 } from "effect/http";
-import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import type { OtlpTracer } from "effect/observability";
 
@@ -84,8 +82,6 @@ import { OTLP_TRACES_PROXY_PATH } from "./requestTracing.ts";
 export { layerBrowserApiCors } from "./browserApiCors.ts";
 export { withRootRequestSpans, withUntracedRequests } from "./requestTracing.ts";
 export { layerHttpCompression, layerStaticAndDevRoute } from "./staticHttp.ts";
-
-
 
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Strict zero-egress CSP for served HTML workspace files and click-to-open html_render artifacts.
@@ -455,12 +451,6 @@ export const assetFileResponse = Effect.fn("assetFileResponse")(function* (
   return HttpServerResponse.setHeader(response, "etag", headers.ETag);
 });
 
-// The default body limit for API routes. Routes that take more set their own limit.
-export const API_MAX_BODY_BYTES = 1024 * 1024;
-export const layerApiBodyLimit = HttpRouter.middleware(
-  Effect.provideService(HttpIncomingMessage.MaxBodySize, ByteSize.bytes(API_MAX_BODY_BYTES)),
-).layer;
-
 export const authenticateRawRouteWithScope =
   /* Request instrumentation already owns the span; keep this helper in that context. */
   Effect.fnUntraced(function* (
@@ -497,29 +487,6 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
         return yield* serverEnvironment.getDescriptor;
       }),
     );
-  }),
-);
-
-// Answers only for a launch that was handed a readiness secret, so the desktop app can tell the
-// backend it started from any other listener at the same address.
-export const layerDesktopReadinessProofRoute = HttpRouter.add(
-  "GET",
-  DESKTOP_READINESS_PROOF_PATH,
-  Effect.gen(function* () {
-    const config = yield* ServerConfig.ServerConfig;
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const secret = config.desktopReadinessSecret;
-    const challenge = Option.getOrUndefined(requestUrl(request))?.searchParams.get(
-      DESKTOP_READINESS_CHALLENGE_PARAM,
-    );
-    if (
-      secret === undefined ||
-      !challenge ||
-      challenge.length > DESKTOP_READINESS_CHALLENGE_MAX_LENGTH
-    ) {
-      return HttpServerResponse.empty({ status: 404 });
-    }
-    return HttpServerResponse.text(yield* desktopReadinessProof(secret, challenge));
   }),
 );
 

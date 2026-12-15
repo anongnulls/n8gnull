@@ -4,6 +4,8 @@
 
 > **100% Source-Only — Zero Prebuilt Binaries — No Official npm, PyPI, crates.io, or Homebrew Packages:** The only canonical source repository is `https://github.com/tenignull/n8gnull`. Do not install prebuilt binaries or third-party package registry listings claiming to be `n8gnull`. Verify signed Git commits and tags locally with `git verify-tag` / `git verify-commit` (never GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`.
 
+Before building, [verify the baseline tag and current commit](SECURITY.md#verify-a-fresh-clone).
+
 > **Non-Redistributable Local `.app` Build Notice:** Local builds from source install third-party dependencies including `@anthropic-ai/claude-agent-sdk` (unmodified, externalized in `node_modules` with Anthropic's verbatim `LICENSE.md`, governed by Anthropic Commercial / SDK Terms) and copy your local Node.js runtime and linked local Homebrew dynamic libraries into `n8gnull.app/Contents/Helpers/`. Locally built `.app` bundles are for personal local use only and must not be redistributed. See [NOTICE](NOTICE) and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
 
 A coding workspace for the browser and macOS. A local Node.js server runs the agent sessions and terminals. The native app uses Cocoa and WKWebView.
@@ -14,7 +16,7 @@ Requirements for macOS and Linux:
 
 - Git, Bash, `just` 1.59.0, Node.js 26.15.0, `pnpm` 12.26.0, `curl`, `tar` (with `xz` support), and `shasum` or `sha256sum`.
 - On macOS (14 or later): Xcode Command Line Tools, `sandbox-exec`, and `scriptc` 0.5.2 (`npm install --global scriptc@0.5.2`).
-- On Linux: GCC, `iproute2`, `util-linux`, `strace`, and unprivileged user/network namespace support (plus `pkg-config` and `libsecret-1-dev` on Debian/Ubuntu).
+- On Linux: GCC, `iproute2`, `util-linux`, `strace`, and unprivileged user/network namespace support.
 
 ```sh
 git clone https://github.com/tenignull/n8gnull.git
@@ -43,7 +45,7 @@ For full build, linking, offline and troubleshooting steps, see [docs/INSTALL.md
 - The remote ACP registry is disabled. Local ACP integration, managed downloads and cross-provider handoffs remain unverified.
 - For custom worktree commands in `n8gnull.json`, review the script before approving it. Update any earlier variable names to `N8GNULL_PROJECT_ROOT`, `N8GNULL_WORKTREE_ROOT`, `N8GNULL_WORKTREE_PROJECT_PATH`, `N8GNULL_WORKTREE_BRANCH`, `N8GNULL_WORKTREE_BASE` and `N8GNULL_WORKTREE_REPOSITORIES`. Setup and teardown scripts can use `N8GNULL_WORKTREE_PATH`. To select an interactive shell use `N8GNULL_TERMINAL_SHELL`. Existing project files and scripts are left untouched.
 - If you maintain a tool allowlist, review the built-in MCP server names `0-local` and `0-local-direct` and the tools you intend to allow. Restart active sessions after changing provider policy.
-- For a Codex subscription, open **Settings → Providers → Codex**, select **Use existing CLI** and confirm the provider home belongs to the intended account. In-app managed sign-in lacks the helper required to run a task. A saved account or a successful sign-in alone does not establish that the account can run a task.
+- For a Codex subscription, open **Settings → Providers → Codex**, select **Use existing CLI** and confirm the provider home belongs to the intended account. Legacy managed profiles cannot start tasks. Sign in through the selected CLI in its isolated profile. A saved account or a successful sign-in alone does not establish that the account can run a task.
 - Use Git locally or choose an explicit fetch or pull. The built-in remote hosting adapters are absent, so their account sign-in, issue lookup and pull request tools are unavailable.
 - Device automation and the built-in feedback submission tool are unavailable. To report a problem, follow [the reporting guide](SECURITY.md).
 - The fork omits the mobile clients, hosted relay, desktop updater and bundled Jira and Linear integrations. Rebuild from source to update.

@@ -158,7 +158,7 @@ The following upstream packages are NOT included in n8gnull:
   ...mergedEntries.map(formatEntry),
 ];
 
-await NodeFSP.writeFile(outputFile, `${sections.join("\n\n")}\n`, "utf8");
+await NodeFSP.writeFile(outputFile, `${sections.join("\n\n").replace(/\r\n?/g, "\n")}\n`, "utf8");
 console.log(
   `[licenses:sync] Wrote ${NodePath.relative(REPO_ROOT, outputFile)} (${String(mergedEntries.length)} notices).`,
 );

@@ -51,6 +51,13 @@ governed by their own licenses and terms, including:
     are strictly excluded from standard_fonts bundling).
   - WASM decoders: jbig2.wasm (BSD-3-Clause / Apache-2.0), openjpeg.wasm
     (BSD-2-Clause), qcms_bg.wasm (MIT), quickjs-eval.wasm (MIT / Apache-2.0).
+- Symbols Nerd Font Mono 3.4.0 is a WOFF2 conversion of the Nerd Fonts
+  monospaced symbols font. It includes Material Design Icons (Apache-2.0),
+  with U+F1522 corrected by Nerd Fonts. See SymbolsNerdFontMono-OFL.txt
+  for font copyrights, reserved names, component licenses and changes.
+- The source includes Hyprland Wayland protocol specifications (BSD-3-Clause).
+  Copyright © 2022 Vaxry and © 2025 WhySoBad. See the adjacent LICENSE in
+  native/hyprland-snap-shot/protocols/ for both texts.
 - Additional third-party license texts, weak-copyleft source availability
   pointers (including MPL-2.0 dev tool lightningcss, CC-BY-4.0 dev dependency
   caniuse-lite, and SIL OFL 1.1 font notices), and provider Terms of Service

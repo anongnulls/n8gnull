@@ -7,6 +7,8 @@ export interface ProviderMaintenanceCapabilities {
   readonly update: ProviderMaintenanceCommandAction | null;
   /** undefined defers to npm; null means the installer could not determine the latest version. */
   readonly latestVersion?: string | null;
+  /** A manual install may show cached information without contacting a registry. */
+  readonly cachedAdvisoryOnly?: boolean;
   /**
    * Deferred until update checks are enabled; `null` falls back to
    * `latestVersion`, then npm.

@@ -1,14 +1,26 @@
 import * as NodeAssert from "node:assert/strict";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 import * as NodeTest from "node:test";
 
 import {
+  auditInstalledPackageLicenses,
+  auditOAuthClientIds,
+  evaluateSpdxTier3,
   inspectRepository,
   checkLock,
   maskActions,
   defaultColors,
   localPath,
   validateFiles,
+  fontNotice,
+  validateFont,
+  validateNoticeCopies,
+  validateSdkSources,
+  validateSdkLock,
+  validateServerChunks,
+  validatePackagedSdk,
   validateMetadata,
   validateRecipes,
   validateWorkflow,
@@ -27,6 +39,13 @@ NodeTest.test("manifests agree on the upstream and declare complete rules", () =
     ([contract]) => { contract.commands.check = "just build"; },
     ([contract]) => { contract.refPolicy.allowSha = "true"; },
     ([contract]) => { contract.other = true; },
+    ([contract]) => { delete contract.historyMode; },
+    ([, strip]) => { strip.historyMode = "upstream-ancestry"; },
+    ([, strip]) => { delete strip.allowedSourceOnlyExternalDeps; },
+    ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].package = "@vendor/unknown"; },
+    ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].noticeRef = "LICENSE"; },
+    ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].strippedOptionalDeps = []; },
+    ([, strip]) => { strip.allowedSourceOnlyExternalDeps[0].externalizedIn = ["README.md"]; },
     ([, strip]) => { strip.upstreamBaselineTag += "-old"; },
     ([, strip]) => { strip.bannedDependencies.js = []; },
     ([, strip]) => { delete strip.bannedDomains; },
@@ -117,6 +136,7 @@ NodeTest.test("development resolutions cannot enter the runtime dependency tree"
   NodeAssert.throws(() => checkLock(lock, new Set([pkg]), new Set(), ["."]), /invalid resolution/);
   lock.snapshots["widget@1.0.0"].optionalDependencies = { alias: pkg + "@2.0.0" };
   NodeAssert.throws(check, /runtime dependency/);
+  NodeAssert.throws(() => checkLock(lock, new Set(), new Set(["@example/*"]), ["."]), /runtime dependency/);
   delete lock.snapshots["widget@1.0.0"];
   NodeAssert.throws(check, /missing lock snapshot/);
   lock.importers = {};
@@ -183,4 +203,215 @@ NodeTest.test("multi-tone chrome SVGs require data-chrome-icon and grayscale CSS
     /data-chrome-icon/,
   );
   NodeAssert.ok(!defaultColors("apps/web/src/components/Icons.tsx", okSvg, css).includes("#087CFA"));
+});
+
+NodeTest.test("SPDX Tier-3 evaluator blocks strong copyleft, source-available, and Commons-Clause while respecting OR and BSL-1.0", () => {
+  // Permissive, Boost BSL-1.0, LGPL, and permissive-OR dual licenses pass.
+  for (const ok of [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSL-1.0",
+    "LGPL-2.1-or-later",
+    "(MIT OR GPL-3.0-or-later)",
+    "(MPL-2.0 OR Apache-2.0)",
+    "(Apache-2.0 AND OFL-1.1)",
+  ]) {
+    NodeAssert.equal(evaluateSpdxTier3(ok).status, "ok", `expected ok for ${ok}`);
+  }
+  // Tier-3 tokens are hard-blocked (including AND with MIT, OR of two Tier-3 licenses, and Commons-Clause).
+  for (const blocked of [
+    "GPL-3.0-only",
+    "GPL-2.0-or-later",
+    "AGPL-3.0-only",
+    "SSPL-1.0",
+    "BSL-1.1",
+    "BUSL-1.1",
+    "FSL-1.1-MIT",
+    "CC-BY-NC-4.0",
+    "PolyForm-Noncommercial-1.0.0",
+    "UNLICENSED",
+    "NOASSERTION",
+    "MIT WITH",
+    "Apache-2.0 WITH unapproved-exception",
+    "MIT and GPL-3.0-only",
+    "MIT AND NO-PERMISSION",
+    "Apache-2.0 WITH Commons-Clause",
+    "(MIT AND GPL-3.0-only)",
+    "(GPL-2.0-only OR AGPL-3.0-only)",
+  ]) {
+    NodeAssert.equal(evaluateSpdxTier3(blocked).status, "hard-tier3", `expected hard-tier3 for ${blocked}`);
+  }
+  // Malformed SPDX expressions (trailing OR/AND, unexpected EOF, empty/unbalanced parens) MUST fail closed.
+  for (const malformed of [
+    "GPL-3.0-only OR",
+    "MIT OR",
+    "(GPL-3.0-only OR )",
+    "(GPL-3.0-only OR)",
+    "GPL-3.0-only OR ()",
+    "OR MIT",
+    "MIT AND",
+    "(MIT",
+    "MIT )",
+    "()",
+    "MIT (GPL-3.0-only)",
+    "MIT OR OR Apache-2.0",
+  ]) {
+    NodeAssert.equal(
+      evaluateSpdxTier3(malformed).status,
+      "hard-tier3",
+      `expected fail-closed hard-tier3 for malformed expression: ${malformed}`,
+    );
+  }
+  NodeAssert.equal(evaluateSpdxTier3("SEE LICENSE IN README.md").status, "source-only-exception");
+});
+
+NodeTest.test("installed package license audit rejects Tier-3 and unapproved custom licenses", () => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "n8gnull-lic-audit-"));
+  try {
+    const gplDir = NodePath.join(tmp, "node_modules", ".pnpm", "evil@1.0.0", "node_modules", "evil");
+    const customDir = NodePath.join(tmp, "node_modules", ".pnpm", "sdk@1.0.0", "node_modules", "@vendor", "sdk");
+    const dualDir = NodePath.join(tmp, "node_modules", ".pnpm", "dual@1.0.0", "node_modules", "dual");
+    NodeFS.mkdirSync(gplDir, { recursive: true });
+    NodeFS.mkdirSync(customDir, { recursive: true });
+    NodeFS.mkdirSync(dualDir, { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(gplDir, "package.json"), JSON.stringify({ name: "evil", version: "1.0.0", license: "GPL-3.0-only" }));
+    NodeFS.writeFileSync(NodePath.join(customDir, "package.json"), JSON.stringify({ name: "@vendor/sdk", version: "1.0.0", license: "SEE LICENSE IN README.md" }));
+    NodeFS.writeFileSync(NodePath.join(dualDir, "package.json"), JSON.stringify({ name: "dual", version: "1.0.0", license: "(MIT OR GPL-3.0-or-later)" }));
+
+    // Without allowlist, both evil (hard Tier-3) and @vendor/sdk (unapproved custom) fail; dual passes.
+    const unapproved = auditInstalledPackageLicenses(tmp, { allowedSourceOnlyExternalDeps: [] }, []);
+    NodeAssert.equal(unapproved.violations.length, 2);
+    // Even if evil is added to allowedSourceOnlyExternalDeps, hard Tier-3 is NEVER exempted; @vendor/sdk is exempted.
+    const approved = auditInstalledPackageLicenses(
+      tmp,
+      { allowedSourceOnlyExternalDeps: [{ package: "@vendor/sdk" }, { package: "evil" }] },
+      [],
+    );
+    NodeAssert.equal(approved.violations.length, 1);
+    NodeAssert.match(approved.violations[0].detail, /evil@1\.0\.0/);
+  } finally {
+    NodeFS.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+NodeTest.test("Group-1 OAuth client IDs are unconditionally rejected and embedded IDs require strip-manifest allowlist", () => {
+  const googleClientId = "123456789012-abcdefghijklmnopqrstuvwxyz123456.apps.googleusercontent.com";
+  const githubClientId = "Iv1.0123456789abcdef";
+  const embeddedId = "oaiapp_exampleclient123";
+
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${googleClientId}";`, [googleClientId]).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${githubClientId}";`, [githubClientId]).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const ua = "GitHubCopilotChat/1.0";`, []).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${embeddedId}";`, []).length, 1);
+  NodeAssert.equal(auditOAuthClientIds(`const id = "${embeddedId}";`, [embeddedId]).length, 0);
+
+  // validateMetadata rejects Group-1 OAuth IDs in allowedOAuthClientIds and hard Tier-3 in allowedSourceOnlyExternalDeps.
+  const badOAuth = structuredClone(metadata);
+  badOAuth[1].allowedOAuthClientIds = [googleClientId];
+  NodeAssert.throws(() => validateMetadata(...badOAuth), /Group-1/);
+
+  const badTier3 = structuredClone(metadata);
+  badTier3[1].allowedSourceOnlyExternalDeps[0].license = "GPL-3.0-only";
+  NodeAssert.throws(() => validateMetadata(...badTier3), /Tier-3/);
+});
+
+NodeTest.test("binary inventory includes native code, models, documents, fonts and other media", () => {
+  for (const ext of ["wasm", "node", "SO", "pdf", "woff2", "onnx", "mp3", "mp4", "dmg", "png"]) {
+    NodeAssert.throws(() => validateFiles(["AGENTS.md", "data/new." + ext], metadata[1]), /unpinned binary/);
+  }
+  for (const name of ["gsap", "nvidia-tools", "@photon-ai/slack"]) {
+    const lock = { lockfileVersion: "9.0", importers: { ".": {} }, packages: { [name + "@1"]: {} }, snapshots: { [name + "@1"]: {} } };
+    NodeAssert.throws(() => checkLock(lock, new Set(), new Set([name]), ["."]), /disallowed lockfile package/);
+  }
+});
+
+NodeTest.test("a generic license or a stale copy cannot satisfy a font notice", () => {
+  const font = "src/SymbolsNerdFontMono-Regular.woff2";
+  const notice = fontNotice(font);
+  NodeAssert.equal(notice, "src/SymbolsNerdFontMono-OFL.txt");
+  NodeAssert.throws(() => validateFont(notice, "MIT License"), /incomplete font notice/);
+  const ofl = JSON.parse(NodeFS.readFileSync(new URL("../third-party-licenses/spdx/v3.28.0/OFL-1.1.json", import.meta.url))).licenseText;
+  validateFont("src/Example-OFL.txt", ofl);
+  NodeAssert.throws(() => validateFont("src/Example-OFL.txt", ofl.replace("redistributed", "")), /incomplete font notice/);
+  NodeAssert.throws(() => validateFont(notice, ofl), /missing symbol font/);
+  const copy = (file) => file.startsWith("out/") ? "notice\r\n" : "notice\n";
+  validateNoticeCopies([font], "out", copy);
+  NodeAssert.throws(() => validateNoticeCopies([font], "out", (file) =>
+    file === "out/SymbolsNerdFontMono-OFL.txt" ? "obsolete" : copy(file)), /stale or empty/);
+});
+
+NodeTest.test("the SDK must remain external and disclosed in all public notices", () => {
+  const entry = metadata[1].allowedSourceOnlyExternalDeps[0];
+  const read = (file) => NodeFS.readFileSync(new URL("../" + file, import.meta.url), "utf8");
+  validateSdkSources(entry, [], read);
+  for (const file of [...entry.externalizedIn, "NOTICE", "README.md", "THIRD_PARTY_LICENSES.txt"]) {
+    NodeAssert.throws(() => validateSdkSources(entry, [], (path) =>
+      path === file ? read(path).replaceAll(entry.package, "unused").replaceAll("neverBundle:", "ignored:") : read(path)),
+    /must keep|missing local build/);
+  }
+  NodeAssert.throws(() => validateSdkSources(entry, ["patches/@anthropic-ai__claude-agent-sdk.patch"], read), /patched SDK/);
+});
+
+NodeTest.test("the lock and workspace must remove every optional SDK binary", () => {
+  const entry = metadata[1].allowedSourceOnlyExternalDeps[0];
+  const sdk = entry.package;
+  const optionalDependencies = Object.fromEntries(entry.strippedOptionalDeps.map((name) => [name, "1"]));
+  const overrides = Object.fromEntries(entry.strippedOptionalDeps.map((name) => [sdk + ">" + name, "-"]));
+  const installed = { name: sdk, version: "1", license: "SEE LICENSE IN README.md", optionalDependencies };
+  const lock = { packages: { [sdk + "@1"]: {} }, snapshots: {}, overrides };
+  const check = () => validateSdkLock(entry, { overrides }, lock, installed);
+  check();
+  lock.patchedDependencies = { [sdk + "@1"]: {} };
+  NodeAssert.throws(check, /patched SDK/);
+  delete lock.patchedDependencies;
+  const [name] = entry.strippedOptionalDeps;
+  lock.snapshots[name + "@1"] = {};
+  NodeAssert.throws(check, /platform binary resolved/);
+  delete lock.snapshots[name + "@1"];
+  delete overrides[sdk + ">" + name];
+  NodeAssert.throws(check, /missing platform binary exclusion/);
+});
+
+NodeTest.test("the emitted server must actually import the SDK and never inline SDK modules", () => {
+  const sdk = metadata[1].allowedSourceOnlyExternalDeps[0].package;
+  const map = (source) => ["runtime.mjs.map", JSON.stringify({ sources: [source] })];
+  const chunk = ["runtime.mjs", 'import {query} from "' + sdk + '";'];
+  validateServerChunks([chunk, map("../src/runtime.ts")]);
+  NodeAssert.throws(() => validateServerChunks([chunk, map("../node_modules/" + sdk + "/sdk.mjs")]), /bundled SDK/);
+  NodeAssert.throws(() => validateServerChunks([["runtime.mjs", JSON.stringify({ sdk })], map("../src/runtime.ts")]), /external SDK import/);
+});
+
+NodeTest.test("the local app must retain the SDK code and license verbatim", (t) => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "sdk-check-"));
+  t.after(() => NodeFS.rmSync(tmp, { recursive: true, force: true }));
+  const [source, packaged] = ["source", "packaged"].map((name) => NodePath.join(tmp, name));
+  for (const path of [source, packaged]) {
+    NodeFS.mkdirSync(path);
+    NodeFS.writeFileSync(NodePath.join(path, "package.json"), JSON.stringify({ main: "sdk.mjs" }));
+    NodeFS.writeFileSync(NodePath.join(path, "sdk.mjs"), "export {};");
+    NodeFS.writeFileSync(NodePath.join(path, "LICENSE.md"), "sample");
+  }
+  validatePackagedSdk(source, packaged);
+  NodeFS.writeFileSync(NodePath.join(packaged, "sdk.mjs"), "export const test = true;");
+  NodeAssert.throws(() => validatePackagedSdk(source, packaged), /modified SDK file/);
+  NodeFS.writeFileSync(NodePath.join(packaged, "sdk.mjs"), "export {};");
+  NodeFS.writeFileSync(NodePath.join(packaged, "LICENSE.md"), "");
+  NodeAssert.throws(() => validatePackagedSdk(source, packaged), /modified SDK file/);
+});
+
+NodeTest.test("legacy license arrays, undeclared weak licenses and missing metadata fail closed", (t) => {
+  const tmp = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "license-check-"));
+  t.after(() => NodeFS.rmSync(tmp, { recursive: true, force: true }));
+  const dep = NodePath.join(tmp, "node_modules", "widget");
+  NodeFS.mkdirSync(dep, { recursive: true });
+  const audit = (metadata, strip = {}) => {
+    NodeFS.writeFileSync(NodePath.join(dep, "package.json"), JSON.stringify({ name: "widget", version: "1", ...metadata }));
+    return auditInstalledPackageLicenses(tmp, strip).violations.length;
+  };
+  NodeAssert.equal(audit({ licenses: ["MIT", "GPL-3.0-only"] }), 1);
+  NodeAssert.equal(audit({}), 1);
+  NodeAssert.equal(audit({ license: "MPL-2.0" }), 1);
+  NodeAssert.equal(audit({ license: "MPL-2.0 OR Apache-2.0" }), 0);
+  NodeAssert.equal(audit({ license: "MPL-2.0" }, { allowedWeakCopyleft: [{ package: "widget" }] }), 0);
 });

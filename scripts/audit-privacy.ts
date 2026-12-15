@@ -103,44 +103,17 @@ const USER_FACING_BRAND_LEAKAGE_PATTERNS: ReadonlyArray<PatternSpec> = [
   },
 ];
 
-const CANONICAL_MIT_PERMISSION_BLOCK = [
-  "Permission is hereby granted, free of charge, to any person obtaining a copy",
-  'of this software and associated documentation files (the "Software"), to deal',
-  "in the Software without restriction, including without limitation the rights",
-  "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
-  "copies of the Software, and to permit persons to whom the Software is",
-  "furnished to do so, subject to the following conditions:",
-  "",
-  "The above copyright notice and this permission notice shall be included in all",
-  "copies or substantial portions of the Software.",
-  "",
-  'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
-  "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
-  "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
-  "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
-  "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
-  "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
-  "SOFTWARE.",
-].join("\n");
-
 const PROVENANCE_AND_LEAK_PATTERNS: ReadonlyArray<PatternSpec> = [
   { pattern: /sourceMappingURL=data:/i, label: "Inline base64 sourcemap in tracked source" },
   { pattern: /anthropic\.slack\.com/i, label: "Internal corporate Slack reference" },
   { pattern: /\.slack\.com\/archives\//i, label: "Internal Slack archive URL" },
   { pattern: /\bCLAUDE_CODE_DISABLE_MOUSE\b/, label: "Leaked internal marker" },
   { pattern: /\bCLAUDE_CODE_ACCESSIBILITY\b/, label: "Leaked internal marker" },
-  { pattern: /\bGitHubCopilotChat\//, label: "Spoofed third-party OAuth/client header" },
   {
     pattern: /\b681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j\b|\b1071006060591-tmhssin2h21lcre235vtolojh4g403ep\b/,
     label: "Upstream registered Google OAuth client ID",
   },
 ];
-
-const TIER3_DISALLOWED_LICENSE_RE =
-  /\b(?:A?GPL|SSPL|BSL|BUSL|FSL|PolyForm|Elastic-2\.0|Commons-Clause|UNLICENSED)\b|CC-BY-NC/i;
-const TIER3_DISALLOWED_PACKAGE_RE = /^(?:gsap|nvidia-|cudart-)/i;
-const PERMISSIVE_SPDX_TOKEN_RE =
-  /^(?:MIT|MIT-0|Apache-2\.0|BSD-[123]-Clause|ISC|Zlib|0BSD|Unlicense|CC0-1\.0|BlueOak-1\.0\.0|Unicode-3\.0|Python-2\.0|PSF-2\.0|BSL-1\.0|NCSA|Artistic-2\.0|HPND|WTFPL|PostgreSQL|bzip2-1\.0\.6|libpng-2\.0)$/i;
 
 const PINNED_WASM_BLOBS: ReadonlyArray<{
   readonly path: string;
@@ -160,7 +133,19 @@ const PINNED_WASM_BLOBS: ReadonlyArray<{
 ];
 
 type Action = { path: string; url: string };
-const { inspectRepository, checkLock, maskActions, defaultColors } = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
+const {
+  inspectRepository,
+  checkLock,
+  maskActions,
+  defaultColors,
+  auditInstalledPackageLicenses,
+  auditOAuthClientIds,
+  binaryExtension,
+  validateSdkLock,
+  validateNoticeCopies,
+  validatePackagedSdk,
+  validateServerChunks,
+} = NodeModule.createRequire(import.meta.url)("./audit-repository.mjs");
 const { strip, files, stubs } = inspectRepository() as {
   strip: {
     bannedDependencies: { js: string[] };
@@ -201,17 +186,8 @@ function checkDependencies(): void {
   const projects = new Set([".", "apps/server", "apps/web", "apps/desktop", "packages/shared", "scripts"]);
   const manifests = files.filter((file) => NodePath.basename(file) === "package.json");
   for (const file of manifests) {
+    if (/^(?:packages|apps)\/[^/]+\/package\.json$/.test(file)) projects.add(NodePath.dirname(file));
     const pkg = JSON.parse(textFile(file));
-    if (/^(?:packages|apps)\/[^/]+\/package\.json$/.test(file)) {
-      projects.add(NodePath.dirname(file));
-      if (pkg.private !== true) {
-        findings.push({
-          rule: "public-workspace-package",
-          file,
-          detail: 'Workspace package.json must set "private": true',
-        });
-      }
-    }
     for (const section of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
       if (!(section in pkg)) continue;
       const map = pkg[section];
@@ -235,14 +211,38 @@ function checkDependencies(): void {
   let runtime = 0;
   for (const doc of docs) {
     if (doc.errors.length) throw new Error("Invalid pnpm-lock.yaml");
-    runtime += checkLock(doc.toJS(), banned, development, doc === docs.at(-1) ? projects : ["."]);
+    const lock = doc.toJS();
+    if (doc === docs.at(-1)) {
+      validateSdkLock(
+        strip.allowedSourceOnlyExternalDeps?.[0],
+        yaml.parse(textFile("pnpm-workspace.yaml")),
+        lock,
+        JSON.parse(textFile("apps/server/node_modules/@anthropic-ai/claude-agent-sdk/package.json")),
+      );
+    }
+    runtime += checkLock(lock, banned, development, doc === docs.at(-1) ? projects : ["."]);
   }
-  console.log("Inspected " + manifests.length + " package manifests and " + runtime + " runtime resolutions.");
+  const licenseAudit = auditInstalledPackageLicenses(REPO_ROOT, strip, files) as {
+    inspectedCount: number;
+    violations: Array<{ rule: string; file: string; detail: string }>;
+  };
+  for (const violation of licenseAudit.violations) {
+    findings.push(violation);
+  }
+  console.log(
+    "Inspected " +
+      manifests.length +
+      " package manifests, " +
+      runtime +
+      " runtime resolutions, and " +
+      licenseAudit.inspectedCount +
+      " installed package licenses.",
+  );
 }
 
 const controls = /[\u202A-\u202E\u2066-\u2069\u061C\u200E\u200F\u{E0000}-\u{E007F}]/u;
 const flags = /\u{1F3F4}[\u{E0061}-\u{E007A}]{5,6}\u{E007F}/gu;
-const binary = /\.(?:png|webp|gif|jpe?g|woff2?|ttf|otf|icns|ico|mp[34]|mov|webm|wav|glb|zip|gz|wasm|pdf|tgz|car|dylib|sqlite|docx|epub|odt|heic|dmg)$/i;
+const binary = binaryExtension as RegExp;
 const fixture = /\.(?:test|spec|fixture)\.[cm]?[jt]sx?$|(?:^|\/)(?:testkit|tests?|fixtures|__tests__)\//;
 const metadata = new Set([
   "scripts/audit-privacy.ts", "scripts/test-egress.ts", "scripts/sync-upstream.ts", "strip-manifest.json",
@@ -368,6 +368,21 @@ function auditCompiledDist(): void {
       findings.push({ rule: "missing-app-copyright", file: app + "/Info.plist", detail: "Missing NSHumanReadableCopyright" });
     }
   }
+  if (!ALLOW_MISSING_DIST) {
+    for (const dir of ["apps/server/dist/client/assets", "apps/web/dist/assets", "apps/server/dist", "apps/web/dist"]) {
+      validateNoticeCopies(files, dir);
+    }
+    if (HostProcess.Platform.defaultValue() === "darwin") {
+      validateNoticeCopies(files, app + "/Resources");
+      validateNoticeCopies(files, "apps/desktop/dist");
+      const sdkPath = "node_modules/@anthropic-ai/claude-agent-sdk";
+      validatePackagedSdk(
+        NodePath.join(REPO_ROOT, "apps/server", sdkPath),
+        NodePath.join(REPO_ROOT, app, "Resources/server", sdkPath),
+      );
+    }
+  }
+  const serverChunks: Array<[string, string]> = [];
   const required = (file: string) => {
     const stat = NodeFS.lstatSync(NodePath.join(REPO_ROOT, file), { throwIfNoEntry: false });
     if (stat?.isFile() && stat.size > 0) return true;
@@ -396,27 +411,19 @@ function auditCompiledDist(): void {
           detail: "Strong-copyleft GPL-2.0 LiberationSans font or license bundled into build output",
         });
       }
+      if (/\/node_modules\/@anthropic-ai\/claude-agent-sdk-/.test(file)) {
+        throw new Error("SDK platform binary found in " + file);
+      }
       const bytes = NodeFS.readFileSync(NodePath.join(REPO_ROOT, file));
       const text = bytes.toString("latin1");
+      if (/^apps\/server\/dist\/[^/]+\.mjs(?:\.map)?$/.test(file)) serverChunks.push([file, text]);
       checkDistText(file, text, /\/server\/(?:dist\/)?[^/]+\.mjs(?:\.map)?$/.test(file));
       count++;
     }
     console.log("Inspected " + count + " files in " + root);
   }
+  if (!ALLOW_MISSING_DIST) validateServerChunks(serverChunks);
 
-  // Verify every registered dist notice exists and is non-empty when dist outputs are present.
-  if (!ALLOW_MISSING_DIST) {
-    for (const noticePath of strip.requiredDistNotices ?? []) {
-      const stat = NodeFS.statSync(NodePath.join(REPO_ROOT, noticePath), { throwIfNoEntry: false });
-      if (!stat?.isFile() || stat.size === 0) {
-        findings.push({
-          rule: "missing-dist-notice",
-          file: noticePath,
-          detail: "Required build-output legal notice is missing or empty",
-        });
-      }
-    }
-  }
   const appPlist = NodePath.join(REPO_ROOT, "release/n8gnull.app/Contents/Info.plist");
   if (NodeFS.existsSync(appPlist)) {
     const plistText = NodeFS.readFileSync(appPlist, "utf8");
@@ -607,214 +614,120 @@ function auditDefaultColors(): void {
   }
 }
 
-function auditLicenseAndProvenance(): void {
-  // 1. Canonical SPDX MIT root LICENSE body check (no custom OAuth/trademark clauses appended).
-  const rootLicense = textFile("LICENSE").replace(/\r\n/g, "\n").trim();
-  const blockIdx = rootLicense.indexOf(CANONICAL_MIT_PERMISSION_BLOCK);
-  if (blockIdx === -1 || rootLicense.slice(blockIdx) !== CANONICAL_MIT_PERMISSION_BLOCK) {
+function auditLegalAndProvenanceGates(): void {
+  // 1. Canonical SPDX MIT root LICENSE + non-empty NOTICE and THIRD_PARTY_LICENSES.txt
+  const licenseText = textFile("LICENSE").replace(/\r\n/g, "\n").trim();
+  const CANONICAL_MIT_BODY = [
+    "Permission is hereby granted, free of charge, to any person obtaining a copy",
+    'of this software and associated documentation files (the "Software"), to deal',
+    "in the Software without restriction, including without limitation the rights",
+    "to use, copy, modify, merge, publish, distribute, sublicense, and/or sell",
+    "copies of the Software, and to permit persons to whom the Software is",
+    "furnished to do so, subject to the following conditions:",
+    "",
+    "The above copyright notice and this permission notice shall be included in all",
+    "copies or substantial portions of the Software.",
+    "",
+    'THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR',
+    "IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,",
+    "FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE",
+    "AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER",
+    "LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,",
+    "OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE",
+    "SOFTWARE.",
+  ].join("\n");
+  const header = licenseText.slice(0, -CANONICAL_MIT_BODY.length);
+  if (!/^MIT License\n\n(?:Copyright \(c\) [^\n]+\n)+\n$/.test(header) || !licenseText.endsWith(CANONICAL_MIT_BODY)) {
     findings.push({
-      rule: "canonical-mit-license",
+      rule: "legal-license",
       file: "LICENSE",
-      detail: "Root LICENSE must match canonical SPDX MIT body verbatim with no trailing clauses",
+      detail: "Root LICENSE does not match canonical SPDX MIT license text",
     });
   }
   for (const noticeFile of ["NOTICE", "THIRD_PARTY_LICENSES.txt"]) {
-    const stat = NodeFS.statSync(NodePath.join(REPO_ROOT, noticeFile), { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.size === 0) {
+    if (!NodeFS.statSync(NodePath.join(REPO_ROOT, noticeFile), { throwIfNoEntry: false })?.size) {
       findings.push({
-        rule: "missing-legal-notice",
+        rule: "legal-notice",
         file: noticeFile,
-        detail: `Required root legal notice file ${noticeFile} is missing or empty`,
+        detail: `Required root notice file is missing or empty: ${noticeFile}`,
       });
     }
   }
-  // 2. Every allowedVendorDirs directory must contain a non-empty LICENSE* file.
-  for (const vendorDir of strip.allowedVendorDirs ?? []) {
-    const fullDir = NodePath.join(REPO_ROOT, vendorDir);
-    if (!NodeFS.existsSync(fullDir)) {
-      findings.push({
-        rule: "vendor-dir-missing",
-        file: vendorDir,
-        detail: "Registered allowedVendorDirs directory is missing",
-      });
-      continue;
-    }
-    const entries = NodeFS.readdirSync(fullDir);
-    const hasLicense = entries.some((name) => /^LICENSE(?:[._-].*)?$/i.test(name));
-    if (!hasLicense) {
-      findings.push({
-        rule: "vendor-license-missing",
-        file: vendorDir,
-        detail: "Vendored directory must include a LICENSE* file",
-      });
-    }
-  }
-  // 3. Every checked-in font (.woff*, .ttf, .otf) must have an adjacent OFL/LICENSE notice file.
+
+  // 2. Every tracked package.json MUST declare `"private": true`
   for (const file of files) {
-    if (!/\.(?:woff2?|ttf|otf)$/i.test(file)) continue;
-    const dir = NodePath.join(REPO_ROOT, NodePath.dirname(file));
-    const siblings = NodeFS.readdirSync(dir);
-    if (!siblings.some((name) => /(?:^|[-.])(?:OFL|LICENSE)(?:[-.]|$)/i.test(name))) {
-      findings.push({
-        rule: "font-license-missing",
-        file,
-        detail: "Checked-in font must ship an adjacent OFL/LICENSE notice file",
-      });
-    }
-  }
-
-  // 4. Validate allowedOAuthClientIds and allowedSourceOnlyExternalDeps invariants.
-  if (
-    strip.allowedOAuthClientIds !== undefined &&
-    (!Array.isArray(strip.allowedOAuthClientIds) ||
-      strip.allowedOAuthClientIds.some((id) => typeof id !== "string" || id.trim().length === 0))
-  ) {
-    findings.push({
-      rule: "oauth-allowlist-invalid",
-      file: "strip-manifest.json",
-      detail: "allowedOAuthClientIds must be an array of non-empty strings",
-    });
-  }
-
-  const patchFiles = files.filter((f) => f.startsWith("patches/"));
-  const allowedSourceOnlyNames = new Set<string>();
-  for (const entry of strip.allowedSourceOnlyExternalDeps ?? []) {
-    const pkgName = entry.package?.trim() ?? "";
-    if (!pkgName || pkgName.includes("*")) {
-      findings.push({
-        rule: "source-only-dep-invalid",
-        file: "strip-manifest.json",
-        detail: `allowedSourceOnlyExternalDeps entry must declare an exact non-wildcard package name`,
-      });
-      continue;
-    }
-    allowedSourceOnlyNames.add(pkgName);
-    if (TIER3_DISALLOWED_PACKAGE_RE.test(pkgName) || TIER3_DISALLOWED_LICENSE_RE.test(entry.license ?? "")) {
-      findings.push({
-        rule: "source-only-dep-forbidden",
-        file: "strip-manifest.json",
-        detail: `Disallowed package or Tier-3 license in allowedSourceOnlyExternalDeps: ${pkgName}`,
-      });
-    }
-    if (!Array.isArray(entry.externalizedIn) || entry.externalizedIn.length === 0) {
-      findings.push({
-        rule: "source-only-dep-externalized",
-        file: "strip-manifest.json",
-        detail: `${pkgName} must declare non-empty externalizedIn build config paths`,
-      });
-    } else {
-      for (const cfgPath of entry.externalizedIn) {
-        if (!NodeFS.existsSync(NodePath.join(REPO_ROOT, cfgPath))) {
-          findings.push({
-            rule: "source-only-dep-externalized",
-            file: cfgPath,
-            detail: `externalizedIn path for ${pkgName} does not exist`,
-          });
-        }
-      }
-    }
-    const noticePath = entry.noticeRef?.trim() ?? "";
-    if (!noticePath || !NodeFS.existsSync(NodePath.join(REPO_ROOT, noticePath)) || !textFile(noticePath).includes(pkgName)) {
-      findings.push({
-        rule: "source-only-dep-notice",
-        file: noticePath || "strip-manifest.json",
-        detail: `noticeRef for ${pkgName} must exist and name the package`,
-      });
-    }
-    const patchSlug = pkgName.replaceAll("/", "__");
-    for (const patchFile of patchFiles) {
-      if (patchFile.includes(patchSlug)) {
+    if (file === "package.json" || file.endsWith("/package.json")) {
+      const pkg = JSON.parse(textFile(file)) as { private?: unknown };
+      if (pkg.private !== true) {
         findings.push({
-          rule: "source-only-dep-patched",
-          file: patchFile,
-          detail: `allowedSourceOnlyExternalDeps package ${pkgName} must remain unmodified (no patches/)`,
+          rule: "legal-private-scope",
+          file,
+          detail: 'Workspace package.json must declare "private": true',
         });
       }
     }
   }
 
-  // 5. Static Tier-3 SPDX license scan across installed node_modules referenced by pnpm-lock.yaml.
-  const pnpmStoreDir = NodePath.join(REPO_ROOT, "node_modules/.pnpm");
-  if (NodeFS.existsSync(pnpmStoreDir)) {
-    const allowedWeakNames = new Set((strip.allowedWeakCopyleft ?? []).map((item) => item.package));
-    const isDevAllowlisted = (pkgName: string): boolean =>
-      strip.devOnlyLockfileAllowlist.some((pattern) =>
-        pattern.endsWith("*") ? pkgName.startsWith(pattern.slice(0, -1)) : pkgName === pattern,
-      );
-    const hasPermissiveOrAlternative = (expr: string): boolean => {
-      if (!/\bOR\b/i.test(expr)) return false;
-      const parts = expr
-        .replace(/[()]/g, " ")
-        .split(/\bOR\b/i)
-        .map((part) => part.trim())
-        .filter(Boolean);
-      return parts.some((part) => PERMISSIVE_SPDX_TOKEN_RE.test(part));
-    };
-    const seen = new Set<string>();
-    for (const storeEntry of NodeFS.readdirSync(pnpmStoreDir, { withFileTypes: true })) {
-      if (!storeEntry.isDirectory() || storeEntry.name === "node_modules") continue;
-      const innerNodeModules = NodePath.join(pnpmStoreDir, storeEntry.name, "node_modules");
-      if (!NodeFS.existsSync(innerNodeModules)) continue;
-      const scanPkgDir = (pkgDir: string, pkgName: string) => {
-        const key = `${storeEntry.name}/${pkgName}`;
-        if (seen.has(key)) return;
-        seen.add(key);
-        const manifestPath = NodePath.join(pkgDir, "package.json");
-        if (!NodeFS.existsSync(manifestPath)) return;
-        let pkgJson: { license?: unknown; licenses?: unknown };
-        try {
-          pkgJson = JSON.parse(NodeFS.readFileSync(manifestPath, "utf8")) as {
-            license?: unknown;
-            licenses?: unknown;
-          };
-        } catch {
-          return;
-        }
-        const rawLicense =
-          typeof pkgJson.license === "string"
-            ? pkgJson.license
-            : pkgJson.license && typeof pkgJson.license === "object" && "type" in pkgJson.license
-              ? String((pkgJson.license as { type?: unknown }).type ?? "")
-              : "";
-        if (!rawLicense) return;
-        if (allowedSourceOnlyNames.has(pkgName) || allowedWeakNames.has(pkgName) || isDevAllowlisted(pkgName)) {
-          return;
-        }
-        if (TIER3_DISALLOWED_PACKAGE_RE.test(pkgName)) {
-          findings.push({
-            rule: "tier3-dependency-license",
-            file: "pnpm-lock.yaml",
-            detail: `Disallowed proprietary package resolved in lockfile: ${pkgName}`,
-          });
-          return;
-        }
-        if (TIER3_DISALLOWED_LICENSE_RE.test(rawLicense) && !hasPermissiveOrAlternative(rawLicense)) {
-          findings.push({
-            rule: "tier3-dependency-license",
-            file: "pnpm-lock.yaml",
-            detail: `Disallowed Tier-3 license "${rawLicense}" on resolved package ${pkgName}`,
-          });
-        }
-      };
-      for (const child of NodeFS.readdirSync(innerNodeModules, { withFileTypes: true })) {
-        if (!child.isDirectory() && !child.isSymbolicLink()) continue;
-        if (child.name.startsWith("@")) {
-          const scopeDir = NodePath.join(innerNodeModules, child.name);
-          if (!NodeFS.existsSync(scopeDir)) continue;
-          for (const scoped of NodeFS.readdirSync(scopeDir, { withFileTypes: true })) {
-            if (!scoped.isDirectory() && !scoped.isSymbolicLink()) continue;
-            scanPkgDir(NodePath.join(scopeDir, scoped.name), `${child.name}/${scoped.name}`);
-          }
-        } else {
-          scanPkgDir(NodePath.join(innerNodeModules, child.name), child.name);
-        }
+  // 3. Every vendored directory in strip-manifest.json allowedVendorDirs MUST ship LICENSE*
+  for (const dir of strip.allowedVendorDirs ?? []) {
+    const absDir = NodePath.join(REPO_ROOT, dir);
+    const entries = NodeFS.existsSync(absDir) ? NodeFS.readdirSync(absDir) : [];
+    const hasLicense = entries.some((name) => {
+      if (!/^licen[cs]e(?:[._-].*)?$/i.test(name)) return false;
+      const path = NodePath.join(absDir, name);
+      return NodeFS.lstatSync(path).isFile() && NodeFS.readFileSync(path, "utf8").trim().length > 0;
+    });
+    if (!hasLicense) {
+      findings.push({
+        rule: "legal-vendor-license",
+        file: dir,
+        detail: "Vendored directory is missing a LICENSE* file",
+      });
+    }
+  }
+
+  // 4. Zero inline base64 sourcemaps, leaked-source markers, spoofed headers, or unapproved OAuth client IDs in tracked sources
+  const LEAKED_OR_SPOOFED_RE =
+    /sourceMappingURL=data:|anthropic\.slack\.com|\.slack\.com\/archives\/|CLAUDE_CODE_DISABLE_MOUSE|CLAUDE_CODE_ACCESSIBILITY|GitHubCopilotChat\//;
+  const allowedOAuthClientIds = strip.allowedOAuthClientIds ?? [];
+  for (const file of files) {
+    if (
+      file === "scripts/audit-privacy.ts" ||
+      file === "scripts/audit-repository.mjs" ||
+      file === "scripts/audit-repository.test.mjs" ||
+      file === "scripts/sync-upstream.ts"
+    ) {
+      continue;
+    }
+    if (binary.test(file)) continue;
+    const raw = textFile(file);
+    const match = LEAKED_OR_SPOOFED_RE.exec(raw);
+    if (match) {
+      findings.push({
+        rule: "legal-provenance",
+        file,
+        detail: "Disallowed provenance or spoofed client marker",
+      });
+    }
+    if (file !== "strip-manifest.json" && file !== "THIRD_PARTY_LICENSES.txt") {
+      const oauthViolations = auditOAuthClientIds(raw, allowedOAuthClientIds) as Array<{
+        rule: string;
+        detail: string;
+      }>;
+      for (const violation of oauthViolations) {
+        if (fixture.test(file) && violation.rule === "legal-oauth-client-id") continue;
+        findings.push({
+          rule: violation.rule,
+          file,
+          detail: violation.detail,
+        });
       }
     }
   }
 }
 
 checkDependencies();
-auditLicenseAndProvenance();
+auditLegalAndProvenanceGates();
 auditSources();
 auditDefaultColors();
 NodeChildProcess.execFileSync(process.execPath, [NodePath.join(REPO_ROOT, "scripts/check-icons.mjs")], { stdio: "inherit" });

@@ -257,6 +257,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 @property (strong) dispatch_source_t serverExitSource;
 @property (assign) BOOL attachedToExistingServer;
 @property (assign) BOOL serverReady;
+@property (assign) BOOL developmentServer;
 @property (assign) BOOL terminating;
 @property (assign) BOOL loopbackRuleListInstalled;
 @property (assign) BOOL mainUrlLoaded;
@@ -279,15 +280,10 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   fprintf(stderr, "[n8gnull-desktop] %s\n", msg.UTF8String);
   fflush(stderr);
   if (self.t3HomeDir.length == 0) return;
-  NSString *logPath = [self.t3HomeDir stringByAppendingPathComponent:@"desktop-host.log"];
-  NSString *line = [NSString stringWithFormat:@"%@\n", msg];
-  if (![[NSFileManager defaultManager] fileExistsAtPath:logPath]) {
-    [[NSFileManager defaultManager] createFileAtPath:logPath contents:nil attributes:@{NSFilePosixPermissions: @0600}];
-  }
-  NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
-  [fh seekToEndOfFile];
-  [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-  [fh closeFile];
+  int fd = n8gnullOpenDesktopLog(self.t3HomeDir, @"desktop-host.log");
+  if (fd < 0) return;
+  dprintf(fd, "%s\n", msg.UTF8String);
+  close(fd);
 }
 
 - (void)setupMainMenu {
@@ -460,6 +456,12 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
 }
 
 - (void)showMainShellErrorTitle:(NSString *)title body:(NSString *)body {
+  // An early child failure can precede WebKit creation. Keep the workspace
+  // closed and let the launch callback render the local error page.
+  if (!self.webView) {
+    self.pendingTargetUrl = nil;
+    return;
+  }
   NSString *errHtml = [NSString stringWithFormat:
       @"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='color-scheme' content='light dark'>"
        "<style>:root{--ground:#ffffff;--ink:#141414;--fg-strong:#000000;}"
@@ -624,11 +626,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     return NO;
   }
 
-  NSString *logPath = [self.t3HomeDir stringByAppendingPathComponent:@"desktop-server.log"];
-  if (![fm fileExistsAtPath:logPath]) {
-    [fm createFileAtPath:logPath contents:nil attributes:@{ NSFilePosixPermissions: @(0600) }];
-  }
-  int logFd = open(logPath.UTF8String, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+  int logFd = n8gnullOpenDesktopLog(self.t3HomeDir, @"desktop-server.log");
   if (logFd < 0) {
     logFd = open("/dev/null", O_WRONLY | O_CLOEXEC);
   }
@@ -1437,7 +1435,31 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
     localeId];
 }
 
-- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+- (void)prepareLocalServer {
+  self.t3HomeDir = n8gnullResolveHomeDir();
+  if (!self.t3HomeDir.length) return;
+
+  const char *devUrlEnv = getenv("N8GNULL_DEV_URL");
+  NSURL *targetUrl = nil;
+  if (devUrlEnv && devUrlEnv[0]) {
+    NSString *devUrl = [NSString stringWithUTF8String:devUrlEnv];
+    targetUrl = devUrl ? [NSURL URLWithString:devUrl] : nil;
+    if (!n8gnullIsAppOrigin(targetUrl, targetUrl)) return;
+    self.developmentServer = YES;
+  }
+
+  const char *skipServer = getenv("N8GNULL_SKIP_SERVER");
+  if (skipServer && strcmp(skipServer, "1") == 0) {
+    if (!targetUrl) return;
+    self.serverReady = YES;
+  } else if (![self launchServerAsync]) {
+    return;
+  }
+  self.pendingTargetUrl = targetUrl ?:
+      [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/#/", self.serverPort]];
+}
+
+- (void)applicationWillFinishLaunching:(NSNotification *)notification {
   (void)notification;
   self.childWebViews = [NSMutableDictionary dictionary];
   self.pendingPickReqIds = [NSMutableDictionary dictionary];
@@ -1447,11 +1469,6 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   if (!self.pendingDeepLinks) {
     self.pendingDeepLinks = [NSMutableArray array];
   }
-  self.t3HomeDir = n8gnullResolveHomeDir();
-  if ([[NSBundle mainBundle] bundleIdentifier].length > 0) {
-    UNUserNotificationCenter.currentNotificationCenter.delegate = self;
-  }
-  [self setupMainMenu];
 
   NSRect frame = NSMakeRect(0, 0, 1380, 880);
   NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -1485,21 +1502,18 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   self.window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
   [self.window makeKeyAndOrderFront:nil];
   [self syncMacosWindowButtons];
-  [NSApp activateIgnoringOtherApps:YES];
+  // Commit the themed window before WebKit creates its processes and layers.
+  [self.window displayIfNeeded];
+  [CATransaction flush];
+}
 
-  const char *devUrlEnv = getenv("N8GNULL_DEV_URL");
-  NSString *devUrl = (devUrlEnv && devUrlEnv[0]) ? [NSString stringWithUTF8String:devUrlEnv] : nil;
-
-  // Always start (or warm-attach) the real n8gnull server asynchronously unless N8GNULL_SKIP_SERVER=1
-  const char *skipServer = getenv("N8GNULL_SKIP_SERVER");
-  BOOL serverSkipped = (skipServer && strcmp(skipServer, "1") == 0);
-  BOOL launchedOk = self.t3HomeDir.length > 0 && (!serverSkipped || devUrl.length > 0) &&
-      (!devUrl || n8gnullIsAppOrigin([NSURL URLWithString:devUrl], [NSURL URLWithString:devUrl]));
-  if (launchedOk && !serverSkipped) {
-    launchedOk = [self launchServerAsync];
-  } else {
-    self.serverReady = launchedOk;
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+  (void)notification;
+  [self setupMainMenu];
+  if ([[NSBundle mainBundle] bundleIdentifier].length > 0) {
+    UNUserNotificationCenter.currentNotificationCenter.delegate = self;
   }
+  [NSApp activateIgnoringOtherApps:YES];
 
   WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
   cfg.websiteDataStore = n8gnullMainShellDataStore();
@@ -1517,7 +1531,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   self.webView = [[T3WebView alloc] initWithFrame:self.window.contentView.bounds configuration:cfg];
   [self.webView setValue:@NO forKey:@"drawsBackground"];
   const char *devToolsEnv = getenv("N8GNULL_DEVTOOLS");
-  BOOL allowInspect = (devUrl != nil) || (devToolsEnv && strcmp(devToolsEnv, "1") == 0);
+  BOOL allowInspect = self.developmentServer || (devToolsEnv && strcmp(devToolsEnv, "1") == 0);
   if (@available(macOS 13.3, *)) {
     self.webView.inspectable = allowInspect;
   }
@@ -1541,22 +1555,13 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
              context:NULL];
   self.observingAppearance = YES;
 
-  self.previewGuestScript = loadPreviewGuestScript(loadRuntimeHints());
-  [self hostLog:[NSString stringWithFormat:@"preview-guest.js loaded (%lu bytes)",
-                          (unsigned long)self.previewGuestScript.length]];
-
-  if (!launchedOk) {
+  if (!self.pendingTargetUrl) {
     [self showMainShellErrorTitle:@"Local server unavailable"
                              body:@"Check the local server and the selected data folder, then reopen the app."];
     return;
   }
 
-  NSURL *targetUrl =
-      devUrl != nil
-          ? [NSURL URLWithString:devUrl]
-          : [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%u/#/", self.serverPort]];
-  self.pendingTargetUrl = targetUrl;
-  [self.popouts setAppTargetUrl:targetUrl];
+  [self.popouts setAppTargetUrl:self.pendingTargetUrl];
   [self hostLog:@"Loading local browsing rules."];
   // No network document loads until the content rules are installed.
   n8gnullInstallLoopbackContentRuleList(ucc, ^(BOOL installed) {
@@ -1763,7 +1768,7 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
   if (webView == self.webView) {
     // Fail closed until loopback WKContentRuleList is installed: allow only about:blank local shell.
     if (!self.loopbackRuleListInstalled) {
-      if ([url.scheme.lowercaseString isEqualToString:@"about"]) {
+      if ([url.absoluteString isEqualToString:@"about:blank"]) {
         decisionHandler(WKNavigationActionPolicyAllow);
       } else {
         [self hostLog:@"Blocked navigation before browsing rules were ready."];
@@ -1918,6 +1923,9 @@ static NSData *pngDataFlattenedOntoWhite(NSImage *image, NSUInteger *outW, NSUIn
                                     : n8gnullUserPreviewDataStore();
     WKUserContentController *childUcc = childCfg.userContentController;
     [childUcc addScriptMessageHandler:self name:@"t3Guest"];
+    if (!self.previewGuestScript) {
+      self.previewGuestScript = loadPreviewGuestScript(loadRuntimeHints()) ?: @"";
+    }
     if (self.previewGuestScript.length > 0) {
       WKUserScript *guestScript = [[WKUserScript alloc]
             initWithSource:self.previewGuestScript
@@ -2737,9 +2745,12 @@ int main(int argc, const char *argv[]) {
   }
 
   @autoreleasepool {
+    // Overlap the helper's cold start with AppKit initialization. The first
+    // navigation still requires both verified readiness and browsing rules.
+    T3DesktopDelegate *delegate = [[T3DesktopDelegate alloc] init];
+    [delegate prepareLocalServer];
     NSApplication *app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-    T3DesktopDelegate *delegate = [[T3DesktopDelegate alloc] init];
     [app setDelegate:delegate];
     [app run];
   }

@@ -178,7 +178,7 @@ function withCodexNativeLatestVersion(
   _http: HttpClient.HttpClient,
 ): ProviderMaintenanceCapabilities {
   const { lookupLatestVersion: _ignored, ...rest } = capabilities;
-  return { ...rest, latestVersion: null };
+  return { ...rest, latestVersion: null, cachedAdvisoryOnly: true };
 }
 
 export type CodexDriverEnv =

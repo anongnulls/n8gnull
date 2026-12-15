@@ -30,10 +30,10 @@ Ensure the following tools are installed before cloning the repository.
 
 - GCC, `iproute2`, `util-linux`, `strace`, `curl`, `tar`, `xz-utils`
 - Permission to create unprivileged user and network namespaces (`unshare -Urn`) for `just test-egress`
-- On Debian or Ubuntu, also install `pkg-config` and `libsecret-1-dev`:
+- On Debian or Ubuntu, install the build and tracing tools with
   ```sh
   sudo apt-get update
-  sudo apt-get install -y pkg-config libsecret-1-dev gcc iproute2 util-linux strace curl tar xz-utils
+  sudo apt-get install -y gcc iproute2 util-linux strace curl tar xz-utils
   ```
 
 ## 2. Building and installing from source
@@ -55,7 +55,7 @@ What each step does:
 
 ### Optional CLI link and macOS app installation
 
-By default, `just install` writes nothing outside the checkout. To expose the CLI on your `PATH` or copy the macOS `.app` during `just install`, set unused destinations first:
+By default, the build outputs stay in the checkout. Package managers and compilers can use external caches and temporary directories. To expose the CLI on your `PATH` or copy the macOS `.app` during `just install`, set unused destinations first:
 
 ```sh
 N8GNULL_BIN_DIR="$HOME/.local/bin" \
@@ -183,4 +183,4 @@ When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictl
 - **`GHOSTTY_SOURCE_DIR` archive error:** Ensure the local Git repository contains commit `573c4a21e02311ae87844af26b6a7a179f82858e` (`git -C "$GHOSTTY_SOURCE_DIR" cat-file -t 573c4a21e02311ae87844af26b6a7a179f82858e`).
 - **`Cannot resolve bundled Node dependency` on macOS:** Ensure Node.js 26.15.0 is installed cleanly and, if using a non-standard Node path, point `N8GNULL_NODE_BIN` at the exact Node 26 executable.
 - **`just test-egress` fails on Linux with user-namespace errors:** `just test-egress` sets `N8GNULL_REQUIRE_OS_SANDBOX=1` and requires `unshare -Urn` plus `iproute2` and `strace`. Confirm unprivileged user namespaces are allowed by the host kernel and AppArmor policy.
-- **Native dependency build failures on Linux:** Install `pkg-config`, `libsecret-1-dev`, and `gcc`, then re-run `just install`.
+- **Native dependency build failures on Linux:** Install `gcc` and check the compiler output for missing headers, then re-run `just install`.

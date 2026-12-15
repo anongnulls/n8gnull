@@ -543,6 +543,9 @@ it.layer(
   Layer.mergeAll(
     NodeServices.layer,
     NodeCrypto.layer,
+    ServerConfig.layerTest(process.cwd(), { prefix: "terminal-profile-" }).pipe(
+      Layer.provide(NodeServices.layer),
+    ),
     ProcessRunner.layer.pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   ),
   { excludeTestServices: true },
@@ -2105,6 +2108,40 @@ it.layer(
     }),
   );
 
+  it.effect("keeps the user home but strips inherited secrets from integrated terminals", () =>
+    Effect.gen(function* () {
+      const secretNames = [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "HF_TOKEN",
+        "GEMINI_API_KEY",
+        "CUSTOM_PROVIDER_API_KEY",
+        "SERVICE_CLIENT_SECRET",
+        "DATABASE_PASSWORD",
+        "npm_token",
+        "OPENSSH_PRIVATE_KEY",
+      ];
+      for (const optIn of ["0", "YES"]) {
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          env: {
+            HOME: "/fixture/user",
+            N8GNULL_ALLOW_AMBIENT_AUTH: optIn,
+            ...Object.fromEntries(secretNames.map((name) => [name, "sentinel"])),
+          },
+        });
+        yield* manager.open(openInput());
+        const env = ptyAdapter.spawnInputs[0]?.env;
+        expect(env?.HOME).toBe("/fixture/user");
+        for (const key of secretNames) expect(env).not.toHaveProperty(key);
+      }
+    }),
+  );
+
   it.effect("filters app runtime env variables from terminal sessions", () =>
     Effect.gen(function* () {
       const { manager, ptyAdapter } = yield* createManager(5, {
@@ -2392,6 +2429,11 @@ it.layer(
 
       expect(environment.env.CLAUDE_CONFIG_DIR).toContain(
         path.join("providers", "claude", "instances"),
+      );
+      expect(environment.env.HOME).toBe(path.join(environment.env.CLAUDE_CONFIG_DIR!, "home"));
+      expect(environment.env.USERPROFILE).toBe(environment.env.HOME);
+      expect(environment.env.XDG_CONFIG_HOME).toBe(
+        path.join(environment.env.CLAUDE_CONFIG_DIR!, "xdg", "config"),
       );
       expect(environment.unset).not.toContain("CLAUDE_CONFIG_DIR");
     }).pipe(

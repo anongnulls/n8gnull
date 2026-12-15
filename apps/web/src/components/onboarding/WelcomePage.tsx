@@ -870,7 +870,7 @@ function FindProjectsSection({
     useImportSourcesLabel(environmentId);
   const { providers, serverConfig } = useWelcomeAgents(environmentId);
   const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
-  const [includeUsage, setIncludeUsage] = useState(true);
+  const [includeUsage, setIncludeUsage] = useState(false);
   const usageCheckboxId = `welcome-usage-access-${environmentId}`;
   const find = async () => {
     onFind();
@@ -907,7 +907,7 @@ function FindProjectsSection({
           </span>
           <span className="block text-xs text-muted-foreground">
             <T>
-              Find projects by reading your <Var>{importSourcesLabel}</Var> session history. This
+              Find projects in the configured <Var>{importSourcesLabel}</Var> session history. This
               identifies folders you worked in and their Git remotes.
             </T>
           </span>
@@ -927,7 +927,7 @@ function FindProjectsSection({
         </RowIcon>
         <span className="text-muted-foreground">
           <T>
-            Also show my usage stats from these agents, which can read their sign-in to check limits
+            Allow these agents to use their sign-in to check usage limits
           </T>
         </span>
       </label>

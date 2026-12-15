@@ -378,6 +378,21 @@ function setup() {
   return now;
 }
 
+it("keeps usage access off when discovering projects by default", async () => {
+  using _now = setup();
+  appAtomRegistry.set(state.config as Atom.Writable<unknown>, {
+    environment: { platform: { os: "darwin" } },
+    settings: { providerInstances: {} },
+  });
+  await using _screen = await mountWelcome({ findProjects: false });
+  expect(pageText()).toContain("Bring in your projects");
+  expect(state.scan).not.toHaveBeenCalled();
+
+  await click("Find my projects");
+  expect(state.scan).toHaveBeenCalledWith({ environmentId: primaryId });
+  expect(state.mutateProviderInstance).not.toHaveBeenCalled();
+});
+
 it("reads no agent history until Find my projects is pressed, which can also allow usage stats", async () => {
   using _now = setup();
   appAtomRegistry.set(state.config as Atom.Writable<unknown>, {
@@ -388,6 +403,12 @@ it("reads no agent history until Find my projects is pressed, which can also all
   expect(pageText()).toContain("Bring in your projects");
   expect(state.scan).not.toHaveBeenCalled();
 
+  const usage = document.querySelector<HTMLElement>(
+    'label[for^="welcome-usage-access-"] [role="checkbox"]',
+  );
+  expect(usage?.getAttribute("aria-checked")).toBe("false");
+  await act(async () => usage!.click());
+  expect(usage?.getAttribute("aria-checked")).toBe("true");
   await click("Find my projects");
   expect(state.scan).toHaveBeenCalledWith({ environmentId: primaryId });
   expect(state.mutateProviderInstance).toHaveBeenCalledWith({

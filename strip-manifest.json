@@ -346,6 +346,12 @@
       "license": "Apache-2.0 AND OFL-1.1",
       "scope": "runtime",
       "reason": "Bundled Office document viewer Latin font metrics disclosed in THIRD_PARTY_LICENSES.txt."
+    },
+    {
+      "package": "Symbols Nerd Font Mono",
+      "license": "MIT AND OFL-1.1 AND CC-BY-4.0 AND Apache-2.0 AND Unlicense",
+      "scope": "asset",
+      "reason": "Terminal fallback font 3.4.0. SymbolsNerdFontMono-OFL.txt records the source, conversion, glyph attributions and terms."
     }
   ],
   "allowedSourceOnlyExternalDeps": [
@@ -375,7 +381,8 @@
     "apps/web/deps/words",
     "apps/web/src/terminal/ghostty/fonts",
     "native/libghostty-vt",
-    "apps/web/src/components/files/office"
+    "apps/web/src/components/files/office",
+    "native/hyprland-snap-shot/protocols"
   ],
   "pinnedBinaryDigests": {
     "apps/desktop/resources/icon.png": "6477372047d6dc1372cda099655013f520b35bf76ecef1aba49fd5bea79592b2",
@@ -408,6 +415,10 @@
     "apps/server/dist/THIRD_PARTY_LICENSES.txt",
     "apps/web/dist/LICENSE",
     "apps/web/dist/NOTICE",
-    "apps/web/dist/THIRD_PARTY_LICENSES.txt"
+    "apps/web/dist/THIRD_PARTY_LICENSES.txt",
+    "apps/server/dist/SymbolsNerdFontMono-OFL.txt",
+    "apps/web/dist/SymbolsNerdFontMono-OFL.txt",
+    "apps/server/dist/client/assets/SymbolsNerdFontMono-OFL.txt",
+    "apps/web/dist/assets/SymbolsNerdFontMono-OFL.txt"
   ]
 }

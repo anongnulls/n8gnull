@@ -10,7 +10,7 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/** Returns YES iff `url` is strictly loopback (127.0.0.1 / localhost / ::1) or about:/data:/blob:. */
+/** Returns YES iff `url` is strictly loopback (127.0.0.1 / localhost / ::1) or about:blank. */
 BOOL n8gnullIsLoopbackURL(NSURL *_Nullable url);
 
 /** Returns YES iff `url` is safe to hand off to NSWorkspace (strictly http: or https: with non-empty host). */
@@ -45,7 +45,7 @@ NSString *_Nullable n8gnullAllowedStorageFilename(NSString *_Nullable rawFilenam
 /** Confines artifact paths strictly inside `<homeDir>/preview-artifacts/` (blocks arbitrary file read/reveal). */
 NSString *_Nullable n8gnullConfinedArtifactPath(NSString *homeDir, NSString *_Nullable rawPath);
 
-/** Returns YES iff `url` is a safe embedded subframe URL (exact app origin or about:/data:/blob:). */
+/** Returns YES iff `url` is a safe embedded subframe URL (app origin, its blobs, or local blank/srcdoc frames). */
 BOOL n8gnullIsAppSubframeURL(NSURL *_Nullable url, NSURL *_Nullable target);
 
 /** Pure monochrome window ground (#000000 Dark / #FFFFFF Light). */
@@ -61,6 +61,9 @@ void n8gnullApplyMonochromeWindowChrome(NSWindow *window, NSString *_Nullable ex
 
 /** Resolves default n8gnull home directory: N8GNULL_HOME -> ~/.n8gnull (never adopts ambient T3CODE_HOME). */
 NSString *_Nullable n8gnullResolveHomeDir(void);
+
+/** Returns a private, append-only desktop log descriptor owned by the caller, or -1. */
+int n8gnullOpenDesktopLog(NSString *homeDir, NSString *name);
 
 /**
  * Attempts warm attach-or-spawn against an already-running daemon in `homeDir`.

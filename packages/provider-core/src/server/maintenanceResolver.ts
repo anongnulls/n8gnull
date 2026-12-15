@@ -1504,10 +1504,6 @@ export function createProviderVersionAdvisory(input: {
   };
 }
 
-// Outbound npm registry version polling is disabled in n8gnull.
-const fetchNpmLatestVersion = (_packageName: string): Effect.Effect<string | null> =>
-  Effect.succeed(null);
-
 /**
  * The installer's own answer is cached apart from the npm registry entry. A
  * manual-only install has no command to key on, so its executable stands in.
@@ -1535,17 +1531,23 @@ export const resolveLatestProviderVersion = Effect.fn("resolveLatestProviderVers
   options?: { readonly fallbackToStale?: boolean },
 ) {
   const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
+  if (maintenanceCapabilities.cachedAdvisoryOnly) {
+    // A cached advisory can never verify the target of an update command.
+    const { packageName, update, managedUpdate } = maintenanceCapabilities;
+    return packageName && !update && !managedUpdate
+      ? yield* latestVersions.lastKnown(packageName)
+      : null;
+  }
   const installerKey = installerLatestVersionKey(maintenanceCapabilities);
-  const canFallBackToNpm =
+  const hasPackageCache =
     maintenanceCapabilities.latestVersion === undefined &&
     maintenanceCapabilities.packageName !== null;
   if (installerKey && maintenanceCapabilities.lookupLatestVersion) {
     const installable = yield* latestVersions.cached(
       installerKey,
       maintenanceCapabilities.lookupLatestVersion,
-      // When npm is a live fallback (such as bun without npm CLI on PATH), null means
-      // "fall through to npm" rather than "reuse a stale installer answer".
-      { fallbackToStale: options?.fallbackToStale === true && !canFallBackToNpm },
+      // Prefer a current package cache entry over stale installer history.
+      { fallbackToStale: options?.fallbackToStale === true && !hasPackageCache },
     );
     if (installable !== null) return installable;
   }
@@ -1557,10 +1559,11 @@ export const resolveLatestProviderVersion = Effect.fn("resolveLatestProviderVers
     return null;
   }
 
-  const npmLatest = yield* latestVersions.cached(packageName, fetchNpmLatestVersion(packageName));
-  if (npmLatest !== null) return npmLatest;
-  // When both live lookups fail, prefer installer history over stale npm history so an older
-  // npm fallback entry cannot mask a newer known installer version.
+  // Only a local cache entry may supplement the installer's answer. Never send
+  // package names to a public registry as an implicit fallback.
+  const cached = yield* latestVersions.cached(packageName, Effect.succeed(null));
+  if (cached !== null) return cached;
+  // Prefer stale installer history over stale package history.
   if (options?.fallbackToStale === true) {
     if (installerKey) {
       const staleInstallable = yield* latestVersions.lastKnown(installerKey);

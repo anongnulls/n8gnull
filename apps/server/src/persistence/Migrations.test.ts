@@ -39,6 +39,30 @@ const v2TableCount = Effect.gen(function* () {
 });
 
 describe("runMigrations", () => {
+  it.effect(
+    "initializes the same schema and migration ledger for fresh and upgraded profiles",
+    () => {
+      const snapshot = (upgrade: boolean) =>
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const current = yield* Ref.make<Progress | null>(null);
+          if (upgrade) yield* runMigrations({ toMigrationInclusive: 1 });
+          yield* runMigrations().pipe(
+            Effect.provideService(DatabaseMigrationProgress.DatabaseMigrationProgress, { current }),
+          );
+          assert.isNull(yield* Ref.get(current));
+          assert.deepStrictEqual(yield* history, migrationManifest);
+          assert.deepStrictEqual(yield* sql`PRAGMA foreign_key_check`, []);
+          assert.deepStrictEqual(yield* sql`PRAGMA integrity_check`, [{ integrity_check: "ok" }]);
+          return yield* sql`SELECT name, type, tbl_name, sql FROM sqlite_schema ORDER BY name, type`;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" })));
+      return Effect.gen(function* () {
+        const fresh = yield* snapshot(false);
+        assert.deepStrictEqual(fresh, yield* snapshot(true));
+      });
+    },
+  );
+
   it.effect("initializes a fresh database and reopens it without writing", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

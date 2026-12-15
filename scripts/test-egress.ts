@@ -11,6 +11,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeReadline from "node:readline";
 import * as NodeStream from "node:stream";
+import * as NodeURL from "node:url";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
@@ -33,6 +34,7 @@ const MAC_POLICY = [
   '(deny network-outbound (remote ip "*:*"))',
   '(deny network-outbound (remote unix-socket (regex #"/mDNSResponder$")))',
   '(deny mach-lookup (global-name "com.apple.dnssd.service"))',
+  '(deny mach-lookup (global-name "com.apple.SystemConfiguration.DNSConfiguration"))',
 ];
 const MAC_LOOPBACK_POLICY = [
   ...MAC_POLICY,
@@ -43,22 +45,29 @@ function isStrictSandboxRequired(): boolean {
   return process.env.CI === "true" || process.env.N8GNULL_REQUIRE_OS_SANDBOX === "1";
 }
 
-function commandExists(cmd: string): boolean {
-  const probe = NodeChildProcess.spawnSync(
-    "sh",
-    ["-c", 'command -v "$1" >/dev/null 2>&1', "sh", cmd],
-    {
-      encoding: "utf8",
-      timeout: 5_000,
-    },
-  );
-  return probe.status === 0;
+// Resolve before replacing the child PATH with the isolated test tools.
+function resolveStrace(): string | undefined {
+  if (PLATFORM !== "linux") return undefined;
+  const probe = NodeChildProcess.spawnSync("/bin/sh", ["-c", "command -v strace"], {
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  const path = probe.stdout?.trim();
+  return probe.status === 0 && path && NodePath.isAbsolute(path) ? path : undefined;
 }
 
-/**
- * On Linux, re-exec this harness inside an isolated kernel network namespace (`unshare -n`)
- * with ONLY `lo` brought up, so zero external network interfaces or kernel routes exist.
- */
+// A network namespace alone still exposes system resolver and cache sockets.
+// Mask those directories only after unshare has made mount propagation private.
+const SETUP_NETWORK = `
+  ip link set lo up
+  for directory in /run/systemd/resolve /run/systemd-resolved /run/nscd /var/run/nscd; do
+    if [ -d "$directory" ]; then
+      mount -n -t tmpfs -o ro,nosuid,nodev,noexec,size=4k tmpfs "$directory"
+    fi
+  done
+  exec "$@"
+`;
+
 function ensureLinuxKernelNetns(): boolean {
   if (PLATFORM !== "linux") return false;
   if (process.env.N8GNULL_EGRESS_IN_NETNS === "1") return true;
@@ -68,111 +77,57 @@ function ensureLinuxKernelNetns(): boolean {
     ...process.env,
     N8GNULL_EGRESS_IN_NETNS: "1",
   };
-
-  // 1. Unprivileged user+network namespace (`unshare -Urn`)
-  const probeUnpriv = NodeChildProcess.spawnSync(
-    "unshare",
-    ["-Urn", "--", "sh", "-c", "ip link set lo up"],
-    { encoding: "utf8", timeout: 5_000 },
-  );
-  if (probeUnpriv.status === 0) {
-    console.log(
-      "[test:egress] Entering unprivileged Linux kernel network namespace (unshare -Urn)...",
-    );
-    const res = NodeChildProcess.spawnSync(
-      "unshare",
-      [
-        "-Urn",
+  const isRoot = process.getuid?.() === 0;
+  // Ubuntu CI may restrict user namespaces. Drop privileges before running Node.
+  for (const mode of ["user", isRoot ? "root" : "sudo"] as const) {
+    const command = mode === "sudo" ? "sudo" : "unshare";
+    const args = [
+      ...(mode === "sudo" ? ["-n", "unshare"] : []),
+      mode === "user" ? "-Urmn" : "-mn",
+      "--propagation",
+      "private",
+      "--",
+      "/bin/sh",
+      "-ec",
+      SETUP_NETWORK,
+      "n8gnull-netns",
+    ];
+    const probe = NodeChildProcess.spawnSync(command, [...args, "/bin/true"], {
+      timeout: 5_000,
+      stdio: "ignore",
+    });
+    if (probe.status !== 0) continue;
+    console.log(`[test:egress] Entering private network and mount namespaces (${mode}).`);
+    if (mode === "sudo") {
+      args.push(
+        "runuser",
+        "-u",
+        NodeOS.userInfo().username,
         "--",
-        "sh",
-        "-c",
-        'ip link set lo up && exec "$@"',
-        "n8gnull-netns",
-        process.execPath,
-        scriptPath,
-      ],
-      { stdio: "inherit", env: childEnv },
-    );
-    process.exit(res.status ?? 1);
-  }
-
-  // 2. Privileged `sudo -n unshare -n` then drop back via `runuser -u <origUser>` (Ubuntu 24.04 AppArmor CI runners)
-  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
-  if (isRoot) {
-    const probeRoot = NodeChildProcess.spawnSync(
-      "unshare",
-      ["-n", "--", "sh", "-c", "ip link set lo up"],
-      { encoding: "utf8", timeout: 5_000 },
-    );
-    if (probeRoot.status === 0) {
-      console.log("[test:egress] Entering root Linux kernel network namespace (unshare -n)...");
-      const res = NodeChildProcess.spawnSync(
-        "unshare",
-        [
-          "-n",
-          "--",
-          "sh",
-          "-c",
-          'ip link set lo up && exec "$@"',
-          "n8gnull-netns",
-          process.execPath,
-          scriptPath,
-        ],
-        { stdio: "inherit", env: childEnv },
+        "env",
+        "PATH=" + (process.env.PATH ?? ""),
+        "HOME=" + (process.env.HOME ?? NodeOS.homedir()),
+        "TMPDIR=" + (process.env.TMPDIR ?? NodeOS.tmpdir()),
+        "CI=" + (process.env.CI ?? ""),
+        "NODE_ENV=" + (process.env.NODE_ENV ?? ""),
+        "N8GNULL_EGRESS_IN_NETNS=1",
+        "N8GNULL_REQUIRE_OS_SANDBOX=" + (process.env.N8GNULL_REQUIRE_OS_SANDBOX ?? ""),
       );
-      process.exit(res.status ?? 1);
     }
-  } else {
-    const probeSudo = NodeChildProcess.spawnSync(
-      "sudo",
-      ["-n", "unshare", "-n", "--", "sh", "-c", "ip link set lo up"],
-      { encoding: "utf8", timeout: 5_000 },
-    );
-    if (probeSudo.status === 0) {
-      const origUser = NodeOS.userInfo().username;
-      const origPath = process.env.PATH ?? "";
-      const origHome = process.env.HOME ?? NodeOS.homedir();
-      const origTmpdir = process.env.TMPDIR ?? NodeOS.tmpdir();
-      console.log(
-        `[test:egress] Entering Linux kernel network namespace via sudo -n unshare -n (user=${origUser})...`,
-      );
-      const res = NodeChildProcess.spawnSync(
-        "sudo",
-        [
-          "-n",
-          "unshare",
-          "-n",
-          "--",
-          "sh",
-          "-c",
-          'ip link set lo up && exec runuser -u "$1" -- env PATH="$2" HOME="$3" TMPDIR="$4" CI="${5:-}" NODE_ENV="${6:-}" N8GNULL_EGRESS_IN_NETNS=1 N8GNULL_REQUIRE_OS_SANDBOX="${7:-}" "$8" "$9"',
-          "n8gnull-netns",
-          origUser,
-          origPath,
-          origHome,
-          origTmpdir,
-          process.env.CI ?? "",
-          process.env.NODE_ENV ?? "",
-          process.env.N8GNULL_REQUIRE_OS_SANDBOX ?? "",
-          process.execPath,
-          scriptPath,
-        ],
-        { stdio: "inherit" },
-      );
-      process.exit(res.status ?? 1);
-    }
+    const result = NodeChildProcess.spawnSync(command, [...args, process.execPath, scriptPath], {
+      stdio: "inherit",
+      env: childEnv,
+    });
+    process.exit(result.status ?? 1);
   }
-
   const msg =
-    "Linux kernel netns isolation unavailable (`unshare -Urn` and `sudo -n unshare -n` both failed; verify `iproute2` / `util-linux`).";
-  if (isStrictSandboxRequired()) {
-    throw new Error(`${msg} Refusing to pass under CI/N8GNULL_REQUIRE_OS_SANDBOX.`);
-  }
+    "Linux network and mount namespace isolation unavailable. Check iproute2 and util-linux.";
+  if (isStrictSandboxRequired()) throw new Error(msg);
   console.warn(`[test:egress] WARNING: ${msg} Continuing with JS egress firewall only.`);
   return false;
 }
 
-async function verifyKernelNetnsIsolation(): Promise<void> {
+function verifyKernelNetnsIsolation(): void {
   const ifaces = NodeOS.networkInterfaces();
   const externalAddrs: string[] = [];
   let sawLoopbackV4 = false;
@@ -190,27 +145,106 @@ async function verifyKernelNetnsIsolation(): Promise<void> {
       `Linux netns check failed: sawLoopbackV4=${String(sawLoopbackV4)}, nonInternal=${JSON.stringify(externalAddrs)}`,
     );
   }
+}
 
-  // Prove the kernel itself rejects external TCP BEFORE any JS egress firewall loads.
-  const rawProbeScript = `
-    import * as net from "node:net";
-    const sock = net.connect({ host: "1.1.1.1", port: 443 });
-    sock.setTimeout(3000, () => { console.error("TIMEOUT"); process.exit(2); });
-    sock.on("connect", () => { console.error("CONNECTED"); process.exit(3); });
-    sock.on("error", (err) => { console.log(err.code || err.message); process.exit(0); });
+// Observe Node requests before the application boots. Seatbelt alone cannot
+// distinguish denied attempts from silence. Record event kinds only, never
+// arguments or destinations. Native code and independent clients are outside
+// this observer's coverage.
+export function nodeObserver(home: string, label: string) {
+  const script = NodePath.join(home, label + ".mjs");
+  const log = NodePath.join(home, label + ".events");
+  NodeFS.writeFileSync(
+    script,
+    `
+      import { createHook } from "node:async_hooks";
+      import { appendFileSync } from "node:fs";
+      const record = (kind) => appendFileSync(${JSON.stringify(log)}, kind + "\\n", { mode: 0o600 });
+      const local = new Set(${JSON.stringify([...LOOPBACK_IPS, "localhost"])});
+      createHook({
+        init(_id, type, _parent, resource) {
+          if (type === "TCPSERVERWRAP") record("listen");
+          if (type === "TCPCONNECTWRAP" && !local.has(resource.address)) record("tcp");
+          if (type === "QUERYWRAP" ||
+            ((type === "GETADDRINFOREQWRAP" || type === "GETNAMEINFOREQWRAP") &&
+              !local.has(resource.hostname))) record("dns");
+        },
+      }).enable();
+      record("ready");
+    `,
+    { flag: "wx", mode: 0o600 },
+  );
+  return {
+    args: ["--import", NodeURL.pathToFileURL(script).href],
+    verify(phase: "control" | "server" | "cli") {
+      const events = NodeFS.readFileSync(log, "utf8").trim().split("\n");
+      if (!events.includes("ready") || (phase === "server" && !events.includes("listen"))) {
+        throw new Error("Missing Node network observer or expected listening socket.");
+      }
+      const dns = events.filter((event) => event === "dns").length;
+      const tcp = events.filter((event) => event === "tcp").length;
+      if (phase === "control" ? dns !== 1 || tcp !== 1 : dns !== 0 || tcp !== 0) {
+        throw new Error(`Unexpected Node network attempts in ${phase} (DNS=${dns}, TCP=${tcp}).`);
+      }
+    },
+  };
+}
+
+function checkSandboxControls(home: string, mac: boolean, trace: string | undefined): void {
+  // A fresh Node process with no application firewall or ambient preload.
+  const observer = nodeObserver(home, "control");
+  const probe = `
+    import assert from "node:assert/strict";
+    import { lookup } from "node:dns/promises";
+    import { connect } from "node:net";
+    import { userInfo } from "node:os";
+    assert.ok(userInfo().username);
+    const local = await lookup("localhost", { all: true });
+    assert.ok(local.length && local.every(({ address }) => ["127.0.0.1", "::1"].includes(address)));
+    const denied = (...args) => new Promise((resolve, reject) => {
+      const socket = connect(...args);
+      socket.once("connect", () => { socket.destroy(); reject(new Error("unexpected connection")); });
+      socket.once("error", (err) => resolve(err.code));
+    });
+    const denial = await denied(443, "1.1.1.1");
+    assert.ok(process.platform === "darwin" ? ["EPERM", "EACCES"].includes(denial) : denial === "ENETUNREACH");
+    if (process.platform === "linux") {
+      // A deliberately absent socket in the disposable cwd tests path visibility.
+      assert.equal(await denied("./io.systemd.Resolve"), "ENOENT");
+    }
+    await assert.rejects(lookup("example.com", { all: true }), (err) =>
+      ["ENOTFOUND", "EAI_AGAIN", "EPERM", "EACCES"].includes(err.code));
   `;
-  const rawProbe = NodeChildProcess.spawnSync(
-    process.execPath,
-    ["--input-type=module", "-e", rawProbeScript],
-    { encoding: "utf8", timeout: 10_000 },
+  const args = [...observer.args, "--input-type=module", "-e", probe];
+  const log = NodePath.join(home, "control.strace");
+  const result = NodeChildProcess.spawnSync(
+    mac ? MAC_SANDBOX : (trace ?? process.execPath),
+    mac
+      ? ["-p", MAC_LOOPBACK_POLICY, process.execPath, ...args]
+      : trace
+        ? ["-f", "-e", "trace=connect", "-s", "0", "-o", log, process.execPath, ...args]
+        : args,
+    {
+      encoding: "utf8",
+      cwd: home,
+      env: { HOME: home, TMPDIR: home, PATH: process.env.PATH },
+      timeout: 15_000,
+    },
   );
-  if (rawProbe.status !== 0 || rawProbe.stdout.trim() !== "ENETUNREACH") {
-    throw new Error(`Kernel netns control expected ENETUNREACH; status=${String(rawProbe.status)}`);
+  if (result.status !== 0) {
+    throw new Error(`OS TCP/DNS controls failed (exit ${String(result.status)}).`);
   }
-  const errCode = rawProbe.stdout.trim();
-  console.log(
-    `  OK: Linux netns active (interfaces=lo only; raw TCP to 1.1.1.1 denied by kernel with ${errCode}).`,
-  );
+  observer.verify("control");
+  if (trace) {
+    const audit = auditStraceNetworkLogContent(NodeFS.readFileSync(log, "utf8"));
+    if (!audit.violations.some((line) => line.includes('inet_addr("1.1.1.1")'))) {
+      throw new Error("strace failed to observe the blocked TCP control.");
+    }
+    if (!audit.violations.some((line) => line.includes('sun_path="./io.systemd.Resolve"'))) {
+      throw new Error("strace failed to observe the Unix resolver socket control.");
+    }
+  }
+  console.log("  OK: OS blocked raw TCP and DNS, observers detected attempts, local lookups worked.");
 }
 
 const FORBIDDEN_UNIX_DNS_SOCKET_PATTERN =
@@ -231,20 +265,23 @@ export function auditStraceNetworkLogContent(content: string): {
   const loopbackPorts = new Set<number>();
 
   for (const line of lines) {
-    if (line.includes("sa_family=AF_INET")) {
+    // sendmmsg can carry several destinations. Check each socket address,
+    // including loopback DNS requests that cannot leave the namespace.
+    for (const [address] of line.matchAll(/sa_family=AF_INET6?[^}]*/g)) {
       inetCalls += 1;
-      const v4Match = /sin_addr=inet_addr\("([^"]+)"\)/.exec(line);
-      const v6Match = /inet_pton\(AF_INET6,\s*"([^"]+)"[,)]/.exec(line);
+      const v4Match = /sin_addr=inet_addr\("([^"]+)"\)/.exec(address);
+      const v6Match = /inet_pton\(AF_INET6,\s*"([^"]+)"[,)]/.exec(address);
       const ip = v4Match?.[1] ?? v6Match?.[1];
+      const port = /sin6?_port=htons\((\d+)\)/.exec(address)?.[1];
       if (ip === undefined || !LOOPBACK_IPS.has(ip)) {
         violations.push(line.trim());
+      } else if (port === "53" && /\b(?:connect|sendto|sendmsg|sendmmsg)\(/.test(line)) {
+        violations.push(`[DNS attempt] ${line.trim()}`);
       } else if (ip === "127.0.0.1" && /\b(?:bind|getsockname)\(.*\)\s+= 0\s*$/.test(line)) {
         // libuv can pass NULL for the peer address to accept4. Observe the
         // server's local endpoint instead, including the port used by HTTP.
-        const port = /sin_port=htons\((\d+)\)/.exec(line);
-        if (port) loopbackPorts.add(Number(port[1]));
+        if (port) loopbackPorts.add(Number(port));
       }
-      continue;
     }
 
     if (line.includes("sa_family=AF_UNIX") || line.includes("AF_UNIX:")) {
@@ -289,7 +326,9 @@ export function verifyStraceNetworkLog(
     // Payloads and local paths do not belong in test reports.
     const kind = audit.violations.some((line) => line.startsWith("[AF_UNIX DNS escape]"))
       ? "AF_UNIX DNS escape"
-      : "non-loopback or unrecognized network address";
+      : audit.violations.some((line) => line.startsWith("[DNS attempt]"))
+        ? "DNS attempt"
+        : "non-loopback or unrecognized network address";
     throw new Error(`strace detected ${audit.violations.length} violation(s) including ${kind}.`);
   }
   if (cliOnly ? !content.includes("getpid(") : audit.inetCalls === 0) {
@@ -681,41 +720,42 @@ function runFirewallMatrix(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void
 }
 
 function runHarnessIsolationProof(env: NodeJS.ProcessEnv, useMacSandbox: boolean): void {
-  console.log(
-    "[test:egress] Verifying harness-home, scanner, and ambient-auth sentinel isolation...",
-  );
   const vpBin = NodePath.join(
     REPO_ROOT,
     "node_modules",
     ".bin",
     PLATFORM === "win32" ? "vp.cmd" : "vp",
   );
-  const args = [
-    "test",
-    "run",
-    "--root",
-    "apps/server",
-    "src/provider/HarnessIsolation.test.ts",
-    "src/mcp/AgentMcpServers.test.ts",
+  const suites = [
+    "apps/server/src/provider/HarnessIsolation.test.ts",
+    "apps/server/src/mcp/AgentMcpServers.test.ts",
+    "packages/provider-core/src/server/isolatedMacOsKeychain.test.ts",
   ];
-  const testEnv: NodeJS.ProcessEnv = { ...env };
+  const report = NodePath.join(env.HOME!, "isolation-results.json");
+  const args = ["test", "run", "--reporter=json", "--outputFile=" + report, ...suites];
+  const testEnv = { ...env };
   delete testEnv.NODE_ENV;
-  const res = NodeChildProcess.spawnSync(
+  const result = NodeChildProcess.spawnSync(
     useMacSandbox ? MAC_SANDBOX : vpBin,
     useMacSandbox ? ["-p", MAC_LOOPBACK_POLICY, vpBin, ...args] : args,
-    {
-      encoding: "utf8",
-      cwd: REPO_ROOT,
-      env: testEnv,
-      timeout: 60_000,
-    },
+    { cwd: REPO_ROOT, env: testEnv, timeout: 60_000, encoding: "utf8" },
   );
-  if (res.status !== 0) {
-    throw new Error(`Harness isolation proof failed:\n${res.stdout}\n${res.stderr}`);
+  if (result.status !== 0 || !NodeFS.existsSync(report)) {
+    throw new Error(`Harness isolation checks failed (exit ${String(result.status)}).`);
   }
-  console.log(
-    "  OK: All 10 built-in drivers, cross-harness scanners, and N8GNULL_ALLOW_AMBIENT_AUTH passed sentinel-leak isolation.",
-  );
+  // A test filter can exit successfully even if it missed an entire suite.
+  const results = JSON.parse(NodeFS.readFileSync(report, "utf8")) as {
+    testResults: { name: string; status: string; assertionResults: { status: string }[] }[];
+  };
+  for (const suite of suites) {
+    const file = results.testResults.find(
+      (test) => NodePath.relative(REPO_ROOT, test.name) === NodePath.normalize(suite),
+    );
+    if (file?.status !== "passed" || !file.assertionResults.some((test) => test.status === "passed")) {
+      throw new Error(`Missing passing isolation tests in ${suite}.`);
+    }
+  }
+  console.log("  OK: Provider, MCP and keychain isolation suites passed.");
 }
 
 async function terminateAndWait(child: NodeChildProcess.ChildProcess): Promise<void> {
@@ -735,19 +775,21 @@ function checkCliStartup(
   env: NodeJS.ProcessEnv,
   home: string,
   useMacSandbox: boolean,
-  useLinuxStrace: boolean,
+  straceBin: string | undefined,
 ): void {
   for (const phase of ["fresh", "returning"]) {
     for (const option of ["--version", "--help"]) {
       const log = NodePath.join(home, `cli-${phase}${option}.log`);
-      const nodeArgs = [SERVER_BIN, option];
+      const observer = nodeObserver(home, `cli-${phase}${option}`);
+      const nodeArgs = [...observer.args, SERVER_BIN, option];
       const result = NodeChildProcess.spawnSync(
-        useMacSandbox ? MAC_SANDBOX : useLinuxStrace ? "strace" : process.execPath,
+        useMacSandbox ? MAC_SANDBOX : (straceBin ?? process.execPath),
         useMacSandbox
           ? ["-p", MAC_POLICY.join("\n"), process.execPath, ...nodeArgs]
-          : useLinuxStrace
+          : straceBin
             ? [
                 "-f",
+                "-v",
                 "-e",
                 "trace=getpid,connect,sendto,sendmsg,sendmmsg",
                 "-s",
@@ -771,44 +813,11 @@ function checkCliStartup(
           `CLI ${phase} ${option} failed to return the expected output without a reported denial.`,
         );
       }
-      if (useLinuxStrace) verifyStraceNetworkLog(log, true);
+      observer.verify("cli");
+      if (straceBin) verifyStraceNetworkLog(log, true);
     }
   }
   console.log("  OK: CLI version and help returned expected output twice in an isolated profile.");
-}
-
-function runMacSandboxNegativeControl(): void {
-  const probe = `
-    import net from "node:net";
-    import dns from "node:dns";
-    const tcpBlocked = await new Promise((resolve) => {
-      const s = net.connect({ host: "1.1.1.1", port: 443 });
-      const timer = setTimeout(() => { s.destroy(); resolve(false); }, 4000);
-      s.once("connect", () => { clearTimeout(timer); s.destroy(); resolve(false); });
-      s.once("error", (err) => { clearTimeout(timer); resolve(err.code === "EPERM" || err.code === "EACCES" || err.code === "ENETUNREACH"); });
-    });
-    if (!tcpBlocked) {
-      console.error("macOS sandbox-exec negative control failed: TCP 1.1.1.1:443 was not denied");
-      process.exit(1);
-    }
-    const dnsBlocked = await new Promise((resolve) => {
-      dns.lookup("example.com", (err) => resolve(Boolean(err)));
-    });
-    if (!dnsBlocked) {
-      console.error("macOS sandbox-exec negative control failed: DNS lookup example.com was not denied");
-      process.exit(1);
-    }
-    console.log("  OK: macOS sandbox-exec negative control verified external TCP (1.1.1.1:443) and DNS denial.");
-  `;
-  const res = NodeChildProcess.spawnSync(
-    MAC_SANDBOX,
-    ["-p", MAC_LOOPBACK_POLICY, process.execPath, "--input-type=module", "-e", probe],
-    { encoding: "utf8", timeout: 15_000 },
-  );
-  if (res.status !== 0) {
-    throw new Error(`macOS sandbox-exec negative control failed:\n${res.stdout}\n${res.stderr}`);
-  }
-  process.stdout.write(res.stdout);
 }
 
 async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): Promise<void> {
@@ -822,13 +831,13 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
   if (PLATFORM === "darwin" && !useMacSandbox && isStrictSandboxRequired()) {
     throw new Error("/usr/bin/sandbox-exec is required on macOS CI.");
   }
-  if (useMacSandbox) {
-    runMacSandboxNegativeControl();
-  }
 
-  const useLinuxStrace = PLATFORM === "linux" && commandExists("strace");
-  if (PLATFORM === "linux" && !useLinuxStrace && isStrictSandboxRequired()) {
+  const straceBin = resolveStrace();
+  if (PLATFORM === "linux" && !straceBin && isStrictSandboxRequired()) {
     throw new Error("strace is required on Linux CI to audit all outbound syscalls.");
+  }
+  if (useMacSandbox || inLinuxNetns) {
+    checkSandboxControls(tmpHome, useMacSandbox, straceBin);
   }
   const straceLogPath = NodePath.join(tmpHome, "strace-network.log");
 
@@ -869,7 +878,7 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
     { ...spawnEnv, N8GNULL_HOME: NodePath.join(tmpHome, "cli") },
     tmpHome,
     useMacSandbox,
-    useLinuxStrace,
+    straceBin,
   );
 
   const port = await getFreePort();
@@ -885,14 +894,23 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
     tailscaleServePort: 443,
   });
 
-  const serverArgs = [SERVER_BIN, "serve", "--bootstrap-fd", "0", "--ready-fd", "3"];
+  const observer = nodeObserver(tmpHome, "server-observer");
+  const serverArgs = [
+    ...observer.args,
+    SERVER_BIN,
+    "serve",
+    "--bootstrap-fd",
+    "0",
+    "--ready-fd",
+    "3",
+  ];
   const sandboxLabel = useMacSandbox
     ? "macOS sandbox-exec deny network-outbound"
-    : inLinuxNetns && useLinuxStrace
-      ? "Linux unshare -n kernel netns + strace -ff"
+    : inLinuxNetns && straceBin
+      ? "Linux private mount/net namespaces + strace -ff"
       : inLinuxNetns
-        ? "Linux unshare -n kernel netns"
-        : useLinuxStrace
+        ? "Linux private mount/net namespaces"
+        : straceBin
           ? "Linux strace -ff + egressFirewall"
           : "firewall-enforced";
 
@@ -904,11 +922,12 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
         ["-p", MAC_LOOPBACK_POLICY, process.execPath, ...serverArgs],
         { stdio: ["pipe", "pipe", "pipe", "pipe"], env: spawnEnv },
       )
-    : useLinuxStrace
+    : straceBin
       ? NodeChildProcess.spawn(
-          "strace",
+          straceBin,
           [
             "-ff",
+            "-v",
             "-e",
             "trace=bind,getsockname,accept,accept4,connect,sendto,sendmsg,sendmmsg",
             "-s",
@@ -1356,7 +1375,8 @@ async function runSandboxedServerProof(inLinuxNetns: boolean, tmpHome: string): 
     );
 
     await terminateAndWait(child);
-    if (useLinuxStrace) {
+    observer.verify("server");
+    if (straceBin) {
       verifyStraceNetworkLog(straceLogPath, false, port);
     }
   } finally {
@@ -1372,7 +1392,7 @@ if (isMainModule) {
   try {
     const inLinuxNetns = ensureLinuxKernelNetns();
     if (inLinuxNetns) {
-      await verifyKernelNetnsIsolation();
+      verifyKernelNetnsIsolation();
     }
     const home = NodeFS.mkdtempDisposableSync(
       NodePath.join(NodeOS.tmpdir(), "n8gnull-egress-test-"),

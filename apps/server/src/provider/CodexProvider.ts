@@ -1,3 +1,4 @@
+import { buildIsolatedHarnessEnv } from "@t3tools/provider-core/server/instanceEnvironment";
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import { pipe } from "effect/Function";
 import * as DateTime from "effect/DateTime";
@@ -640,6 +641,15 @@ export function buildCodexInitializeParams(): CodexSchema.V1InitializeParams {
   };
 }
 
+export const defaultCodexEnvironment = Effect.gen(function* () {
+  const { env, paths } = yield* buildIsolatedHarnessEnv({
+    driver: "codex",
+    instanceId: "codex",
+    isDefault: true,
+  });
+  return { ...env, CODEX_HOME: paths.root };
+});
+
 const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (input: {
   readonly homePath?: string | undefined;
   readonly environment?: NodeJS.ProcessEnv | undefined;
@@ -649,7 +659,7 @@ const codexProcessEnvironment = Effect.fn("codexProcessEnvironment")(function* (
   const resolvedHomePath = input.homePath
     ? expandHomePath(input.homePath, yield* HostProcess.HomeDirectory)
     : undefined;
-  const baseEnvironment = input.environment ?? (yield* HostProcess.Environment);
+  const baseEnvironment = input.environment ?? (yield* defaultCodexEnvironment);
   return {
     ...codexAppServerEnvironment(baseEnvironment),
     ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
@@ -879,7 +889,7 @@ export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(functi
 }) {
   const { client } = yield* withCodexAppServerClient({
     ...input,
-    environment: providerProbeEnvironment(input.environment ?? process.env),
+    environment: providerProbeEnvironment(input.environment ?? (yield* defaultCodexEnvironment)),
     offlineGitGuard: true,
   });
   const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
@@ -921,7 +931,7 @@ export const makeCodexAppServerHelper = Effect.fn("makeCodexAppServerHelper")(fu
       binaryPath: input.binaryPath,
       ...(input.homePath !== undefined ? { homePath: input.homePath } : {}),
       ...(input.launchArgs !== undefined ? { launchArgs: input.launchArgs } : {}),
-      environment: providerProbeEnvironment(input.environment ?? process.env),
+      environment: providerProbeEnvironment(input.environment ?? (yield* defaultCodexEnvironment)),
     };
     // Retire helpers for a previous binary, home, credentials, or launch options.
     const stale = Array.from(yield* RcMap.keys(helpers)).filter(
@@ -966,7 +976,9 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
 }) {
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   if (!input.codexSettings.enabled) return undefined;
-  const resolvedEnvironment = providerProbeEnvironment(input.environment ?? process.env);
+  const resolvedEnvironment = providerProbeEnvironment(
+    input.environment ?? (yield* defaultCodexEnvironment),
+  );
   const probeTimeoutMs = resolveProviderProbeTimeoutMs(
     "codex",
     CODEX_AUTH_PROBE_TIMEOUT_MS,
@@ -1188,7 +1200,9 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   ServerSettingsError,
   ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
 > {
-  const resolvedEnvironment = providerProbeEnvironment(environment ?? process.env);
+  const resolvedEnvironment = providerProbeEnvironment(
+    environment ?? (yield* defaultCodexEnvironment),
+  );
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const emptyModels = emptyCodexModelsFromSettings(codexSettings);
 

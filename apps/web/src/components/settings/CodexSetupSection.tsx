@@ -104,18 +104,88 @@ function ExistingCliOption({
   );
 }
 
-export function CodexSetupSection(props: CodexSetupSectionProps) {
+function UnavailableCodexSetup({
+  environmentId,
+  instanceId,
+  provider,
+  readOnly,
+  onModeChange,
+}: CodexSetupSectionProps) {
   const gt = useGT();
+  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const refresh = useAtomCommand(serverEnvironment.refreshProviders);
+  const [pending, setPending] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [disconnected, setDisconnected] = useState(false);
+  const saved =
+    !disconnected && provider?.auth.status === "unknown" && provider.auth.label === "ChatGPT";
+  const disabled = readOnly === true || !canManage || !provider || pending;
+  async function disconnect() {
+    if (disabled || !saved) return;
+    setPending(true);
+    setNotice(null);
+    const failed = gt`Could not disconnect the saved account. Try again.`;
+    try {
+      const result = await logout({ environmentId, input: { instanceId } });
+      if (result._tag !== "Success" || result.value.phase !== "idle") {
+        setNotice(failed);
+        return;
+      }
+      setDisconnected(true);
+      setNotice(
+        result.value.message?.startsWith("Signed out locally.")
+          ? gt`Signed out locally. Confirm revocation in ChatGPT Settings.`
+          : gt`Account disconnected.`,
+      );
+      void refresh({ environmentId, input: { instanceId, fresh: true } });
+    } catch {
+      setNotice(failed);
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <>
+      <SettingsRow
+        title={gt`ChatGPT account`}
+        description={
+          !provider
+            ? gt`Checking account status…`
+            : saved
+              ? gt`Managed sign-in is unavailable. Disconnect stops active sessions for this account, removes the saved sign-in and asks ChatGPT to revoke access.`
+              : gt`Managed sign-in is unavailable.`
+        }
+        control={
+          saved ? (
+            <Button size="sm" variant="ghost" disabled={disabled} onClick={() => void disconnect()}>
+              {pending ? gt`Disconnecting…` : gt`Disconnect`}
+            </Button>
+          ) : null
+        }
+      />
+      {notice ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          {notice}
+        </p>
+      ) : null}
+      <ExistingCliOption
+        environmentId={environmentId}
+        disabled={disabled}
+        onModeChange={onModeChange}
+      />
+    </>
+  );
+}
+
+export function CodexSetupSection(props: CodexSetupSectionProps) {
   const content =
     props.mode === "existing" ? null : !props.provider?.setup?.canAuthenticate ? (
-      <>
-        <SettingsRow title={gt`ChatGPT account`} description={gt`Preparing sign-in.`} />
-        <ExistingCliOption
-          environmentId={props.environmentId}
-          disabled={props.readOnly === true || !props.provider}
-          onModeChange={props.onModeChange}
-        />
-      </>
+      <UnavailableCodexSetup key={`${props.environmentId}:${props.instanceId}`} {...props} />
     ) : (
       <ManagedCodexSetup
         key={`${props.environmentId}:${props.instanceId}`}

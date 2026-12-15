@@ -86,6 +86,18 @@ describe("getOnboardingProviderState", () => {
 });
 
 describe("resolveOnboardingProviderLoginCommand", () => {
+  it.each(["claudeAgent", "codex"])("rejects terminal controls in a %s binary path", (driver) => {
+    const instanceId = ProviderInstanceId.make(driver);
+    const provider = { ...readyCodex, instanceId, driver: ProviderDriverKind.make(driver) };
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [instanceId]: { driver: provider.driver, config: { binaryPath: "path\nname" } },
+      },
+    };
+    expect(resolveOnboardingProviderLoginCommand(provider, settings, "darwin")).toBeNull();
+  });
+
   it("quotes a Codex path with spaces for PowerShell", () => {
     expect(
       resolveOnboardingProviderLoginCommand(

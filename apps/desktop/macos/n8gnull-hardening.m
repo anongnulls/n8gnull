@@ -12,16 +12,13 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
-static NSString *const kN8GnullLoopbackRuleId = @"dev.n8gnull.loopback-only-wall.v2";
+static NSString *const kN8GnullLoopbackRuleId = @"dev.n8gnull.loopback-only-wall.v3";
 
 BOOL n8gnullIsLoopbackURL(NSURL *_Nullable url) {
   if (!url) return NO;
   NSString *scheme = url.scheme.lowercaseString;
-  if ([scheme isEqualToString:@"about"] ||
-      [scheme isEqualToString:@"data"] ||
-      [scheme isEqualToString:@"blob"]) {
-    return YES;
-  }
+  if ([url.absoluteString isEqualToString:@"about:blank"]) return YES;
+  if (url.user || url.password) return NO;
   if (!([scheme isEqualToString:@"http"] ||
         [scheme isEqualToString:@"https"] ||
         [scheme isEqualToString:@"ws"] ||
@@ -57,10 +54,11 @@ BOOL n8gnullIsAppOrigin(NSURL *_Nullable url, NSURL *_Nullable target) {
 BOOL n8gnullIsAppSubframeURL(NSURL *_Nullable url, NSURL *_Nullable target) {
   if (!url) return NO;
   NSString *scheme = url.scheme.lowercaseString;
-  if ([scheme isEqualToString:@"about"] ||
-      [scheme isEqualToString:@"data"] ||
-      [scheme isEqualToString:@"blob"]) {
-    return YES;
+  if ([url.absoluteString isEqualToString:@"about:blank"] ||
+      [url.absoluteString isEqualToString:@"about:srcdoc"]) return YES;
+  if ([scheme isEqualToString:@"blob"]) {
+    NSURL *creator = [NSURL URLWithString:[url.absoluteString substringFromIndex:5]];
+    return n8gnullIsAppOrigin(creator, target);
   }
   return n8gnullIsAppOrigin(url, target);
 }
@@ -102,9 +100,12 @@ NSString *n8gnullLoopbackContentRuleListJson(void) {
        "  {\"trigger\":{\"url-filter\":\"^ws://\\\\[::1\\\\](:[0-9]+)?$\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
        "  {\"trigger\":{\"url-filter\":\"^wss://\\\\[::1\\\\](:[0-9]+)?/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
        "  {\"trigger\":{\"url-filter\":\"^wss://\\\\[::1\\\\](:[0-9]+)?$\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
-       "  {\"trigger\":{\"url-filter\":\"^about:\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
-       "  {\"trigger\":{\"url-filter\":\"^data:\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
-       "  {\"trigger\":{\"url-filter\":\"^blob:\"},\"action\":{\"type\":\"ignore-previous-rules\"}}"
+       "  {\"trigger\":{\"url-filter\":\"^about:blank$\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+       "  {\"trigger\":{\"url-filter\":\"^about:srcdoc$\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+       "  {\"trigger\":{\"url-filter\":\"^data:\",\"resource-type\":[\"image\",\"media\",\"font\"]},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+       "  {\"trigger\":{\"url-filter\":\"^blob:https?://127\\\\.0\\\\.0\\\\.1(:[0-9]+)?/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+       "  {\"trigger\":{\"url-filter\":\"^blob:https?://localhost(:[0-9]+)?/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+       "  {\"trigger\":{\"url-filter\":\"^blob:https?://\\\\[::1\\\\](:[0-9]+)?/\"},\"action\":{\"type\":\"ignore-previous-rules\"}}"
        "]";
   return kRulesJson;
 }
@@ -304,6 +305,32 @@ NSString *n8gnullResolveHomeDir(void) {
   return dir;
 }
 
+int n8gnullOpenDesktopLog(NSString *homeDir, NSString *name) {
+  if (!homeDir.isAbsolutePath ||
+      !([name isEqualToString:@"desktop-host.log"] || [name isEqualToString:@"desktop-server.log"])) return -1;
+  // Use the physical macOS temporary roots without resolving any profile-controlled links.
+  if ([homeDir hasPrefix:@"/tmp/"] || [homeDir hasPrefix:@"/var/"]) {
+    homeDir = [@"/private" stringByAppendingString:homeDir];
+  }
+  int dir = open(homeDir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+  if (dir < 0) return -1;
+  struct stat st;
+  int fd = -1;
+  if (fstat(dir, &st) == 0 && st.st_uid == getuid() && !(st.st_mode & 0022)) {
+    // Never truncate an existing target. A FIFO must not stall launch before fstat.
+    fd = openat(dir, name.fileSystemRepresentation,
+                O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY, 0600);
+  }
+  close(dir);
+  if (fd < 0) return -1;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+      st.st_nlink != 1 || (st.st_mode & 07777) != 0600 || fcntl(fd, F_SETFL, O_APPEND) < 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 static NSData *_Nullable readOwnerOnly0600RegularFile(NSString *path) {
   int fd = open(path.UTF8String, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) return nil;
@@ -467,6 +494,8 @@ static BOOL selfTestContentRuleList(void) {
                                                                         options:0
                                                                           error:&reErr];
     if (!re || reErr) return NO;
+    if ([pat isEqualToString:@"^data:"] &&
+        ![r[@"trigger"][@"resource-type"] isEqual:@[@"image", @"media", @"font"]]) return NO;
     [allowRegexes addObject:re];
   }
 
@@ -484,10 +513,14 @@ static BOOL selfTestContentRuleList(void) {
       matchesAnyAllow(@"https://localhost:8443/api") &&
       matchesAnyAllow(@"https://[::1]:3773/") &&
       matchesAnyAllow(@"wss://[::1]:3773/ws") &&
-      matchesAnyAllow(@"about:blank");
+      matchesAnyAllow(@"about:blank") &&
+      matchesAnyAllow(@"about:srcdoc") &&
+      matchesAnyAllow(@"blob:http://127.0.0.1:4123/abc");
 
   BOOL blockedChecks =
       !matchesAnyAllow(@"https://example.com/") &&
+      !matchesAnyAllow(@"blob:https://example.com/abc") &&
+      !matchesAnyAllow(@"about:config") &&
       !matchesAnyAllow(@"https://localhost:x@evil.com/") &&
       !matchesAnyAllow(@"https://localhost:8080@evil.com/") &&
       !matchesAnyAllow(@"https://localhost@evil.com/") &&
@@ -505,7 +538,7 @@ static BOOL selfTestContentRuleList(void) {
   if (![NSFileManager.defaultManager createDirectoryAtURL:storePath withIntermediateDirectories:YES
                                                 attributes:@{NSFilePosixPermissions: @0700} error:NULL]) return NO;
   [[WKContentRuleListStore storeWithURL:storePath]
-      compileContentRuleListForIdentifier:@"dev.n8gnull.loopback-selftest.v2"
+      compileContentRuleListForIdentifier:@"dev.n8gnull.loopback-selftest.v3"
                    encodedContentRuleList:json
                         completionHandler:^(WKContentRuleList *list, NSError *error) {
                           compiled = (list != nil && error == nil);
@@ -518,6 +551,42 @@ static BOOL selfTestContentRuleList(void) {
   }
   [NSFileManager.defaultManager removeItemAtURL:storePath error:NULL];
   return compiled;
+}
+
+static BOOL selfTestDesktopLogs(void) {
+  NSString *home = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+  if (mkdir(home.fileSystemRepresentation, 0700) != 0) return NO;
+  BOOL ok = YES;
+  for (NSString *name in @[@"desktop-host.log", @"desktop-server.log"]) {
+    NSString *path = [home stringByAppendingPathComponent:name];
+    NSString *saved = [path stringByAppendingString:@".saved"];
+    const char *entry = path.fileSystemRepresentation;
+    const char *target = saved.fileSystemRepresentation;
+    BOOL (^rejected)(void) = ^BOOL{
+      int fd = n8gnullOpenDesktopLog(home, name);
+      if (fd < 0) return YES;
+      close(fd);
+      return NO;
+    };
+    for (int i = 0; i < 2; i++) {
+      int fd = n8gnullOpenDesktopLog(home, name);
+      if (fd < 0) { ok = NO; break; }
+      int flags = fcntl(fd, F_GETFL);
+      ok = ok && flags >= 0 && (flags & O_APPEND) && !(flags & O_NONBLOCK) &&
+           (fcntl(fd, F_GETFD) & FD_CLOEXEC) && write(fd, "a", 1) == 1;
+      close(fd);
+    }
+    ok = ok && rename(entry, target) == 0 &&
+         symlink(target, entry) == 0 && rejected() && unlink(entry) == 0 &&
+         link(target, entry) == 0 && rejected() && unlink(entry) == 0 &&
+         mkfifo(entry, 0600) == 0 && rejected() && unlink(entry) == 0 &&
+         rename(target, entry) == 0 && chmod(entry, 0644) == 0 && rejected() &&
+         [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL]
+             isEqualToString:@"aa"];
+    if (!ok) break;
+  }
+  [NSFileManager.defaultManager removeItemAtPath:home error:NULL];
+  return ok;
 }
 
 BOOL n8gnullRunHardeningSelfTest(void) {
@@ -542,6 +611,9 @@ BOOL n8gnullRunHardeningSelfTest(void) {
       n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://127.0.0.1:4123/embed"], app) &&
       n8gnullIsAppSubframeURL([NSURL URLWithString:@"about:blank"], app) &&
       n8gnullIsAppSubframeURL([NSURL URLWithString:@"blob:http://127.0.0.1:4123/abc"], app) &&
+      !n8gnullIsAppSubframeURL([NSURL URLWithString:@"data:text/html,test"], app) &&
+      !n8gnullIsAppSubframeURL([NSURL URLWithString:@"blob:https://example.com/abc"], app) &&
+      !n8gnullIsAppSubframeURL([NSURL URLWithString:@"blob:http://127.0.0.1:9999/abc"], app) &&
       !n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://127.0.0.1:9999/other-service"], app) &&
       !n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://localhost:4123/"], app) &&
       n8gnullIsSafeExternalURL([NSURL URLWithString:@"https://github.com/tenignull/n8gnull"]) &&
@@ -564,5 +636,5 @@ BOOL n8gnullRunHardeningSelfTest(void) {
   BOOL contentRuleListOk = selfTestContentRuleList();
 
   return loopbackOk && externalOk && storageOk && agentPartitionOk &&
-         artifactConfinementOk && contentRuleListOk;
+         artifactConfinementOk && contentRuleListOk && selfTestDesktopLogs();
 }

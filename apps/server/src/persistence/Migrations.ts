@@ -398,6 +398,29 @@ export const runMigrations = Effect.fn("runMigrations")(function* ({
   // restart then resumes after the last finished migration instead of rolling all of them back.
   const executedMigrations: Array<readonly [id: number, name: string]> = [...previewMigrations];
   yield* Effect.gen(function* () {
+    // A brand new database has no user data or expensive indexes to resume.
+    // Run the same ordered migration effects in one transaction, avoiding a
+    // worker round trip and a full ledger scan for each individual migration.
+    if (ledger.length === 0 && pending.length > 0) {
+      const existing = yield* sql`SELECT 1 FROM sqlite_schema LIMIT 1`;
+      if (existing.length === 0) {
+        const loader = Migrator.fromRecord(
+          Object.fromEntries(
+            pending.map(([id, name, migration], index) => [
+              `${id}_${name}`,
+              Option.isSome(progress)
+                ? Ref.set(progress.value.current, {
+                    current: index + 1,
+                    total: pending.length,
+                  }).pipe(Effect.andThen(migration))
+                : migration,
+            ]),
+          ),
+        );
+        executedMigrations.push(...(yield* run({ loader })));
+        return;
+      }
+    }
     for (const [index, [id, name]] of pending.entries()) {
       if (Option.isSome(progress)) {
         yield* Ref.set(progress.value.current, { current: index + 1, total: pending.length });

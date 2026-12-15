@@ -6,6 +6,8 @@ import "./n8gnull-theme.css";
 import { render } from "../test/render";
 import { appearanceFontStack, DEFAULT_CODE_FONT_STACK, displayFontFamily } from "./appearanceFonts";
 import { terminalFontFamily } from "./terminal/ghostty/surface";
+import { Checkbox } from "./components/ui/checkbox";
+import { AquaIcon } from "./components/JetBrainsIcons";
 import { ComposerControl } from "./components/chat/ComposerControl";
 import { Button } from "./components/ui/button";
 import { Input } from "./components/ui/input";
@@ -260,7 +262,15 @@ describe.each(["dark", "light"] as const)("%s appearance", (mode) => {
             <ThemePreviewCircle colors={preview.colors} mode={mode} />
             System
           </button>
+          <button type="button" data-appearance-mode="dark" aria-pressed={false}>
+            Dark
+          </button>
+          <div data-theme-library-card="sample">
+            <ThemePreviewCircle colors={preview.colors} mode={mode} />
+          </div>
           <Switch aria-label="Example" />
+          <Checkbox aria-label="Optional setting" />
+          <AquaIcon />
           <div data-code-preview="" />
           <div className="dialog-backdrop" />
           <span data-page-note="" className="text-muted-foreground/80" />
@@ -286,11 +296,18 @@ describe.each(["dark", "light"] as const)("%s appearance", (mode) => {
         expect(style("[data-appearance-mode]").borderWidth).toBe("0px");
         expect(style("[data-appearance-mode]").boxShadow).toBe("none");
         expect(style("[data-slot=switch-thumb]").boxShadow).toBe("none");
+        expect(style("[data-slot=checkbox]").backgroundColor).toBe(
+          mode === "dark" ? "rgb(120, 120, 120)" : "rgb(115, 115, 115)",
+        );
         expect(style(".dialog-backdrop").backgroundColor).toBe(
           mode === "dark" ? "rgba(0, 0, 0, 0.68)" : "rgba(255, 255, 255, 0.72)",
         );
         expect(style(".dialog-backdrop").backdropFilter).toBe("none");
         expect(style("[data-theme-preview]").filter).toBe("grayscale(1)");
+        expect(style("[data-chrome-icon]").filter).toBe("grayscale(1)");
+        expect(style('[data-appearance-mode="dark"]').backgroundColor).toBe(
+          mode === "dark" ? "rgb(13, 13, 13)" : "rgb(245, 245, 245)",
+        );
         expect(style("[data-code-preview]").filter).toBe("grayscale(1)");
         expect(style("img").filter).toBe("none");
         expect(style("[data-slot=menu-popup]").backgroundColor).toBe(
@@ -307,12 +324,20 @@ describe.each(["dark", "light"] as const)("%s appearance", (mode) => {
         expect(colored()).toBe(false);
       };
       neutral();
+      const sample = screen.container.querySelector<HTMLElement>("[data-theme-library-card]")!;
+      const swatch = () => style("[data-theme-library-card] [data-theme-preview]").filter;
+      await userEvent.hover(sample);
+      expect(swatch()).toBe("none");
+      expect(style("[data-code-preview]").filter).toBe("grayscale(1)");
+      await userEvent.unhover(sample);
+      expect(swatch()).toBe("grayscale(1)");
       const originalSyntax = resolveDiffThemeName(mode);
       applyThemePalette("ocean", mode);
       expect(observed.at(-1)).not.toBe(originalSyntax);
       expect(observed.at(-1)).toBe(resolveDiffThemeName(mode));
       expect(colored()).toBe(true);
       expect(style("[data-theme-preview]").filter).toBe("none");
+      expect(style("[data-chrome-icon]").filter).toBe("none");
       expect(style("[data-code-preview]").filter).toBe("none");
       expect(style("[data-appearance-mode]").borderWidth).toBe("1px");
       expect(style("[data-menu-note]").color).toBe(style("[data-page-note]").color);

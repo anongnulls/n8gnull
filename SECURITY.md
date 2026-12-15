@@ -18,6 +18,26 @@ If an API key or OAuth token may have been exposed, revoke it directly with the 
 
 - `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`
 
+### Verify a fresh clone
+
+Check the fingerprint above against a trusted copy obtained independently of this checkout. From the repository root, run the following in a POSIX shell with Git and OpenSSH installed. The temporary file applies only to these signature checks.
+
+```sh
+(
+  set -eu
+  signer="$(mktemp)"
+  trap 'rm -f "$signer"' EXIT
+  key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIw/7uK1dRV5AJ9UHjxkVf4gKY8aUpnMCKWMz2HJaOJ5'
+  printf '%s\n' "$key" | ssh-keygen -lf - | grep -F 'SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs'
+  printf 'tenignull %s\n' "$key" > "$signer"
+  git -c gpg.ssh.allowedSignersFile="$signer" verify-tag n8gnull-baseline
+  git -c gpg.ssh.allowedSignersFile="$signer" verify-commit HEAD
+  git merge-base --is-ancestor n8gnull-baseline HEAD
+)
+```
+
+The baseline tag authenticates the starting revision. Check the current commit separately before building. Stop if any check fails.
+
 ## Operational Guidance
 
 - **Profile storage:** `n8gnull` stores local state, transcripts, and vault keys under `N8GNULL_HOME` (default `~/.n8gnull`). Use a separate temporary directory for testing and restrict filesystem permissions accordingly.

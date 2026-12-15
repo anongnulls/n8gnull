@@ -32,7 +32,7 @@ The [Node guard](packages/shared/src/security/egressFirewall.ts) restricts cover
 
 ### Codex account selection
 
-The managed Codex task flow calls a helper that is absent from this build. A saved profile can still appear in the account list. To use the native client, select **Use existing CLI** in the Codex provider settings if your policy allows it. Review the provider home and the signed-in account before sending a task. Switching profiles can change which conversations and local settings are available. Live task and resume checks remain open.
+The server rejects legacy managed Codex tasks because their account helper is unavailable. A saved profile can still appear in the account list. To use the native client, select **Use existing CLI** in the Codex provider settings if your policy allows it. Review the provider home and the signed-in account before sending a task. Switching profiles can change which conversations and local settings are available. Live task and resume checks remain open.
 
 ### Managed client downloads
 

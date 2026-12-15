@@ -4,7 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 const repoRoot = NodePath.resolve(import.meta.dirname, "..");
-const notices = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt"];
+const fontNotice = "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt";
+const notices = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.txt", fontNotice];
 const targets = ["apps/server/dist", "apps/web/dist"];
 
 for (const relTarget of targets) {
@@ -17,6 +18,15 @@ for (const relTarget of targets) {
     if (!NodeFS.statSync(src, { throwIfNoEntry: false })?.size) {
       throw new Error(`Missing required root notice file: ${file}`);
     }
-    NodeFS.copyFileSync(src, NodePath.join(dir, file));
+    NodeFS.copyFileSync(src, NodePath.join(dir, NodePath.basename(file)));
   }
+}
+
+// Keep the notice beside each emitted WOFF2, including the server's copy of the client.
+for (const assets of ["apps/server/dist/client/assets", "apps/web/dist/assets"]) {
+  const dir = NodePath.join(repoRoot, assets);
+  if (!NodeFS.readdirSync(dir).some((name) => /^SymbolsNerdFontMono-Regular.*\.woff2$/.test(name))) {
+    throw new Error(`Missing terminal font in ${assets}`);
+  }
+  NodeFS.copyFileSync(NodePath.join(repoRoot, fontNotice), NodePath.join(dir, NodePath.basename(fontNotice)));
 }

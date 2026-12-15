@@ -5,13 +5,10 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { enrichProviderSnapshotWithVersionAdvisory } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
-import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Sink from "effect/Sink";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -147,127 +144,46 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
 });
 
 it.layer(NodeServices.layer)("ClaudeMaintenance", (it) => {
+  // The fork strips update traffic from all Claude installations. In particular,
+  // upstream channel settings must never opt us back into vendor or npm probes.
   it.effect.each([
-    {
-      name: "stable channel",
-      settings: '{"autoUpdatesChannel":"stable"}',
-      channel: "stable",
-      body: "2.1.308",
-      status: 200,
-      expected: "2.1.308",
-      advisory: "current",
-      npm: false,
-    },
-    {
-      name: "new native release",
-      settings: undefined,
-      channel: "latest",
-      body: "2.1.315",
-      status: 200,
-      expected: "2.1.315",
-      advisory: "behind_latest",
-      npm: false,
-    },
-    {
-      name: "unavailable feed",
-      settings: undefined,
-      channel: "latest",
-      body: "Unavailable",
-      status: 503,
-      expected: null,
-      advisory: "unknown",
-      npm: false,
-    },
-    {
-      name: "malformed feed",
-      settings: undefined,
-      channel: "latest",
-      body: "<html>error</html>",
-      status: 200,
-      expected: null,
-      advisory: "unknown",
-      npm: false,
-    },
-    {
-      name: "npm install",
-      settings: '{"autoUpdatesChannel":"stable"}',
-      channel: "latest",
-      body: "",
-      status: 200,
-      expected: "2.1.316",
-      advisory: "behind_latest",
-      npm: true,
-    },
-  ])("advertises the installable version for $name", (row) =>
+    { install: "native", channel: "stable" },
+    { install: "native", channel: "latest" },
+    { install: "native", channel: undefined },
+    { install: "xdgNative", channel: "latest" },
+    { install: "wrapper", channel: "stable" },
+    { install: "npm", channel: "stable" },
+  ] as const)("keeps $install installation checks offline with channel $channel", (row) =>
     Effect.gen(function* () {
-      const f = yield* fixture(row.npm ? "npm" : "native");
-      if (row.settings) yield* f.fs.writeFileString(f.settingsPath, row.settings);
-      const requests: string[] = [];
-      const client = HttpClient.make((request) => {
-        requests.push(request.url);
-        return Effect.succeed(
-          HttpClientResponse.fromWeb(
-            request,
-            request.url.includes("claude-code-releases/")
-              ? new Response(row.body, { status: row.status })
-              : Response.json({ version: "2.1.316" }),
-          ),
+      const f = yield* fixture(row.install);
+      if (row.channel) {
+        yield* f.fs.writeFileString(
+          f.settingsPath,
+          JSON.stringify({ autoUpdatesChannel: row.channel }),
         );
-      });
-      const resolve = yield* f.makeResolution.pipe(
-        Effect.provideService(HttpClient.HttpClient, client),
-      );
-      const maintenance = yield* resolve();
-      const versions = yield* ProviderLatestVersions.make();
-      const enrich = enrichProviderSnapshotWithVersionAdvisory(snapshot, maintenance).pipe(
-        Effect.provideService(HttpClient.HttpClient, client),
-        Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
-      );
-      expect((yield* enrich).versionAdvisory).toMatchObject({
-        status: row.advisory,
-        latestVersion: row.expected,
-      });
-      // npm installs ask `npm outdated`, which applies npm's release-age settings.
-      const lookups = row.npm ? f.npmProbes : requests;
-      expect(lookups).toHaveLength(1);
-      if (row.npm) {
-        expect(requests).toEqual([]);
-        expect(f.npmProbes[0]?.[0]).toBe("outdated");
-      } else {
-        expect(requests[0]).toMatch(new RegExp(`claude-code-releases/${row.channel}$`));
       }
-      yield* enrich;
-      expect(lookups).toHaveLength(1);
-    }),
-  );
-
-  it.effect("bounds stalled feed bodies and skips disabled update checks", () =>
-    Effect.gen(function* () {
-      const f = yield* fixture();
-      let requests = 0;
-      const client = HttpClient.make((request) => {
-        requests++;
-        return Effect.succeed(
-          HttpClientResponse.fromWeb(request, new Response(new ReadableStream())),
-        );
-      });
+      const client = HttpClient.make(() => Effect.die("unexpected Claude update request"));
       const resolve = yield* f.makeResolution.pipe(
         Effect.provideService(HttpClient.HttpClient, client),
       );
-      const capabilities = yield* resolve();
-      const enrich = (enabled: boolean) =>
-        enrichProviderSnapshotWithVersionAdvisory(snapshot, capabilities, {
+      const versions = yield* ProviderLatestVersions.make();
+      for (const enabled of [false, true]) {
+        const capabilities = yield* resolve();
+        expect(capabilities.lookupLatestVersion).toBeUndefined();
+        expect(capabilities.latestVersion).toBeNull();
+        const provider = yield* enrichProviderSnapshotWithVersionAdvisory(snapshot, capabilities, {
           enableProviderUpdateChecks: enabled,
         }).pipe(
-          Effect.provide(ProviderLatestVersions.layer),
+          Effect.provideService(ProviderLatestVersions.ProviderLatestVersions, versions),
           Effect.provideService(HttpClient.HttpClient, client),
         );
-      expect((yield* enrich(false)).versionAdvisory?.status).toBe("unknown");
-      expect(requests).toBe(0);
-      const pending = yield* enrich(true).pipe(Effect.forkChild({ startImmediately: true }));
-      yield* TestClock.adjust("4 seconds");
-      expect((yield* Fiber.join(pending)).versionAdvisory?.status).toBe("unknown");
-      expect(requests).toBe(1);
+        expect(provider.versionAdvisory).toMatchObject({
+          status: "unknown",
+          currentVersion: snapshot.version,
+          latestVersion: null,
+        });
+      }
+      expect(f.npmProbes).toEqual([]);
     }),
   );
 });

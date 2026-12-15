@@ -4,6 +4,7 @@
 
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
@@ -36,9 +37,10 @@ function readManifest<T>(name: string): T {
   return JSON.parse(NodeFS.readFileSync(NodePath.join(root, name), "utf8")) as T;
 }
 
-function git(args: string[], allowConflicts = false) {
+function git(args: string[], allowConflicts = false, input?: string) {
   const result = NodeChildProcess.spawnSync("git", ["--literal-pathspecs", ...args], {
     cwd: root,
+    input,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -142,8 +144,17 @@ function inspectDiff(
   protectedPaths: string[],
   excluded: (path: string) => boolean,
   matchers: Array<[string, RegExp]>,
+  repo = root,
 ) {
-  const options = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames"];
+  const options = [
+    "-C",
+    repo,
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+  ];
   const names = fields(...options, "--name-status", "-z", ...revisions, "--");
   const rows: Change[] = [];
   const scan: Change[] = [];
@@ -155,8 +166,7 @@ function inspectDiff(
     if (protectedPaths.some((dir) => below(file, dir))) labels.push("protected");
     if (excluded(file)) labels.push("excluded");
     if (below(file, ".github")) labels.push("ci");
-    if (/(?:package\.json|lock|workspace|\.node$|\.wasm$)/i.test(file))
-      labels.push("dependency");
+    if (/(?:package\.json|lock|workspace|\.node$|\.wasm$)/i.test(file)) labels.push("dependency");
     if (/(?:^|\/)(?:LICENSE|NOTICE|THIRD_PARTY|COPYING|CONTRIBUTING)/i.test(file))
       labels.push("license");
     if (/(?:^|\/)(?:vendor|third_party|deps)\//i.test(file)) labels.push("vendor");
@@ -208,25 +218,39 @@ function inspectDiff(
   return rows.map((row) => ({ ...row, file: safePath(row.file) }));
 }
 
-function cleanupTempRefs(targetCommit?: string) {
-  for (const tmpRef of [TMP_BASE_REF, TMP_TARGET_REF]) {
-    tryGit(["update-ref", "-d", tmpRef]);
-  }
-  const gitDir = output("rev-parse", "--git-dir");
-  for (const stateFile of ["CHERRY_PICK_HEAD", "MERGE_HEAD", "FETCH_HEAD"]) {
-    NodeFS.rmSync(NodePath.join(root, gitDir, stateFile), { force: true });
-  }
-  // Prune ephemeral upstream objects immediately so raw upstream commits never linger in .git/objects.
-  tryGit(["reflog", "expire", "--expire=now", "--all"]);
-  tryGit(["gc", "--prune=now", "--quiet"]);
-  if (targetCommit && tryGit(["cat-file", "-e", targetCommit]).status === 0) {
-    throw new Error(
-      `Raw upstream commit ${targetCommit} remained reachable in .git/objects after ephemeral ref cleanup.`,
-    );
-  }
+// Work only on ordinary files in a disposable bare repository. No raw upstream
+// commit, ref or checkout enters the destination, even if a fetch fails midway.
+function filteredTree(repo: string, commit: string, skip: (file: string) => boolean) {
+  const entries = fields("-C", repo, "ls-tree", "-r", "-z", commit);
+  const kept = entries.filter((entry) => {
+    const file = entry.slice(entry.indexOf("\t") + 1);
+    if (skip(file)) return false;
+    if (!/^100(?:644|755) blob /.test(entry)) {
+      throw new Error("Review upstream link or special file before syncing: " + safePath(file));
+    }
+    return true;
+  });
+  git(["-C", repo, "read-tree", "--empty"]);
+  git(
+    ["-C", repo, "update-index", "-z", "--index-info"],
+    false,
+    kept.map((row) => row + "\0").join(""),
+  );
+  return output("-C", repo, "write-tree");
 }
 
 function sync() {
+  const overrides = [
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  ];
+  if (overrides.some((key) => process.env[key] !== undefined)) {
+    throw new Error("Run without Git repository overrides.");
+  }
   const contract = readManifest<Contract>("gnull-contract.json");
   const strip = readManifest<StripManifest>("strip-manifest.json");
   const stubs = readManifest<ForkStubsManifest>("fork-stubs-manifest.json");
@@ -251,9 +275,11 @@ function sync() {
   }
   if (
     contract.schemaVersion !== 2 ||
+    contract.historyMode !== "scrubbed-baseline" ||
     strip.version !== 2 ||
     !/^[0-9a-f]{40}$/.test(contract.baselineCommit) ||
     !stubs.protectedStubs.includes("AGENTS.md") ||
+    !stubs.protectedStubs.includes("NOTICE") ||
     !stubs.themeOverrides.length ||
     !strip.preserveWorkflows.includes(".github/workflows/ci.yml")
   )
@@ -271,6 +297,18 @@ function sync() {
   output("var", "GIT_AUTHOR_IDENT");
   output("var", "GIT_COMMITTER_IDENT");
   const head = output("rev-parse", "--verify", "HEAD");
+  for (const state of [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+  ]) {
+    if (NodeFS.existsSync(NodePath.resolve(root, output("rev-parse", "--git-path", state)))) {
+      throw new Error("Finish the current Git operation before syncing.");
+    }
+  }
   const protectedPaths = [
     ...new Set(
       [
@@ -310,69 +348,78 @@ function sync() {
     reportPath,
   ];
   const excluded = (file: string) =>
-    remove.some((dir) => below(file, dir)) ||
+    (file !== ".github/workflows/ci.yml" && remove.some((dir) => below(file, dir))) ||
     /^patches\/@cursor/i.test(file) ||
-    /(?:^|\/)\.(?:agents|claude|cursor|cursorrules|codex|opencode|gemini|vscode|zed)(?:\/|$)/i.test(
-      file,
-    ) ||
+    (file !== ".github/workflows/ci.yml" &&
+      /(?:^|\/)\.(?:agents|claude|cursor|cursorrules|codex|opencode|gemini|vscode|zed|gitmodules|github)(?:\/|$)/i.test(
+        file,
+      )) ||
     (file !== "AGENTS.md" && /(?:^|\/)(?:AGENTS|CLAUDE)\.md$/i.test(file));
   const matchers = signalMatchers(strip);
 
-  let target: string | undefined;
+  git(["config", "remote.upstream.tagOpt", "--no-tags"]);
+  const upstream = output("remote", "get-url", "upstream");
+  const source = NodeFS.existsSync(upstream) ? NodePath.resolve(root, upstream) : upstream;
+  const repo = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "upstream-"));
+  const absent = (sha: string) => {
+    if (tryGit(["cat-file", "-e", sha]).status !== 1) {
+      throw new Error("Cannot verify absence of the raw upstream commit: " + sha);
+    }
+  };
   try {
-    // 1. Fetch target into an ephemeral ref (never pushed).
+    git(["init", "--quiet", "--bare", repo]);
+    const fetch = [
+      "-C",
+      repo,
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-write-fetch-head",
+      "--",
+      source,
+    ];
     const targetRefSpec = sha ? ref.toLowerCase() : "refs/tags/" + ref;
-    git([
-      "fetch",
-      "--no-tags",
-      "--no-recurse-submodules",
-      "upstream",
-      `+${targetRefSpec}:${TMP_TARGET_REF}`,
-    ]);
-    target = output("rev-parse", "--verify", `${TMP_TARGET_REF}^{commit}`);
+    git([...fetch, `+${targetRefSpec}:${TMP_TARGET_REF}`]);
+    const target = output("-C", repo, "rev-parse", "--verify", `${TMP_TARGET_REF}^{commit}`);
     if (sha && target !== ref.toLowerCase()) throw new Error("Unexpected fetched commit.");
-
-    // 2. Fetch recorded baselineCommit into an ephemeral ref (falling back to baselineTag).
-    const baseFetch = tryGit([
-      "fetch",
-      "--no-tags",
-      "--no-recurse-submodules",
-      "upstream",
-      `+${contract.baselineCommit}:${TMP_BASE_REF}`,
-    ]);
-    if (baseFetch.status !== 0 && contract.baselineTag) {
-      git([
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "upstream",
-        `+refs/tags/${contract.baselineTag}:${TMP_BASE_REF}`,
-      ]);
+    if (tryGit([...fetch, `+${contract.baselineCommit}:${TMP_BASE_REF}`]).status !== 0) {
+      git([...fetch, `+refs/tags/${contract.baselineTag}:${TMP_BASE_REF}`]);
     }
-    const base = output("rev-parse", "--verify", `${TMP_BASE_REF}^{commit}`);
-    if (base !== contract.baselineCommit) {
-      throw new Error("Fetched upstream baseline does not match gnull-contract.json baselineCommit.");
-    }
+    const base = output("-C", repo, "rev-parse", "--verify", `${TMP_BASE_REF}^{commit}`);
+    if (base !== contract.baselineCommit) throw new Error("Upstream baseline mismatch.");
+    absent(base);
+    absent(target);
     if (base === target) {
       console.log("The requested commit matches the recorded baseline. No sync started.");
       return;
     }
 
-    const incoming = inspectDiff([base, target], protectedPaths, excluded, matchers);
-
-    // 3. Synthesize a single ephemeral squashed delta commit (parent=base, tree=target^{tree})
-    //    and apply it via ORT `git cherry-pick --no-commit -X find-renames=75%`.
-    //    This handles linear and merge-heavy upstream ranges identically without ever
-    //    requiring shared ancestry or attaching a raw upstream parent commit.
-    const targetTree = output("rev-parse", "--verify", `${target}^{tree}`);
-    const deltaCommit = output(
+    const incoming = inspectDiff([base, target], protectedPaths, excluded, matchers, repo);
+    const skip = (file: string) =>
+      excluded(file) || restore.some((dir) => below(file, dir) || below(dir, file));
+    const baseTree = filteredTree(repo, base, skip);
+    const targetTree = filteredTree(repo, target, skip);
+    const createCommit = [
+      "-C",
+      repo,
+      "-c",
+      "user.name=" + output("config", "user.name"),
+      "-c",
+      "user.email=" + output("config", "user.email"),
       "commit-tree",
-      targetTree,
-      "-p",
-      base,
-      "-m",
-      "ephemeral upstream delta",
-    );
+    ];
+    const parent = output(...createCommit, baseTree, "-m", "filtered base");
+    const deltaCommit = output(...createCommit, targetTree, "-p", parent, "-m", "filtered delta");
+    // Transfer only the filtered pair. Preserve local refs, FETCH_HEAD and recovery reflogs.
+    git([
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-write-fetch-head",
+      "--",
+      repo,
+      deltaCommit,
+    ]);
     const pick = git(
       ["cherry-pick", "--no-commit", "--allow-empty", "-X", "find-renames=75%", deltaCommit],
       true,
@@ -390,7 +437,15 @@ function sync() {
     }
 
     // 5. Restore all protected fork stubs, root legal docs, CI workflows, and theme overrides.
-    git(["restore", "--source=" + head, "--staged", "--worktree", "--", ...restore]);
+    git([
+      "restore",
+      "--no-overlay",
+      "--source=" + head,
+      "--staged",
+      "--worktree",
+      "--",
+      ...restore,
+    ]);
     const conflicts = unresolved();
     if (
       indexed().some(excluded) ||
@@ -401,6 +456,8 @@ function sync() {
       throw new Error("Sync checks failed. Inspect the working tree before proceeding.");
     }
 
+    absent(base);
+    absent(target);
     const staged = inspectDiff(["--cached", head], protectedPaths, excluded, matchers);
     const inventory = {
       historyMode: contract.historyMode ?? "scrubbed-baseline",
@@ -420,7 +477,6 @@ function sync() {
       "Paths are percent-encoded per segment. Incoming line numbers refer to the fetched upstream commit and staged lines refer to the index.",
       "Resolve any conflicts, review license/binary/vendor/OAuth/network signals, and reconcile dependencies with lifecycle scripts disabled.",
       "Verify with `pnpm install --frozen-lockfile --ignore-scripts`, `pnpm typecheck`, and `just check`, then delete this report before committing.",
-      "After committing, run `git gc --prune=now` so unreachable ephemeral upstream objects are pruned.",
       "",
       "```json",
       JSON.stringify(inventory, null, 2),
@@ -433,7 +489,7 @@ function sync() {
     );
     if (conflicts.length) process.exitCode = 1;
   } finally {
-    cleanupTempRefs(target);
+    NodeFS.rmSync(repo, { recursive: true, force: true });
   }
 }
 

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -13,6 +14,7 @@ function fixture(
   run: (repo: {
     git: (...args: string[]) => string;
     sync: (...args: string[]) => number | null;
+    overridden: (key: string) => number | null;
     read: (path: string) => string;
     write: (path: string, value: string) => void;
     target: string;
@@ -82,6 +84,11 @@ function fixture(
       "notes/added",
       ".vscode/settings.json",
       "sub/AGENTS.md",
+      ".gitmodules",
+      "sub/.gitmodules",
+      "sub/.github/workflows/test.yml",
+      "nested/.agents/config",
+      "scripts/sync-upstream.ts",
       ".github/workflows/extra.yaml",
       "patches/@cursor__sdk@1.5.5.patch",
       "retired/info",
@@ -94,6 +101,7 @@ function fixture(
       "const value = 'example-dep';\n" +
         "fetch('https://example.invalid/some-resource')\n".repeat(205),
     );
+    writeTo(upstreamDir, "retired/info", "unique retired content\n");
     commitTo(upstreamDir, "Update example files");
     runGit(upstreamDir, "tag", "v1.0.0");
     const target = runGit(upstreamDir, "rev-parse", "HEAD");
@@ -163,20 +171,47 @@ function fixture(
     }
     for (const file of [workflow, palette, "sample"]) write(file, "local\n");
     commitTo(cwd, "Scrubbed fork baseline");
-    run({ git, sync, read, write, target, baseline });
+    const overridden = (key: string) =>
+      NodeChildProcess.spawnSync(process.execPath, [script, "v1.0.0"], {
+        cwd,
+        env: { ...env, [key]: NodePath.join(cwd, ".git", "index") },
+      }).status;
+    run({ git, sync, read, write, target, baseline, overridden });
   } finally {
     NodeFS.rmSync(rootDir, { recursive: true, force: true });
   }
 }
 
 describe("sync-upstream", () => {
+  it("rejects inherited index settings before fetching or modifying the checkout", () => {
+    fixture(({ overridden, git }) => {
+      const tree = git("write-tree");
+      assert.equal(overridden("GIT_INDEX_FILE"), 1);
+      assert.equal(git("write-tree"), tree);
+      assert.equal(git("status", "--porcelain"), "");
+    });
+  });
+
   it("applies ephemeral ORT cherry-pick across unrelated scrubbed-baseline histories and restores protected paths", () => {
-    fixture(({ git, sync, read, target }) => {
+    fixture(({ git, sync, read, target, baseline }) => {
       const head = git("rev-parse", "HEAD");
       assert.equal(sync("v2.0.0"), 2);
       assert.equal(sync("--sha", "v1.0.0"), 2);
       assert.equal(sync(target, "unexpected"), 2);
+      const refs = git("reflog", "show", "HEAD");
+      const objects = () =>
+        git("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split("\n");
+      const tombstone = NodeCrypto.createHash("sha1")
+        .update("blob 23\0unique retired content\n")
+        .digest("hex");
       assert.equal(sync("v1.0.0"), 0);
+      assert.equal(git("reflog", "show", "HEAD"), refs);
+      assert.equal(git("config", "remote.upstream.tagOpt"), "--no-tags");
+      assert.equal(git("tag", "--list"), "");
+      const after = objects();
+      assert.notInclude(after, target);
+      assert.notInclude(after, baseline);
+      assert.notInclude(after, tombstone);
       assert.equal(git("rev-parse", "HEAD"), head);
       // Must never attach MERGE_HEAD or leave ephemeral refs behind
       const mergeHead = NodeChildProcess.spawnSync("git", ["rev-parse", "--verify", "MERGE_HEAD"], {
@@ -190,6 +225,7 @@ describe("sync-upstream", () => {
       assert.equal(read(workflow), "local\n");
       const audit = read("SYNC_AUDIT_DIFF.md");
       assert.include(audit, workflow);
+      assert.include(audit, ".gitmodules");
       assert.include(audit, palette);
       assert.include(audit, "example%20name.ts");
       assert.include(audit, "patches/%40cursor__sdk%401.5.5.patch");

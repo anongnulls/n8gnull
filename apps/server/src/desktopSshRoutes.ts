@@ -88,9 +88,7 @@ const decodeJsonUnknown = Schema.decodeUnknownEffect(Schema.fromJsonString(Schem
 
 const nonInteractivePasswordPrompt = SshAuth.SshPasswordPrompt.of({
   isAvailable: false,
-  request: Effect.fn("desktopSshRoutes.passwordPrompt.request")(function* () {
-    return null;
-  }),
+  request: Effect.fn("desktopSshRoutes.passwordPrompt.request")(() => Effect.succeed(null)),
 });
 
 function closeOriginProxies(
@@ -101,6 +99,7 @@ function closeOriginProxies(
   for (const [upstream, entry] of state.originProxies) {
     if (!matches(entry)) continue;
     state.originProxies.delete(upstream);
+    state.targetByHttpBaseUrl.delete(upstream);
     state.targetByHttpBaseUrl.delete(normalizeBaseUrlKey(entry.proxy.httpBaseUrl));
     closing.push(entry.proxy.close());
   }
@@ -138,6 +137,61 @@ function forwardKey(environmentId: string, remotePort: number): string {
 function normalizeBaseUrlKey(url: string): string {
   return url.trim().replace(/\/+$/u, "");
 }
+
+export const desktopForwardArgs = Effect.fn("desktopSshRoutes.desktopForwardArgs")(function* (
+  target: DesktopSshEnvironmentTarget,
+  localPort: number,
+  remotePort: number,
+) {
+  const hostSpec = yield* buildSshHostSpecEffect(target).pipe(
+    Effect.mapError((cause) => extractErrorMessage(cause, "Invalid SSH host target.")),
+  );
+  return [
+    ...baseSshArgs(target, { batchMode: "yes" }),
+    "-N",
+    "-T",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "GatewayPorts=no",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-L",
+    `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`,
+    "--",
+    hostSpec,
+  ];
+});
+
+// Only the desktop bridge sends these requests. Map the currently advertised proxy URL
+// back to its active tunnel instead of treating arbitrary loopback listeners as SSH peers.
+export function activeTunnelUrl(
+  proxies: Iterable<SshOriginProxy>,
+  url: string,
+): string | undefined {
+  const key = normalizeBaseUrlKey(url);
+  for (const proxy of proxies) {
+    if (normalizeBaseUrlKey(proxy.httpBaseUrl) === key) return proxy.upstreamBaseUrl;
+  }
+  return undefined;
+}
+
+const resolveDesktopTunnel = Effect.fn("desktopSshRoutes.resolveDesktopTunnel")(function* (
+  url: string,
+) {
+  const bridge = yield* DesktopSshBridge;
+  const upstream = activeTunnelUrl(
+    bridge.originProxies.values().map((entry) => entry.proxy),
+    url,
+  );
+  if (!upstream)
+    return yield* Effect.fail("This SSH connection is no longer active. Reconnect and try again.");
+  return yield* SshTunnel.resolveLoopbackSshHttpBaseUrl(upstream).pipe(
+    Effect.mapError((cause) => extractErrorMessage(cause, "Invalid loopback SSH URL.")),
+  );
+});
 
 const readJsonBody = Effect.fn("desktopSshRoutes.readJsonBody")(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
@@ -324,9 +378,7 @@ const layerSshRoutes = Layer.mergeAll(
       yield* authenticateRawRouteWithScope(AuthOrchestrationOperateScope);
       const body = yield* readJsonBody();
       const rawUrl = typeof body?.httpBaseUrl === "string" ? body.httpBaseUrl : "";
-      const resolvedBase = yield* SshTunnel.resolveLoopbackSshHttpBaseUrl(rawUrl).pipe(
-        Effect.mapError((cause) => extractErrorMessage(cause, "Invalid loopback SSH URL.")),
-      );
+      const resolvedBase = yield* resolveDesktopTunnel(rawUrl);
       const httpClient = yield* HttpClient.HttpClient;
       const endpoint = `${normalizeBaseUrlKey(resolvedBase)}/.well-known/t3/environment`;
       const response = yield* httpClient
@@ -361,9 +413,7 @@ const layerSshRoutes = Layer.mergeAll(
       const rawUrl = typeof body?.httpBaseUrl === "string" ? body.httpBaseUrl : "";
       const credential = typeof body?.credential === "string" ? body.credential.trim() : "";
       if (!credential) return jsonError(400, "Missing SSH pairing credential.");
-      const resolvedBase = yield* SshTunnel.resolveLoopbackSshHttpBaseUrl(rawUrl).pipe(
-        Effect.mapError((cause) => extractErrorMessage(cause, "Invalid loopback SSH URL.")),
-      );
+      const resolvedBase = yield* resolveDesktopTunnel(rawUrl);
       const httpClient = yield* HttpClient.HttpClient;
       const form = new URLSearchParams({
         grant_type: AuthTokenExchangeGrantType,
@@ -401,9 +451,7 @@ const layerSshRoutes = Layer.mergeAll(
       const rawUrl = typeof body?.httpBaseUrl === "string" ? body.httpBaseUrl : "";
       const bearerToken = typeof body?.bearerToken === "string" ? body.bearerToken.trim() : "";
       if (!bearerToken) return jsonError(400, "Missing SSH bearer token.");
-      const resolvedBase = yield* SshTunnel.resolveLoopbackSshHttpBaseUrl(rawUrl).pipe(
-        Effect.mapError((cause) => extractErrorMessage(cause, "Invalid loopback SSH URL.")),
-      );
+      const resolvedBase = yield* resolveDesktopTunnel(rawUrl);
       const httpClient = yield* HttpClient.HttpClient;
       const endpoint = `${normalizeBaseUrlKey(resolvedBase)}/api/auth/session`;
       const req = HttpClientRequest.get(endpoint).pipe(
@@ -498,26 +546,7 @@ const layerSshRoutes = Layer.mergeAll(
         .reserveLoopbackPort("127.0.0.1")
         .pipe(Effect.mapError((cause) => extractErrorMessage(cause, "No free loopback port.")));
       const sshBin = yield* resolveSshCommand;
-      const hostSpec = yield* buildSshHostSpecEffect(target).pipe(
-        Effect.mapError((cause) => extractErrorMessage(cause, "Invalid SSH host target.")),
-      );
-      const args = [
-        ...baseSshArgs(target, { batchMode: "yes" }),
-        "-N",
-        "-T",
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-o",
-        "GatewayPorts=no",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
-        "-L",
-        `127.0.0.1:${localPort}:127.0.0.1:${remotePort}`,
-        hostSpec,
-      ];
-
+      const args = yield* desktopForwardArgs(target, localPort, remotePort);
       const child = NodeChildProcess.spawn(sshBin, args, {
         stdio: ["ignore", "ignore", "pipe"],
       });

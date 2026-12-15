@@ -55,6 +55,7 @@ import * as BrowserTraceCollector from "./observability/BrowserTraceCollector.ts
 
 import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
 import * as ServerHttp from "./http.ts";
+import { isDesktopStartupRequest } from "./desktopStartupHttp.ts";
 import { layerStartupRoutes } from "./staticHttp.ts";
 
 describe("MCP app asset responses", () => {
@@ -510,6 +511,27 @@ describe("browser trace export", () => {
 });
 
 describe("desktop readiness proof", () => {
+  it("only routes bootstrap, session and readiness requests ahead of command startup", () => {
+    const allowed = (method: string, path: string, headers?: Record<string, string>) =>
+      isDesktopStartupRequest(
+        HttpServerRequest.fromWeb(
+          new Request(`http://127.0.0.1${path}`, { method, headers: headers ?? {} }),
+        ),
+      );
+    expect(allowed("GET", `${DESKTOP_READINESS_PROOF_PATH}?challenge=fixture`)).toBe(true);
+    expect(allowed("POST", "/oauth/token")).toBe(true);
+    expect(allowed("GET", "/api/auth/session")).toBe(true);
+    expect(allowed("GET", "/oauth/token")).toBe(false);
+    expect(allowed("POST", "/api/auth/session")).toBe(false);
+    expect(allowed("GET", "/api/auth/session", { Upgrade: "websocket" })).toBe(false);
+    expect(allowed("GET", "/api/auth/session/clients")).toBe(false);
+    expect(allowed("POST", "/api/auth/browser-session")).toBe(false);
+    expect(allowed("POST", "/api/auth/websocket-ticket")).toBe(false);
+    expect(allowed("POST", "/api/auth/pairing-token")).toBe(false);
+    expect(allowed("GET", "/.well-known/t3/environment")).toBe(false);
+    expect(allowed("GET", "/ws")).toBe(false);
+  });
+
   // Request handlers read these from the app's own context.
   const serveRoute = (overrides: Partial<ServerConfig.ServerConfig["Service"]>) =>
     Effect.acquireRelease(
@@ -757,6 +779,8 @@ it.layer(
         expect(response.headers["cache-control"]).toBe("no-cache");
         expect(response.headers["content-security-policy"]).toContain("default-src 'self'");
         expect(response.headers["content-security-policy"]).toContain("frame-ancestors 'none'");
+        expect(response.headers["content-security-policy"]).not.toContain("[::1]");
+        expect(response.headers["content-security-policy"]).toContain("ws://127.0.0.1:*");
         expect(response.headers["x-frame-options"]).toBe("DENY");
         expect(response.headers["etag"]).toBeUndefined();
         expect(response.headers["last-modified"]).toBeUndefined();

@@ -77,7 +77,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
-import { isAmbientAuthAllowed, isAmbientAuthEnvKey } from "@t3tools/shared/brand";
+import { isAmbientAuthEnvKey } from "@t3tools/shared/brand";
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import {
@@ -1929,7 +1929,7 @@ function toSessionKey(threadId: string, terminalId: string): string {
   return `${threadId}\u0000${terminalId}`;
 }
 
-function shouldExcludeTerminalEnvKey(key: string, allowAmbientAuth: boolean): boolean {
+function shouldExcludeTerminalEnvKey(key: string): boolean {
   const normalizedKey = key.toUpperCase();
   if (
     normalizedKey.startsWith("T3CODE_") ||
@@ -1943,7 +1943,13 @@ function shouldExcludeTerminalEnvKey(key: string, allowAmbientAuth: boolean): bo
   if (normalizedKey.startsWith("VITE_")) {
     return true;
   }
-  if (!allowAmbientAuth && isAmbientAuthEnvKey(normalizedKey)) {
+  // Provider opt-in applies to providers only. Explicit terminal variables are merged later.
+  if (
+    isAmbientAuthEnvKey(normalizedKey) ||
+    /(?:^|_)(?:API_?KEY|PRIVATE_KEY|TOKEN|PASSWORD|PASSWD|SECRET|SECRET_KEY|CREDENTIALS?)(?:_FILE)?$/u.test(
+      normalizedKey,
+    )
+  ) {
     return true;
   }
   return TERMINAL_ENV_BLOCKLIST.has(normalizedKey);
@@ -1969,12 +1975,11 @@ function createTerminalSpawnEnv(
   threadId: string,
 ): NodeJS.ProcessEnv {
   const envName = (key: string) => (platform === "win32" ? key.toUpperCase() : key);
-  const allowAmbientAuth = isAmbientAuthAllowed(baseEnv);
   const unset = new Set(runtimeUnsetEnv.map(envName));
   const spawnEnv: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (shouldExcludeTerminalEnvKey(key, allowAmbientAuth)) continue;
+    if (shouldExcludeTerminalEnvKey(key)) continue;
     if (unset.has(envName(key))) continue;
     if (platform === "win32") {
       const normalizedKey = key.toUpperCase();
@@ -2147,6 +2152,7 @@ export const resolveProviderInstanceTerminalEnvironment = Effect.fn(
       ...resolved,
       HOME: keychainHome,
       USERPROFILE: keychainHome,
+      CLAUDE_CONFIG_DIR: resolved.CLAUDE_CONFIG_DIR?.trim() || isolatedPaths.root,
       XDG_CONFIG_HOME: resolved.XDG_CONFIG_HOME?.trim() || isolatedPaths.xdgConfig,
       XDG_DATA_HOME: resolved.XDG_DATA_HOME?.trim() || isolatedPaths.xdgData,
       XDG_STATE_HOME: resolved.XDG_STATE_HOME?.trim() || isolatedPaths.xdgState,
@@ -2554,8 +2560,9 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       exited = true;
       wake();
     });
+    const isRunning = () => !exited && session.process === process && session.status === "running";
     yield* Effect.gen(function* () {
-      while (!exited && session.process === process && session.status === "running") {
+      while (isRunning()) {
         const next = Deferred.makeUnsafe<void>();
         changed = next;
         if ((yield* canonicalInput(process)) !== true) return;

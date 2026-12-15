@@ -37,7 +37,7 @@ function quoteProviderBinary(
 
 function sanitizeEnvHomePath(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
-  if (!trimmed || /[\r\n\0]/.test(trimmed)) return null;
+  if (!trimmed || /\p{Cc}/u.test(trimmed)) return null;
   return trimmed;
 }
 
@@ -156,6 +156,7 @@ export function resolveOnboardingProviderLoginCommand(
   if (provider.driver === "claudeAgent") {
     const config = decodeClaudeSettings(instance?.config ?? {});
     const binaryPath = Option.isSome(config) ? config.value.binaryPath : "claude";
+    if (/\p{Cc}/u.test(binaryPath)) return null;
     const baseCommand = `${quoteProviderBinary(binaryPath, "claude", platform)} auth login`;
     const configDir = resolveIsolatedClaudeConfigDir(provider, instance, config);
     const isolatedHome =
@@ -176,6 +177,7 @@ export function resolveOnboardingProviderLoginCommand(
   if (provider.driver === "codex") {
     const config = decodeCodexSettings(instance?.config ?? {});
     const binaryPath = Option.isSome(config) ? config.value.binaryPath : "codex";
+    if (/\p{Cc}/u.test(binaryPath)) return null;
     const baseCommand = `${quoteProviderBinary(binaryPath, "codex", platform)} login`;
     const codexHome = resolveIsolatedCodexHome(provider, instance, config);
     return prefixProviderEnvCommand("CODEX_HOME", codexHome, baseCommand, platform);

@@ -489,6 +489,32 @@ html[data-theme-id="n8gnull"]:not([data-theme-id=""]) [data-slot="context-chip-l
     filter: grayscale(1) !important;
   }
 
+  /* Show the selected surface even when the preview matches the page ground. */
+  & [data-appearance-mode][aria-pressed="false"] {
+    background: var(--gnull-bg-subtle);
+    --muted-foreground: var(--gnull-fg-secondary);
+    --contrast-muted-foreground: var(--gnull-fg-secondary);
+  }
+
+  & [data-appearance-mode][aria-pressed="false"]:hover {
+    background: var(--gnull-surface-control-hover);
+  }
+
+  /* Reveal only a theme sample while the user is previewing it. */
+  & [data-theme-library-card]:is(:hover, :focus-within) [data-theme-preview] {
+    filter: none !important;
+  }
+
+  /* A borderless empty checkbox needs a visible fill on either ground. */
+  & [data-slot="checkbox"][data-unchecked] {
+    --gnull-surface-control: var(--gnull-fg-muted);
+    --gnull-surface-control-hover: var(--gnull-fg-secondary);
+  }
+
+  & [data-settings-section] {
+    --sidebar-icon-color: var(--gnull-fg-secondary);
+  }
+
   &
     :is(
       [data-appearance-mode][aria-pressed="true"],

@@ -750,6 +750,7 @@ it("signs in through the terminal on a server that cannot sign in for the user",
   await click("Set up Claude Code");
   await click("Open terminal");
   await vi.waitFor(() => expect(state.writeTerminal).toHaveBeenCalledOnce());
+  expect(state.openTerminal.mock.calls[0]![0].input.providerInstanceId).toBe("claudeAgent");
   expect(state.writeTerminal.mock.calls[0]![0].input.data).toBe("claude auth login");
   expect(state.startProviderAuth).not.toHaveBeenCalled();
 });

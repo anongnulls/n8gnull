@@ -47,9 +47,15 @@ for (const [srcRel, dstName] of [
   ["LICENSE", "LICENSE"],
   ["NOTICE", "NOTICE"],
   ["THIRD_PARTY_LICENSES.txt", "THIRD_PARTY_LICENSES.txt"],
+  [
+    "apps/web/src/terminal/ghostty/fonts/SymbolsNerdFontMono-OFL.txt",
+    "SymbolsNerdFontMono-OFL.txt",
+  ],
   ["scripts/licenses/NODE_LICENSE.txt", "NODE_LICENSE.txt"],
 ]) {
-  NodeFS.copyFileSync(NodePath.resolve(repoRoot, srcRel), NodePath.resolve(resDir, dstName));
+  const source = NodePath.resolve(repoRoot, srcRel);
+  NodeFS.copyFileSync(source, NodePath.resolve(distDir, dstName));
+  NodeFS.copyFileSync(source, NodePath.resolve(resDir, dstName));
 }
 
 /**

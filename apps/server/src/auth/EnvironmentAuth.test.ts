@@ -871,11 +871,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           );
 
         yield* upgrade({ origin: "http://192.168.1.50:3773" });
-        yield* upgrade({
-          origin: "https://box.tail1234.ts.net",
-          "x-forwarded-host": "box.tail1234.ts.net",
-        });
-        yield* upgrade({ origin: "t3code://app" });
+        const forwarded = yield* Effect.flip(
+          upgrade({
+            origin: "https://untrusted.invalid",
+            "x-forwarded-host": "untrusted.invalid",
+          }),
+        );
+        expect(forwarded._tag).toBe("ServerAuthInvalidCredentialError");
+        const otherApp = yield* Effect.flip(upgrade({ origin: "other://app" }));
+        expect(otherApp._tag).toBe("ServerAuthInvalidCredentialError");
+        yield* upgrade({ origin: "n8gnull://app" });
+        yield* upgrade({ origin: "n8gnull-dev://app" });
         yield* upgrade({ origin: "http://localhost:5733" });
         yield* upgrade({});
 
