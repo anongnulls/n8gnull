@@ -32,6 +32,11 @@ const TEST_DIRS = [
 const EXPLICIT_TEST_FILES = [
   "packages/client-runtime/src/authorization/remote.test.ts",
   "packages/client-runtime/src/connection/resolver.test.ts",
+  "packages/client-runtime/src/operations/projects.test.ts",
+  "packages/provider-cursor/src/server/skills.test.ts",
+  "packages/provider-cursor/src/server/workspaceMcpServers.test.ts",
+  "apps/server/src/provider/Drivers/ClaudeSkills.test.ts",
+  "packages/provider-fx/src/server/skills.test.ts",
   "packages/ssh/src/auth.test.ts",
   "packages/ssh/src/command.test.ts",
   "packages/ssh/src/config.test.ts",

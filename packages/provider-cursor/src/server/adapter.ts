@@ -60,6 +60,7 @@ import {
   cursorSlashSkillNames,
   discoverCursorSkills,
   hasCursorSkillMention,
+  readCursorInvokedSkill,
   rewriteCursorSkillMentions,
 } from "./skills.ts";
 import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
@@ -2964,9 +2965,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             const invoked = yield* Effect.forEach(cursorSlashSkillNames(text), (name) => {
               const skill = skillsByName.get(name);
               return skill?.userInvocationOnly === true
-                ? fileSystem.readFileString(skill.path).pipe(
-                    Effect.map((contents) => [{ name, contents }]),
-                    Effect.orElseSucceed(() => []),
+                ? readCursorInvokedSkill(skill, cwd).pipe(
+                    Effect.provideService(FileSystem.FileSystem, fileSystem),
+                    Effect.provideService(Path.Path, path),
+                    Effect.map((contents) => (contents === undefined ? [] : [{ name, contents }])),
                   )
                 : Effect.succeed([]);
             });

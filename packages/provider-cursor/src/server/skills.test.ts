@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeOS from "node:os";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "vite-plus/test";
@@ -12,6 +13,7 @@ import {
   discoverCursorSkills,
   hasCursorSkillMention,
   probeCursorSkills,
+  readCursorInvokedSkill,
   rewriteCursorSkillMentions,
 } from "./skills.ts";
 
@@ -136,10 +138,7 @@ describe("Cursor skills", () => {
               prefix: "cursor-skills-workspace-",
             })
             .pipe(Effect.flatMap((directory) => fileSystem.realPath(directory)));
-          const library = yield* fileSystem.makeTempDirectoryScoped({
-            directory: NodeOS.tmpdir(),
-            prefix: "cursor-skills-library-",
-          });
+          const library = path.join(workspace, "library");
           const writeSkill = Effect.fn("writeCursorSkill")(function* (
             directory: string,
             contents: string,
@@ -167,6 +166,50 @@ describe("Cursor skills", () => {
           expect(
             (yield* probeCursorSkills(workspace, { HOME: userHome }).pipe(Effect.result))._tag,
           ).toBe("Success");
+        }),
+      ),
+  );
+
+  it.skipIf(!symlinksSupported)(
+    "confines project discovery to the active workspace",
+    async () =>
+      await runNode(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const temp = yield* fs.makeTempDirectoryScoped();
+          const workspace = path.join(temp, "project");
+          const home = path.join(temp, "project-other");
+          const outside = path.join(home, ".cursor", "skills");
+          const local = path.join(workspace, ".cursor", "skills");
+          yield* fs.makeDirectory(path.join(outside, "private"), { recursive: true });
+          const source = path.join(outside, "private", "SKILL.md");
+          yield* fs.writeFileString(source, "---\ndescription: private\n---");
+          yield* fs.makeDirectory(path.join(local, "linked"), { recursive: true });
+          yield* fs.symlink(source, path.join(local, "linked", "SKILL.md"));
+          yield* fs.symlink(path.dirname(source), path.join(local, "escaped"));
+          yield* fs.makeDirectory(path.join(workspace, ".agents"));
+          yield* fs.symlink(outside, path.join(workspace, ".agents", "skills"));
+          const alias = path.join(temp, "alias");
+          yield* fs.symlink(home, alias);
+          for (const cwd of [workspace, home, alias]) {
+            const skills = yield* probeCursorSkills(cwd, { HOME: alias }).pipe(
+              Effect.provideService(HostProcess.HomeDirectory, home),
+            );
+            expect(skills).toEqual([]);
+          }
+          yield* fs.makeDirectory(path.join(local, "cached"));
+          const cachedPath = path.join(local, "cached", "SKILL.md");
+          yield* fs.writeFileString(cachedPath, "---\ndisable-model-invocation: true\n---\nLocal");
+          const [cached] = yield* discoverCursorSkills(workspace);
+          expect(yield* readCursorInvokedSkill(cached!, workspace)).toContain("Local");
+          yield* fs.remove(cachedPath);
+          yield* fs.symlink(source, cachedPath);
+          expect(yield* readCursorInvokedSkill(cached!, workspace)).toBeUndefined();
+          const selected = yield* discoverCursorSkills(workspace, {
+            CURSOR_DATA_DIR: path.dirname(outside),
+          });
+          expect(selected.map((skill) => [skill.name, skill.scope])).toEqual([["private", "user"]]);
         }),
       ),
   );

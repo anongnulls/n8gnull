@@ -1,5 +1,6 @@
 // Scan skills without opening an ACP session and starting its MCP servers.
 
+import { resolveSkillPath, resolveSkillWorkspace } from "@t3tools/shared/symlink";
 import type { ServerProviderSkill } from "@t3tools/contracts";
 import * as ByteSize from "effect/ByteSize";
 import * as Effect from "effect/Effect";
@@ -138,6 +139,7 @@ function parseSkillFrontmatter(contents: string): CursorSkillFrontmatter | undef
 
 const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (input: {
   readonly directory: string;
+  readonly workspace?: string;
   readonly scope: "user" | "project" | "system";
   readonly budget: CursorSkillScanBudget;
   readonly scannedRoots: Set<string>;
@@ -146,7 +148,11 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
   const path = yield* Path.Path;
   const skills: ServerProviderSkill[] = [];
   if (input.budget.exhausted) return skills;
-  const rootDirectory = yield* orUndefined(fileSystem.realPath(input.directory), input.budget);
+  const resolveDirectory = (directory: string) =>
+    input.workspace
+      ? resolveSkillPath(input.workspace, directory)
+      : orUndefined(fileSystem.realPath(directory), input.budget);
+  const rootDirectory = yield* resolveDirectory(input.directory);
   if (!rootDirectory) return skills;
   // Symlinked roots may share a tree; do not charge its scan budget twice.
   if (input.scannedRoots.has(rootDirectory)) return skills;
@@ -156,9 +162,9 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
   const visit = Effect.fn("visitCursorSkillDirectory", { attributes: routineSpan })(function* (
     directory: string,
     depth: number,
-  ): Effect.fn.Return<void, never> {
+  ): Effect.fn.Return<void, never, Path.Path> {
     if (input.budget.exhausted) return;
-    const resolvedDirectory = yield* orUndefined(fileSystem.realPath(directory), input.budget);
+    const resolvedDirectory = yield* resolveDirectory(directory);
     if (!resolvedDirectory) {
       return;
     }
@@ -177,11 +183,16 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
     }
     input.budget.remainingStats -= 1;
     const skillPath = path.join(directory, "SKILL.md");
-    const skillInfo = yield* orUndefined(fileSystem.stat(skillPath), input.budget);
-    if (skillInfo?.type === "File") {
+    const source = input.workspace
+      ? yield* resolveSkillPath(input.workspace, path.join(resolvedDirectory, "SKILL.md"))
+      : skillPath;
+    const skillInfo = source
+      ? yield* orUndefined(fileSystem.stat(source), input.budget)
+      : undefined;
+    if (source && skillInfo?.type === "File") {
       let frontmatter: CursorSkillFrontmatter | undefined = { cliVisible: true };
       if (skillInfo.size <= MAX_SKILL_BYTES && skillInfo.size <= input.budget.remainingBytes) {
-        const contents = yield* orUndefined(fileSystem.readFileString(skillPath));
+        const contents = yield* orUndefined(fileSystem.readFileString(source));
         if (contents !== undefined) {
           input.budget.remainingBytes -= skillInfo.size;
           frontmatter = parseSkillFrontmatter(contents);
@@ -207,7 +218,7 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
     if (!insideRoot) {
       return;
     }
-    const entries = yield* orUndefined(fileSystem.readDirectory(directory), input.budget);
+    const entries = yield* orUndefined(fileSystem.readDirectory(resolvedDirectory), input.budget);
     if (!entries) {
       return;
     }
@@ -221,7 +232,9 @@ const discoverSkillsInRoot = Effect.fn("discoverCursorSkillsInRoot")(function* (
       }
       input.budget.remainingStats -= 1;
       const child = path.join(directory, entry);
-      const info = yield* orUndefined(fileSystem.stat(child), input.budget);
+      const target = input.workspace ? yield* resolveSkillPath(input.workspace, child) : child;
+      if (!target) continue;
+      const info = yield* orUndefined(fileSystem.stat(target), input.budget);
       // Only directories can hold skills, so only they spend the budget: a skill
       // shipping many ordinary files must not hide its siblings.
       if (info?.type !== "Directory") continue;
@@ -245,7 +258,9 @@ const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
 ) {
   const path = yield* Path.Path;
   const cursorDataDir = environment.CURSOR_DATA_DIR?.trim();
-  const isolatedHome = environment.HOME?.trim() || environment.USERPROFILE?.trim();
+  const home = environment.HOME?.trim() || environment.USERPROFILE?.trim();
+  const isolatedHome = home ? yield* resolveSkillWorkspace(home) : undefined;
+  const workspace = cwd ? yield* resolveSkillWorkspace(cwd) : undefined;
   const projectRootsBelow = (base: string) => [
     { directory: path.join(base, ".cursor", "skills"), scope: "project" as const },
     { directory: path.join(base, ".agents", "skills"), scope: "project" as const },
@@ -271,7 +286,7 @@ const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
           },
         ]
       : [];
-  const roots = [...(cwd ? projectRootsBelow(cwd) : []), ...userRoots];
+  const roots = [...(workspace ? projectRootsBelow(workspace) : []), ...userRoots];
 
   const skillsByName = new Map<string, ServerProviderSkill>();
   const budget: CursorSkillScanBudget = {
@@ -284,7 +299,12 @@ const inspectCursorSkills = Effect.fn("inspectCursorSkills")(function* (
   const scannedRoots = new Set<string>();
   for (const root of roots) {
     if (budget.exhausted) break;
-    const skills = yield* discoverSkillsInRoot({ ...root, budget, scannedRoots });
+    const skills = yield* discoverSkillsInRoot({
+      ...root,
+      budget,
+      scannedRoots,
+      ...(root.scope === "project" && workspace ? { workspace } : {}),
+    });
     for (const skill of skills) {
       if (!skillsByName.has(skill.name)) skillsByName.set(skill.name, skill);
     }
@@ -318,6 +338,25 @@ export const probeCursorSkills = Effect.fn("probeCursorSkills")(function* (
     });
   }
   return inspection.skills;
+});
+
+/** Invocation may happen much later than discovery, after a project link has changed. */
+export const readCursorInvokedSkill = Effect.fnUntraced(function* (
+  skill: ServerProviderSkill,
+  cwd?: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  let source = skill.path;
+  if (skill.scope === "project") {
+    const workspace = cwd ? yield* resolveSkillWorkspace(cwd) : undefined;
+    if (!workspace) return undefined;
+    const target = yield* resolveSkillPath(workspace, source);
+    if (!target) return undefined;
+    const info = yield* orUndefined(fs.stat(target));
+    if (info?.type !== "File" || info.size > MAX_SKILL_BYTES) return undefined;
+    source = target;
+  }
+  return yield* orUndefined(fs.readFileString(source));
 });
 
 /** Cursor invokes Agent Skills with `/name`; T3 composers insert `$name`. */

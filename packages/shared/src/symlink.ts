@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.realPath uses callback fs.realpath, which folds `..` before following links; only the native promise form resolves it like the kernel.
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as HostProcess from "./HostProcess.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -69,4 +71,37 @@ export const resolveSymlinkTarget = Effect.fn("symlink.resolveSymlinkTarget")(fu
     description: "Too many levels of symbolic links",
     pathOrDescriptor: filePath,
   });
+});
+
+// Resolve links with the kernel before checking containment, including links containing `..`.
+const canonicalSkillPath = (candidate: string) =>
+  Effect.promise(() => NodeFS.promises.realpath(candidate).catch(() => undefined));
+
+function containsSkillPath(path: Path.Path, base: string, candidate: string): boolean {
+  const relative = path.relative(base, candidate);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/** Automatic discovery must not treat a home directory or its ancestors as a project. */
+export const resolveSkillWorkspace = Effect.fnUntraced(function* (cwd: string) {
+  const path = yield* Path.Path;
+  const workspace = yield* canonicalSkillPath(cwd);
+  if (!workspace) return undefined;
+  const homes = new Set([yield* HostProcess.HomeDirectory]);
+  // An overridden HOME can differ from the system account's home.
+  const accountHome = Option.liftThrowable(() => NodeOS.userInfo().homedir)();
+  if (Option.isSome(accountHome)) homes.add(accountHome.value);
+  for (const home of homes) {
+    if (!home) continue;
+    const canonicalHome = (yield* canonicalSkillPath(home)) ?? path.resolve(home);
+    if (containsSkillPath(path, workspace, canonicalHome)) return undefined;
+  }
+  return workspace;
+});
+
+/** A project skill may be linked elsewhere in the workspace, never outside it. */
+export const resolveSkillPath = Effect.fnUntraced(function* (workspace: string, candidate: string) {
+  const path = yield* Path.Path;
+  const resolved = yield* canonicalSkillPath(candidate);
+  return resolved && containsSkillPath(path, workspace, resolved) ? resolved : undefined;
 });

@@ -1,3 +1,4 @@
+import { resolveSkillPath, resolveSkillWorkspace } from "@t3tools/shared/symlink";
 import type { ClaudeSettings, ServerProviderSkill } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -23,6 +24,7 @@ type ClaudeSkillRoot = {
   readonly scope: ClaudeSkillScope;
   readonly prefix?: string;
   readonly synced?: boolean;
+  readonly workspace?: string;
 };
 
 const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
@@ -260,7 +262,8 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
   const managedPaths = new Set(claudeManagedSettingsPaths(path, platform, environment));
   let syncedPluginsHidden = false;
   let syncedSkillsHidden = false;
-  const repositoryRoot = cwd === undefined ? undefined : yield* findRepositoryRoot(cwd);
+  const repository = cwd === undefined ? undefined : yield* findRepositoryRoot(cwd);
+  const repositoryRoot = repository ? yield* resolveSkillWorkspace(repository) : undefined;
   const projectSettingsPath =
     cwd === undefined ? undefined : path.join(cwd, ".claude", "settings.json");
 
@@ -272,8 +275,16 @@ const readSkillSettings = Effect.fn("readSkillSettings")(function* (
     environment,
     repositoryRoot,
   )) {
+    const projectRoot = cwd && isInsideDirectory(path, cwd, settingsPath) ? cwd : repositoryRoot;
+    const source =
+      projectRoot &&
+      settingsPath !== path.join(configDirPath, "settings.json") &&
+      !managedPaths.has(settingsPath)
+        ? yield* resolveSkillPath(projectRoot, settingsPath)
+        : settingsPath;
+    if (!source) continue;
     const contents = yield* fileSystem
-      .readFileString(settingsPath)
+      .readFileString(source)
       .pipe(Effect.orElseSucceed(() => undefined));
     if (contents === undefined) {
       continue;
@@ -585,10 +596,7 @@ const discoverPluginSkillRoots = Effect.fn("discoverPluginSkillRoots")(function*
   // An enabled inline plugin replaces installed and synced plugins of the same name.
   const claimedPluginNames = new Set(inlinePluginNames);
   // The CLI's process.cwd() resolves symlinks; registry projectPath values remain lexical.
-  const workspace =
-    cwd === undefined
-      ? undefined
-      : yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => path.resolve(cwd)));
+  const workspace = cwd ? yield* resolveSkillWorkspace(cwd) : undefined;
   // Install records repeat project paths, often hundreds of times per discovery.
   const projectRepositoryRoots = new Map<string, string | undefined>();
   const repositoryRoot =
@@ -857,13 +865,14 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
   const path = yield* Path.Path;
   const env = environment ?? {};
   const configDirPath = yield* resolveClaudeHomePath(config, env, cwd);
+  const workspace = cwd ? yield* resolveSkillWorkspace(cwd) : undefined;
   const {
     skillOverrides,
     enabledPlugins,
     managedPluginNames,
     syncedPluginsHidden,
     syncedSkillsHidden,
-  } = yield* readSkillSettings(configDirPath, cwd, env);
+  } = yield* readSkillSettings(configDirPath, workspace, env);
   const managedDirectory = claudeManagedDirectory(path, yield* HostProcess.Platform, env);
   // Most installs have no synced folder; skip reading `.claude.json` for them.
   const hasSyncedPlugins =
@@ -891,7 +900,15 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
       ? [{ directory: path.join(managedDirectory, ".claude", "skills"), scope: "user" as const }]
       : []),
     { directory: path.join(configDirPath, "skills"), scope: "user" },
-    ...(cwd ? [{ directory: path.join(cwd, ".claude", "skills"), scope: "project" as const }] : []),
+    ...(workspace
+      ? [
+          {
+            directory: path.join(workspace, ".claude", "skills"),
+            scope: "project" as const,
+            workspace,
+          },
+        ]
+      : []),
     ...claudeLaunchArgDirectories(config.launchArgs)
       .filter((directory) => directory && (cwd || path.isAbsolute(directory)))
       .map((directory) => ({
@@ -913,6 +930,10 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
 
   const skillsByName = new Map<string, ServerProviderSkill>();
   for (const root of roots) {
+    const directory = root.workspace
+      ? yield* resolveSkillPath(root.workspace, root.directory)
+      : root.directory;
+    if (!directory) continue;
     const singleSkill =
       root.prefix !== undefined &&
       (yield* fileSystem
@@ -921,15 +942,25 @@ export const discoverClaudeSkills = Effect.fn("discoverClaudeSkills")(function* 
     const entries = singleSkill
       ? [path.basename(root.directory)]
       : yield* fileSystem
-          .readDirectory(root.directory)
+          .readDirectory(directory)
           .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 
     for (const entry of [...entries].sort()) {
       const skillPath = singleSkill
         ? path.join(root.directory, "SKILL.md")
-        : path.join(root.directory, entry, "SKILL.md");
+        : path.join(directory, entry, "SKILL.md");
+      const source = root.workspace
+        ? yield* resolveSkillPath(root.workspace, skillPath)
+        : skillPath;
+      if (!source) continue;
+      if (
+        root.workspace &&
+        (yield* fileSystem.stat(source).pipe(Effect.orElseSucceed(() => undefined)))?.type !==
+          "File"
+      )
+        continue;
       const contents = yield* fileSystem
-        .readFileString(skillPath)
+        .readFileString(source)
         .pipe(Effect.orElseSucceed(() => undefined));
       if (contents === undefined) {
         continue;

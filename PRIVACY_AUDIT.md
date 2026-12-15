@@ -36,6 +36,12 @@ The [Node guard](packages/shared/src/security/egressFirewall.ts) restricts cover
 
 Peer linking is unavailable in n8gnull. The server rejects peer registration, peer pairing and saved peer sessions. Ordinary authorized local MCP clients can still connect. Run `n8gnull environment list` to inspect old link labels and IDs without contacting their hosts. Run `n8gnull environment unlink <environment-id>` to delete the local record and its stored credential. Revoke any remote session separately on the other machine.
 
+### Project skills and Cursor tools
+
+The server looks for project skills in the selected workspace. For fx, it skips parent directories. The fx, Claude and Cursor scanners resolve project links before reading skills and skip targets outside that workspace. Selecting your home folder or an alias of it does not turn your personal skill directories into project sources.
+
+When project tools are enabled, the server skips Cursor MCP settings that resolve outside the project. Provider profiles and explicitly configured search paths are separate sources. A native client you start can apply its own discovery rules. Review those settings before opening a project that contains links to other directories.
+
 ### Codex account selection
 
 The server rejects legacy managed Codex tasks because their account helper is unavailable. A saved profile can still appear in the account list. To use the native client, select **Use existing CLI** in the Codex provider settings if your policy allows it. Review the provider home and the signed-in account before sending a task. Switching profiles can change which conversations and local settings are available. Live task and resume checks remain open.

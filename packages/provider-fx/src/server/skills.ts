@@ -6,6 +6,7 @@
  * @module provider-fx/server/skills
  */
 import type { ServerProviderSkill } from "@t3tools/contracts";
+import { resolveSkillWorkspace, resolveSkillPath } from "@t3tools/shared/symlink";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -16,13 +17,12 @@ import * as Stream from "effect/Stream";
 /**
  * fx's menu order: managed `~/.fx/skills`, then the workspace's `.fx/skills`
  * and `skills/`, then every compatibility root (`skillGroupRank` in
- * src/core/skills/skill_runtime.zig). Symlinked skill folders are followed
- * everywhere except the managed root.
+ * src/core/skills/skill_runtime.zig). Project links must stay inside the
+ * selected workspace. The managed root does not follow links.
  */
 type SkillRoot = {
   readonly relative: string;
   readonly rank: 0 | 1 | 2;
-  readonly followsLinks?: false;
 };
 
 const FX_WORKSPACE_ROOTS: ReadonlyArray<SkillRoot> = [
@@ -212,44 +212,31 @@ function validSkillName(name: string): boolean {
   );
 }
 
-/**
- * Scans workspace roots from the workspace up to (not including) stopHome, plus
- * the isolated `FX_HOME/skills` directory only. Never reads host `~/.fx`,
- * `~/.config/opencode`, `~/.codex`, `~/.claude`, `~/.agents`, or `~/.claw`.
- */
+// HOME belongs to the provider and normally isn't an ancestor of the project.
+// Walking up to it would include unrelated projects and the user's home.
 function skillRoots(
   path: Path.Path,
-  cwd: string,
-  stopHome: string | undefined,
+  cwd: string | undefined,
+  home: string | undefined,
   fxHome: string | undefined,
 ) {
   const roots: Array<{
     readonly directory: string;
     readonly scope: string;
     readonly rank: number;
-    readonly followsLinks: boolean;
+    readonly workspace?: string;
   }> = [];
-  for (let current = cwd; current !== stopHome;) {
+  if (cwd && cwd !== home) {
     for (const root of FX_WORKSPACE_ROOTS) {
       roots.push({
-        directory: path.join(current, root.relative),
+        directory: path.join(cwd, root.relative),
         scope: "project",
         rank: root.rank,
-        followsLinks: root.followsLinks ?? true,
+        workspace: cwd,
       });
     }
-    const parent = path.dirname(current);
-    if (parent === current) break;
-    current = parent;
   }
-  if (fxHome) {
-    roots.push({
-      directory: path.join(fxHome, "skills"),
-      scope: "user",
-      rank: 0,
-      followsLinks: false,
-    });
-  }
+  if (fxHome) roots.push({ directory: path.join(fxHome, "skills"), scope: "user", rank: 0 });
   return roots;
 }
 
@@ -272,7 +259,7 @@ const skipUnreadable = <A, R>(
 const discoverSkillsInRoot = Effect.fn("discoverFxSkillsInRoot")(function* (input: {
   readonly directory: string;
   readonly scope: string;
-  readonly followsLinks: boolean;
+  readonly workspace?: string;
 }): Effect.fn.Return<
   ReadonlyArray<{ readonly skill: ServerProviderSkill; readonly folder: string }>,
   never,
@@ -280,29 +267,26 @@ const discoverSkillsInRoot = Effect.fn("discoverFxSkillsInRoot")(function* (inpu
 > {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const isLink = (target: string) =>
-    Effect.option(fileSystem.readLink(target)).pipe(Effect.map(Option.isSome));
-  // fx gives its managed root no read authority: it loads nothing through a
-  // link to the root or to a folder or SKILL.md inside it (HOME is already
-  // a real path here, so a linked root changes its real path).
-  if (
-    !input.followsLinks &&
-    (yield* fileSystem.realPath(input.directory).pipe(Effect.option)).pipe(
-      Option.exists((real) => real !== input.directory),
-    )
-  ) {
-    return [];
-  }
-  const entries = yield* skipUnreadable(input.directory, fileSystem.readDirectory(input.directory));
+  // Check each boundary before listing or opening it. Use the resolved path for
+  // I/O so that a project alias cannot redirect subsequent reads outside it.
+  const allowedPath = Effect.fnUntraced(function* (target: string) {
+    if (input.workspace !== undefined) return yield* resolveSkillPath(input.workspace, target);
+    const real = yield* skipUnreadable(target, fileSystem.realPath(target));
+    return real === target ? real : undefined;
+  });
+  const directory = yield* allowedPath(input.directory);
+  if (!directory) return [];
+  const entries = yield* skipUnreadable(directory, fileSystem.readDirectory(directory));
   const skills: Array<{ readonly skill: ServerProviderSkill; readonly folder: string }> = [];
   // fx reads a root's folders in UTF-8 byte order; readDirectory promises none.
   for (const entry of [...(entries ?? [])].sort(compareUtf8)) {
-    if (!input.followsLinks && (yield* isLink(path.join(input.directory, entry)))) continue;
+    const folder = yield* allowedPath(path.join(directory, entry));
+    if (!folder) continue;
     // A stray file (`.DS_Store`, a README) is no skill folder.
-    const entryInfo = yield* Effect.option(fileSystem.stat(path.join(input.directory, entry)));
+    const entryInfo = yield* Effect.option(fileSystem.stat(folder));
     if (Option.isNone(entryInfo) || entryInfo.value.type !== "Directory") continue;
-    const skillPath = path.join(input.directory, entry, "SKILL.md");
-    if (!input.followsLinks && (yield* isLink(skillPath))) continue;
+    const skillPath = yield* allowedPath(path.join(folder, "SKILL.md"));
+    if (!skillPath) continue;
     const skillInfo = yield* skipUnreadable(skillPath, fileSystem.stat(skillPath));
     if (skillInfo?.type !== "File") continue;
     // fx reads only the metadata prefix, so a long body never hides a skill.
@@ -315,12 +299,8 @@ const discoverSkillsInRoot = Effect.fn("discoverFxSkillsInRoot")(function* (inpu
     const metadata =
       prefix === undefined ? undefined : parseSkillMetadata(decodeSkillFile(prefix), entry);
     if (metadata === undefined) continue;
-    const folder = yield* skipUnreadable(
-      skillPath,
-      fileSystem.realPath(path.join(input.directory, entry)),
-    );
     skills.push({
-      folder: folder ?? path.join(input.directory, entry),
+      folder,
       skill: {
         name: metadata.name,
         path: skillPath,
@@ -343,22 +323,27 @@ export const discoverFxSkills = Effect.fn("discoverFxSkills")(function* (input: 
   readonly cwd: string;
   readonly environment: NodeJS.ProcessEnv;
 }): Effect.fn.Return<ReadonlyArray<ServerProviderSkill>, never, FileSystem.FileSystem | Path.Path> {
-  const configuredFxHome = input.environment.FX_HOME?.trim();
+  // fx reads skills only under a set HOME, and compares HOME and the
+  // workspace by their real paths.
   const configuredHome = input.environment.HOME?.trim();
-  if (!configuredFxHome && !configuredHome) return [];
+  const configuredFxHome = input.environment.FX_HOME?.trim();
+  if (!configuredHome && !configuredFxHome) return [];
   const fileSystem = yield* FileSystem.FileSystem;
   const realPath = (target: string) =>
     fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => target));
-  const stopHome = configuredHome ? yield* realPath(configuredHome) : undefined;
-  const fxHome = configuredFxHome ? yield* realPath(configuredFxHome) : undefined;
-  const cwd = yield* realPath(input.cwd);
+  const home = configuredHome ? yield* realPath(configuredHome) : undefined;
   const path = yield* Path.Path;
+  // Resolve platform aliases in the parent, but reject a symlink at FX_HOME itself.
+  const fxHome = configuredFxHome
+    ? path.join(yield* realPath(path.dirname(configuredFxHome)), path.basename(configuredFxHome))
+    : undefined;
+  const cwd = yield* resolveSkillWorkspace(input.cwd);
   const seenFolders = new Set<string>();
   // `$review` and `$Review` each load the skill whose name matches the typed
   // case, so only an exact repeat of a name is dropped.
   const seenNames = new Set<string>();
   const found: Array<{ readonly skill: ServerProviderSkill; readonly rank: number }> = [];
-  for (const root of skillRoots(path, cwd, stopHome, fxHome)) {
+  for (const root of skillRoots(path, cwd, home, fxHome)) {
     for (const { skill, folder } of yield* discoverSkillsInRoot(root)) {
       if (seenFolders.has(folder)) continue;
       seenFolders.add(folder);
