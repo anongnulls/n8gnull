@@ -2036,3 +2036,40 @@ it.effect(
       assert.equal(yield* service.topologyRevision, 3);
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
+
+it.effect("never creates a planned project root inside pending cleanup, even on replay", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const checkout = path.join(parent, "checkout");
+    yield* fs.makeDirectory(checkout);
+    const pin = yield* pinCheckout(checkout);
+    const reserve = Effect.acquireRelease(
+      Effect.sync(() => reserveCleanup(checkout, pin.identity)),
+      (release) => Effect.sync(release),
+    );
+    const service = yield* ProjectService.make.pipe(Effect.provide(WorkspacePaths.layer));
+    const create = (name: string, root: string) =>
+      service.create({
+        projectId: ProjectId.make(name),
+        title: name,
+        commandId: CommandId.make("create-" + name),
+        workspaceRoot: root,
+        createWorkspaceRootIfMissing: true,
+      });
+    const nested = path.join(checkout, "nested");
+    const fresh = create("fresh", nested);
+    const release = yield* reserve;
+    assert.isTrue(yield* Effect.isFailure(fresh));
+    assert.isFalse(yield* fs.exists(nested));
+    const sibling = path.join(parent, "sibling");
+    assert.equal((yield* create("sibling", sibling)).workspaceRoot, sibling);
+    release();
+    assert.equal((yield* fresh).workspaceRoot, nested);
+    yield* fs.remove(nested, { recursive: true });
+    yield* reserve;
+    assert.equal((yield* fresh).workspaceRoot, nested);
+    assert.isFalse(yield* fs.exists(nested));
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);

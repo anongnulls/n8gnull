@@ -33,6 +33,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import type { ProjectCommandReceiptV2 } from "../orchestration-v2/CommandReceiptStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -49,7 +50,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { cleanupPending, cleanupPendingAtPath } from "./PendingCloneCleanup.ts";
+import { cleanupPending, cleanupPendingAtPath, hasPendingCleanup } from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
@@ -591,14 +592,24 @@ export const make = Effect.gen(function* () {
       );
     if (outcome === null) return false;
     if ("refused" in outcome) return yield* Effect.failCause(outcome.refused);
-    const { receipt } = outcome;
-    if (receipt.projectId !== projectId || receipt.commandType !== initial.type) {
+    yield* validateReceipt(outcome.receipt, projectId, initial.type);
+    return outcome.committed;
+  }, withCommandMetrics);
+
+  const validateReceipt = Effect.fnUntraced(function* (
+    receipt: ProjectCommandReceiptV2,
+    projectId: ProjectId,
+    commandType: ProjectCommand["type"],
+  ) {
+    const dispatchError = (cause: unknown) =>
+      new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
+    if (receipt.projectId !== projectId || receipt.commandType !== commandType) {
       return yield* dispatchError(
-        `Command ${initial.commandId} was already used by ${receipt.commandType} for ${receipt.projectId}.`,
+        `Command ${receipt.commandId} was already used by ${receipt.commandType} for ${receipt.projectId}.`,
       );
     }
     // Retries re-plan against their own effects; the first receipt determines the outcome.
-    if (receipt.status === "accepted") return outcome.committed;
+    if (receipt.status === "accepted") return;
     const rejection = Option.getOrUndefined(decodeProjectCommandRejection(receipt.error));
     switch (rejection?._tag) {
       case "ProjectWorkspaceConflictError":
@@ -616,7 +627,7 @@ export const make = Effect.gen(function* () {
           rejection ?? receipt.error ?? "The command was previously rejected.",
         );
     }
-  }, withCommandMetrics);
+  });
 
   const readCommitted = Effect.fn("ProjectService.readCommitted")(function* (projectId: ProjectId) {
     const row = yield* readRow(projectId, { includeDeleted: true });
@@ -728,6 +739,24 @@ export const make = Effect.gen(function* () {
   const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
     function* (input) {
       yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
+      // A replay can read the prior result without recreating a directory
+      // while cleanup is still running at the original checkout.
+      if (input.createWorkspaceRootIfMissing && hasPendingCleanup()) {
+        const previous = yield* eventSink.readProjectReceipt(input.commandId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({
+                operation: "read-project",
+                projectId: input.projectId,
+                cause,
+              }),
+          ),
+        );
+        if (Option.isSome(previous)) {
+          yield* validateReceipt(previous.value, input.projectId, "project.create");
+          return yield* readCommitted(input.projectId);
+        }
+      }
       const workspaceRoot = yield* normalizeWorkspaceRoot({
         projectId: input.projectId,
         workspaceRoot: input.workspaceRoot,
