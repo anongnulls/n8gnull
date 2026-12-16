@@ -581,7 +581,7 @@ export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 
 export const ProjectWriteFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
-  /** Contents were saved but the parent path could no longer be verified. Do not retry. */
+  /** Contents were saved but the destination could no longer be verified. Do not retry. */
   pathChanged: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;

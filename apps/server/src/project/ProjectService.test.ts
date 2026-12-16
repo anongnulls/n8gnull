@@ -580,6 +580,8 @@ it.layer(layerTest)("ProjectService", (it) => {
         });
 
       assert.equal(yield* finish("nested", "apps/web"), path.join(checkout, "apps/web"));
+      assert.equal(yield* finish("root", "."), checkout);
+      assert.equal(yield* finish("root-slash", "./"), checkout);
       assert.equal(yield* finish("missing", "apps/gone"), checkout);
       yield* fileSystem.writeFileString(path.join(checkout, "README"), "ordinary file");
       assert.equal(yield* finish("file", "README"), checkout);
@@ -1006,7 +1008,12 @@ it.effect("preserves an operational subdirectory open failure without committing
     const service = yield* ProjectService.make;
     const { app, clone, finish } = yield* registeredClone(service);
     const cause = Object.assign(new Error("Too many open files"), { code: "EMFILE" });
-    const open = vi.spyOn(verifiedFiles, "openPinnedDirectory").mockRejectedValueOnce(cause);
+    const original = verifiedFiles.openPinnedDirectory;
+    const open = vi
+      .spyOn(verifiedFiles, "openPinnedDirectory")
+      .mockImplementation((...args) =>
+        args[0] === app ? Promise.reject(cause) : original(...args),
+      );
     const error = yield* Effect.flip(finish).pipe(
       Effect.ensuring(Effect.sync(() => open.mockRestore())),
     );
@@ -1100,6 +1107,118 @@ it.effect("refuses a replayed receipt for a different project update during fina
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect.each(["authorization", "checkout", "subfolder", "relationship", "refresh"] as const)(
+  "can cancel clone finalization while waiting on %s before the protected write",
+  (phase) =>
+    Effect.gen(function* () {
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      const block = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const enrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ProjectEnrichmentService.ProjectEnrichmentService, {
+          ...enrichment,
+          refreshRepositoryIdentity: () =>
+            phase === "refresh" ? Effect.promise(block) : Effect.void,
+        }),
+      );
+      const { app, clone } = yield* registeredClone(service);
+      const open = verifiedFiles.openPinnedDirectory;
+      const matches = verifiedFiles.namedCheckoutMatches;
+      const released: string[] = [];
+      const openSpy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          const directory = args[0];
+          const pin = await open(...args);
+          if (
+            (phase === "checkout" && directory === clone.workspaceRoot) ||
+            (phase === "subfolder" && directory === app)
+          )
+            await block();
+          return {
+            ...pin,
+            close: async () => {
+              await pin.close();
+              released.push(directory);
+              if (released.length === (phase === "checkout" ? 1 : 2)) closed.resolve();
+            },
+          };
+        });
+      const matchSpy = vi
+        .spyOn(verifiedFiles, "namedCheckoutMatches")
+        .mockImplementation(async (...args) => {
+          if (phase === "relationship") await block();
+          return matches(...args);
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          gate.resolve();
+          openSpy.mockRestore();
+          matchSpy.mockRestore();
+        }),
+      );
+      // The tracker masks cancellation after Git succeeds.
+      const running = yield* service
+        .finishClone(clone, phase === "authorization" ? Effect.promise(block) : Effect.void)
+        .pipe(Effect.uninterruptible, Effect.forkChild);
+      yield* Effect.promise(() => entered.promise);
+      const cancellation = yield* Fiber.interrupt(running).pipe(Effect.forkChild);
+      const settled = yield* Fiber.await(cancellation).pipe(
+        Effect.timeoutOption("500 millis"),
+        TestClock.withLive,
+      );
+      const early = released.slice();
+      gate.resolve();
+      yield* Fiber.join(cancellation);
+      assert.isTrue(Option.isSome(settled));
+      if (phase !== "refresh") assert.deepEqual(early, []);
+      if (phase !== "authorization") yield* Effect.promise(() => closed.promise);
+      const expected =
+        phase === "authorization"
+          ? []
+          : phase === "checkout"
+            ? [clone.workspaceRoot]
+            : [clone.workspaceRoot, app];
+      assert.sameMembers(released, expected);
+      assert.equal(
+        Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+        clone.workspaceRoot,
+      );
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("lets a protected clone write settle if cancellation arrives after inspection", () =>
+  Effect.gen(function* () {
+    const service = yield* ProjectService.make;
+    const { app, clone } = yield* registeredClone(service);
+    const entered = yield* Deferred.make<void>();
+    const gate = yield* Deferred.make<void>();
+    let checks = 0;
+    const verify = Effect.gen(function* () {
+      // The second access check belongs to the protected write.
+      if (++checks === 2) {
+        yield* Deferred.succeed(entered, undefined);
+        yield* Deferred.await(gate);
+      }
+    });
+    const running = yield* service
+      .finishClone(clone, verify)
+      .pipe(Effect.uninterruptible, Effect.forkChild);
+    yield* Deferred.await(entered);
+    const cancel = yield* Fiber.interrupt(running).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.succeed(gate, undefined);
+    yield* Fiber.join(cancel);
+    assert.equal(Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot, app);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 const holdPinClose = Effect.fnUntraced(function* (directory: string, skip: number) {
   const entered = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
@@ -1139,7 +1258,7 @@ it.effect("rolls back when the selected folder moves during the final checkout c
     const path = yield* Path.Path;
     const { app, clone, finish } = yield* registeredClone(service);
     const moved = path.join(clone.workspaceRoot, "moved");
-    // Skip the preflight check and pause the checkout check inside the transaction.
+    // Skip the retained pin and pause the checkout check inside the transaction.
     const check = yield* holdPinClose(clone.workspaceRoot, 1);
     const running = yield* finish.pipe(Effect.forkChild);
     yield* check.entered;
@@ -1157,20 +1276,77 @@ it.effect("rolls back when the selected folder moves during the final checkout c
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
-it.effect("publishes the accepted root without waiting on a stalled subdirectory pin release", () =>
+it.effect("rolls back when the same selected folder returns under a replacement checkout", () =>
   Effect.gen(function* () {
+    // The Windows pins prevent renames of the entire directory chain.
+    if (yield* HostProcess.isWindows) return;
     const service = yield* ProjectService.make;
-    const { app, finish } = yield* registeredClone(service);
-    const pin = yield* holdPinClose(app, 0);
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { app, clone, finish } = yield* registeredClone(service);
+    const checkout = clone.workspaceRoot;
+    const holding = yield* fs.makeTempDirectoryScoped({ prefix: "clone-relocated-" });
+    const moved = path.join(holding, "checkout");
+    const movedApp = path.join(moved, "app");
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const matches = verifiedFiles.namedDirectoryMatches;
+    let checks = 0;
+    const spy = vi
+      .spyOn(verifiedFiles, "namedDirectoryMatches")
+      .mockImplementation(async (...args) => {
+        const result = await matches(...args);
+        // Pause after the original checkout passed the transaction's name check.
+        if (args[0] === checkout && ++checks === 2) {
+          entered.resolve();
+          await gate.promise;
+        }
+        return result;
+      });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        gate.resolve();
+        spy.mockRestore();
+      }),
+    );
+
     const running = yield* finish.pipe(Effect.forkChild);
-    yield* pin.entered;
-    yield* Effect.yieldNow;
-    const settled = running.pollUnsafe();
-    pin.release();
-    yield* pin.closed;
-    assert.equal(yield* Fiber.join(running), app);
-    assert.isDefined(settled);
+    yield* Effect.promise(() => entered.promise);
+    yield* Effect.gen(function* () {
+      yield* fs.rename(checkout, moved);
+      yield* fs.makeDirectory(checkout);
+      yield* fs.rename(movedApp, app);
+    }).pipe(Effect.ensuring(Effect.sync(() => gate.resolve())));
+    assert.isTrue(yield* Effect.isFailure(Fiber.join(running)));
+    assert.equal(
+      Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+      checkout,
+    );
+
+    // Restore the original relationship. A rollback must also free the command receipt.
+    yield* fs.rename(app, movedApp);
+    yield* fs.remove(checkout);
+    yield* fs.rename(moved, checkout);
+    assert.equal(yield* finish, app);
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect.each(["checkout", "subdirectory"])(
+  "publishes the accepted root without waiting on a stalled %s pin release",
+  (target) =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.make;
+      const { app, clone, finish } = yield* registeredClone(service);
+      const pin = yield* holdPinClose(target === "checkout" ? clone.workspaceRoot : app, 0);
+      const running = yield* finish.pipe(Effect.forkChild);
+      yield* pin.entered;
+      yield* Effect.yieldNow;
+      const settled = running.pollUnsafe();
+      pin.release();
+      yield* pin.closed;
+      assert.equal(yield* Fiber.join(running), app);
+      assert.isDefined(settled);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
 it.effect.each(["checkout", "subdirectory"])(

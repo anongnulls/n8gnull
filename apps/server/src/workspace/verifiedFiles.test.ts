@@ -3,9 +3,36 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 import { openPinnedDirectory } from "./verifiedFiles.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => ({
+  ...(await importOriginal<typeof NodeFSP>()),
+}));
+
+it("stops a cancelled walk before creating the next missing component", async () => {
+  const parent = await NodeFSP.realpath(
+    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "clone-walk-")),
+  );
+  const first = NodePath.join(parent, "first");
+  const target = NodePath.join(first, "second", "checkout");
+  const cancellation = new AbortController();
+  const resolveName = NodeFSP.realpath;
+  const spy = vi.spyOn(NodeFSP, "realpath").mockImplementation(async (name) => {
+    const actual = await resolveName(name);
+    if (actual === first) cancellation.abort();
+    return actual;
+  });
+  try {
+    await expect(openPinnedDirectory(target, true, cancellation.signal)).rejects.toThrow();
+    expect(cancellation.signal.aborted).toBe(true);
+    expect(await NodeFSP.readdir(first)).toEqual([]);
+  } finally {
+    spy.mockRestore();
+    await NodeFSP.rm(parent, { force: true, recursive: true });
+  }
+});
 
 it("keeps a clone directory's identity through writes and distinguishes a replacement", async () => {
   const root = await NodeFSP.realpath(

@@ -21,12 +21,14 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import { withCommandMetrics } from "../observability/Metrics.ts";
@@ -51,6 +53,7 @@ import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
 import {
   isMissingOrDisallowedDirectory,
+  namedCheckoutMatches,
   namedDirectoryMatches,
   openPinnedDirectory,
 } from "../workspace/verifiedFiles.ts";
@@ -894,55 +897,75 @@ export const make = Effect.gen(function* () {
         try: () => openPinnedDirectory(directory),
         catch: inspectionError(directory),
       });
-    const verifyName = (directory: string, identity: string) =>
-      Effect.tryPromise({
-        try: () => namedDirectoryMatches(directory, identity),
-        catch: inspectionError(directory),
-      }).pipe(Effect.flatMap((matches) => (matches ? Effect.void : Effect.fail(changed()))));
+    const retain = (directory: string) =>
+      Effect.acquireRelease(open(directory), (handle) => Effect.promise(() => handle.close()));
+    const verify = (directory: string, matches: () => Promise<boolean>) =>
+      Effect.tryPromise({ try: matches, catch: inspectionError(directory) }).pipe(
+        Effect.flatMap((same) => (same ? Effect.void : Effect.fail(changed()))),
+      );
 
-    // A requested folder can be a symlink in the checkout. Only select a
-    // real directory below the repository, excluding Git's own metadata.
-    yield* verifyDestination;
-    const nested =
-      subdirectory !== null &&
-      !path.isAbsolute(subdirectory) &&
-      !subdirectory.split(/[\\/]/u).some((part) => /^(?:\.\.|\.git|git~\d+)$/iu.test(part))
-        ? path.join(checkout, subdirectory)
-        : null;
-    const selected =
-      nested !== null && isWithinRoot(path, nested, checkout)
-        ? yield* Effect.acquireRelease(
-            open(nested),
-            // Hold the pin through commit. A slow close must not delay the
-            // completed result or change an already committed outcome.
-            (handle) =>
-              Effect.promise(() => handle.close()).pipe(
-                Effect.forkDetach({ startImmediately: true }),
-                Effect.asVoid,
+    yield* Effect.interruptible(verifyDestination);
+    const inspect = Effect.gen(function* () {
+      const original = yield* retain(checkout);
+      if (original.identity !== destinationIdentity) return yield* changed();
+      // A requested folder can be a symlink in the checkout. Only select a
+      // real directory below the repository, excluding Git's own metadata.
+      const nested =
+        subdirectory !== null &&
+        !path.isAbsolute(subdirectory) &&
+        !subdirectory.split(/[\\/]/u).some((part) => /^(?:\.\.|\.git|git~\d+)$/iu.test(part))
+          ? path.resolve(checkout, subdirectory)
+          : null;
+      const selected =
+        nested !== null && nested !== checkout && isWithinRoot(path, nested, checkout)
+          ? yield* retain(nested).pipe(
+              Effect.map((handle) => ({ workspaceRoot: nested, identity: handle.identity })),
+              Effect.catchIf(
+                (error) => isMissingOrDisallowedDirectory(error.cause),
+                () => Effect.succeed(null),
               ),
-          ).pipe(
-            Effect.map((handle) => ({ workspaceRoot: nested, identity: handle.identity })),
-            Effect.catchIf(
-              (error) => isMissingOrDisallowedDirectory(error.cause),
-              () => Effect.succeed(null),
-            ),
-          )
-        : null;
-    const workspaceRoot = selected?.workspaceRoot ?? checkout;
-    // The tracker holds the original checkout pin and this scope holds the
-    // selected folder. Finish the temporary checkout traversal and close
-    // before comparing their names, with the selected folder checked last.
-    const verifyWorkspaceRoot = Effect.gen(function* () {
-      yield* Effect.acquireUseRelease(
+            )
+          : null;
+      const workspaceRoot = selected?.workspaceRoot ?? checkout;
+      const verifyNames = Effect.gen(function* () {
+        yield* verify(checkout, () => namedDirectoryMatches(checkout, destinationIdentity));
+        // Matching both inodes independently can accept a child that moved
+        // back to its old pathname under a replacement checkout.
+        if (selected) {
+          yield* verify(workspaceRoot, () =>
+            namedCheckoutMatches(original, checkout, workspaceRoot, selected.identity),
+          );
+        }
+      });
+      // Finish the transaction's temporary checkout traversal and close
+      // before comparing the public names against the retained pins.
+      const verifyWorkspaceRoot = Effect.acquireUseRelease(
         open(checkout),
         (pin) => (pin.identity === destinationIdentity ? Effect.void : Effect.fail(changed())),
         (pin) => Effect.promise(() => pin.close()),
-      );
-      yield* verifyName(checkout, destinationIdentity);
-      if (selected) yield* verifyName(workspaceRoot, selected.identity);
+      ).pipe(Effect.andThen(verifyNames));
+      // A pending filesystem promise may still be using the checkout
+      // descriptor after the caller stops waiting.
+      yield* Effect.uninterruptible(verifyNames);
+      return { workspaceRoot, verifyWorkspaceRoot };
     });
-    yield* verifyWorkspaceRoot;
-    yield* projectEnrichment.refreshRepositoryIdentity(workspaceRoot);
+    // The tracker masks cancellation after Git succeeds. Let it stop waiting
+    // on inspection, but keep both pins alive until the last read finishes.
+    // Only the waiting caller may enter the protected write transaction.
+    const pins = yield* Scope.make("parallel");
+    const worker = yield* Effect.acquireRelease(
+      inspect.pipe(Scope.provide(pins), Effect.forkDetach({ uninterruptible: false })),
+      (inspection, exit) =>
+        Fiber.interrupt(inspection).pipe(
+          Effect.andThen(Scope.close(pins, exit)),
+          Effect.forkDetach({ startImmediately: true, uninterruptible: true }),
+          Effect.asVoid,
+        ),
+    );
+    const { workspaceRoot, verifyWorkspaceRoot } = yield* Fiber.join(worker).pipe(
+      Effect.tap(({ workspaceRoot }) => projectEnrichment.refreshRepositoryIdentity(workspaceRoot)),
+      Effect.interruptible,
+    );
     // A response read can fail after commit. The clone worker needs only
     // the root it verified and committed, never a rehydrated project.
     const committedRoot = yield* commitUpdate(

@@ -476,14 +476,16 @@ export const make = Effect.gen(function* () {
   ) {
     // Register ownership of the open before waiting for it. If Cancel wins,
     // a finalizer reaps the late result; only the waiting caller can run Git.
+    // Bind creation to the caller's scope. After cancellation the opener
+    // may only reap an in-flight handle.
+    const creation =
+      operation === "cloneRepository" && expected === undefined
+        ? yield* Effect.abortSignal
+        : undefined;
     const opening = yield* Effect.acquireRelease(
       Effect.forkDetach(
         Effect.tryPromise({
-          try: () =>
-            openPinnedDirectory(
-              destination,
-              operation === "cloneRepository" && expected === undefined,
-            ),
+          try: () => openPinnedDirectory(destination, creation !== undefined, creation),
           catch: inspectionError(operation),
         }),
       ),

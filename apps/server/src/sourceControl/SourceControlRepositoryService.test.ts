@@ -697,6 +697,65 @@ it.effect.each(["empty", "arrival", "timeout", "cancel"] as const)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each(["leaf", "parents"] as const)(
+  "does not create missing %s when preparation resumes after the deadline",
+  (missing) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "prepare-cancel-" }),
+      );
+      const destinationPath = path.join(
+        parent,
+        missing === "leaf" ? "checkout" : "one/two/checkout",
+      );
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const finished = Promise.withResolvers<void>();
+      const open = verifiedFiles.openPinnedDirectory;
+      const spy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          if (args[0] !== destinationPath) return open(...args);
+          entered.resolve();
+          await gate.promise;
+          try {
+            return await open(...args);
+          } finally {
+            finished.resolve();
+          }
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          gate.resolve();
+          spy.mockRestore();
+        }),
+      );
+      let launched = false;
+      const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+        execute: () =>
+          Effect.sync(() => {
+            launched = true;
+            return processOutput();
+          }),
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        const attempt = yield* service
+          .cloneRepository({ destinationPath, remoteUrl: CLONE_URLS.url }, { timeoutMs: 1000 })
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.promise(() => entered.promise);
+        yield* TestClock.adjust("1 second");
+        assert.include((yield* Fiber.join(attempt)).detail, "timed out");
+        gate.resolve();
+        yield* Effect.promise(() => finished.promise);
+        assert.isFalse(launched);
+        assert.deepEqual(yield* fs.readDirectory(parent), []);
+      }).pipe(Effect.provide(layer({ git })));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   "preparation open",
   "preparation close",

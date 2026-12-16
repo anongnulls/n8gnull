@@ -310,6 +310,45 @@ describe("ProjectCloneTracker", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
+  it.effect.each(["before", "after"] as const)(
+    "cancels a stalled pathname verification %s the project hook and keeps the checkout",
+    (phase) => {
+      const entered = Deferred.makeUnsafe<void>();
+      const release = Deferred.makeUnsafe<void>();
+      let checks = 0;
+      const harness = makeHarness({
+        verify: () =>
+          Effect.suspend(() => {
+            if (++checks !== (phase === "before" ? 1 : 2)) return Effect.void;
+            return Deferred.succeed(entered, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+            );
+          }),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Deferred.await(entered);
+        const cancel = yield* tracker.cancel(projectId).pipe(Effect.forkChild);
+        const settled = yield* Fiber.await(cancel).pipe(
+          Effect.timeoutOption("1 second"),
+          TestClock.withLive,
+        );
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(cancel)).toBe(true);
+        expect(settled._tag).toBe("Some");
+        expect(yield* tracker.get(projectId)).toMatchObject({
+          phase: "cancelled",
+          retryBlocked: "checkout-complete",
+        });
+        expect(harness.cloned).toEqual(phase === "before" ? [] : [projectId]);
+        expect(yield* Effect.isFailure(tracker.retry(projectId))).toBe(true);
+        yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
+        expect(harness.discarded).toEqual([]);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
   it.effect("reports done only after the project settles, and a late cancel keeps it", () => {
     const settling = Deferred.makeUnsafe<void>();
     const settled = Deferred.makeUnsafe<void>();

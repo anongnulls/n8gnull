@@ -627,7 +627,11 @@ export const make = Effect.gen(function* () {
         resolvedPath: realTargetPath,
       });
     }
-    return { relativePath: target.relativePath, realTargetPath };
+    return {
+      relativePath: target.relativePath,
+      realTargetPath,
+      requestedPath: target.absolutePath,
+    };
   });
 
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
@@ -635,8 +639,8 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
-    const { replacesFile, pathChanged } = yield* Effect.tryPromise({
-      try: () => writeVerifiedText(realTargetPath, input.contents),
+    const { replacesFile, pathChanged, checkDestination } = yield* Effect.tryPromise({
+      try: () => writeVerifiedText(realTargetPath, input.contents, target.requestedPath),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
           workspaceRoot: input.cwd,
@@ -653,6 +657,11 @@ export const make = Effect.gen(function* () {
     if (pathChanged) return { relativePath: target.relativePath, pathChanged: true as const };
     if (!replacesFile) {
       yield* workspaceEntries.refresh(input.cwd);
+      // The index refresh can outlast the write itself. Verify the name again
+      // before confirming this new file to the caller.
+      if (!(yield* Effect.promise(checkDestination))) {
+        return { relativePath: target.relativePath, pathChanged: true as const };
+      }
     }
     return { relativePath: target.relativePath };
   });

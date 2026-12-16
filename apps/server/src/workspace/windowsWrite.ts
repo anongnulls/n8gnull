@@ -113,6 +113,7 @@ function pin(directory: string, kernel: KernelFunctions, handles: bigint[]) {
 async function openWindowsDirectory(
   target: string,
   { create, parentOnly }: { create: boolean; parentOnly: boolean },
+  signal?: AbortSignal,
 ) {
   const root = NodePath.win32.parse(target).root;
   const components = target.slice(root.length).split("\\");
@@ -145,6 +146,7 @@ async function openWindowsDirectory(
         await NodeFSP.lstat(directory);
       } catch (error) {
         if (!create || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        signal?.throwIfAborted();
         await NodeFSP.mkdir(directory).catch((cause: NodeJS.ErrnoException) => {
           if (cause.code !== "EEXIST") throw cause;
         });
@@ -159,11 +161,19 @@ async function openWindowsDirectory(
   }
 }
 
-export async function openPinnedWindowsDirectory(target: string, create: boolean) {
-  const { directory, leaf, functions, close } = await openWindowsDirectory(target, {
-    create,
-    parentOnly: false,
-  });
+export async function openPinnedWindowsDirectory(
+  target: string,
+  create: boolean,
+  signal?: AbortSignal,
+) {
+  const { directory, leaf, functions, close } = await openWindowsDirectory(
+    target,
+    {
+      create,
+      parentOnly: false,
+    },
+    signal,
+  );
   try {
     // FILE_ID_INFO holds the volume serial number and the full 128-bit file
     // ID. Keep the handle open across comparisons to prevent file ID reuse.

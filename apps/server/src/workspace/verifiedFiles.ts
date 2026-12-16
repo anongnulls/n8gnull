@@ -67,6 +67,7 @@ function makeDarwinDirectory(parent: NodeFSP.FileHandle, name: string) {
 export async function openVerifiedDirectory(
   canonicalPath: string,
   create = false,
+  signal?: AbortSignal,
 ): Promise<NodeFSP.FileHandle> {
   checkCanonical(canonicalPath);
   if (platform !== "linux" && platform !== "darwin") {
@@ -85,6 +86,7 @@ export async function openVerifiedDirectory(
         async (error: NodeJS.ErrnoException) => {
           if (!create || error.code !== "ENOENT") throw error;
           await verifyName(current, parent);
+          signal?.throwIfAborted();
           if (platform === "darwin") {
             makeDarwinDirectory(parent, component);
           } else {
@@ -147,19 +149,78 @@ export async function namedDirectoryMatches(canonicalPath: string, identity: str
   return stat.isDirectory() && `${stat.dev}:${stat.ino}` === identity;
 }
 
+// Darwin cannot traverse /dev/fd/N. Resolve the entire relative path
+// without following aliases, starting from the original directory handle.
+function matchesDarwinChild(parent: NodeFSP.FileHandle, relative: string, identity: string) {
+  const ffi = process.getBuiltinModule("node:ffi") as {
+    dlopen: (
+      lib: string,
+      signatures: object,
+    ) => {
+      functions: {
+        openat: (fd: number, name: string, flags: number) => number;
+        close: (fd: number) => number;
+      };
+      lib: { close: () => void };
+    };
+  };
+  const binding = ffi.dlopen("/usr/lib/libSystem.B.dylib", {
+    openat: { arguments: ["int32", "string", "int32"], return: "int32" },
+    close: { arguments: ["int32"], return: "int32" },
+  });
+  try {
+    const fd = binding.functions.openat(parent.fd, relative, directoryFlags);
+    if (fd < 0) return false;
+    try {
+      const stat = NodeFS.fstatSync(fd, { bigint: true });
+      return stat.isDirectory() && `${stat.dev}:${stat.ino}` === identity;
+    } finally {
+      binding.functions.close(fd);
+    }
+  } finally {
+    binding.lib.close();
+  }
+}
+
+/** A child may retain its identity even when moved under a new checkout.
+ * The caller pins both folders through validation and the project commit. */
+export async function namedCheckoutMatches(
+  checkout: Awaited<ReturnType<typeof openPinnedDirectory>>,
+  checkoutPath: string,
+  selectedPath: string,
+  selectedIdentity: string,
+) {
+  checkCanonical(checkoutPath);
+  checkCanonical(selectedPath);
+  const relative = NodePath.relative(checkoutPath, selectedPath);
+  if (!relative || NodePath.isAbsolute(relative) || relative.split(NodePath.sep).includes(".."))
+    return false;
+  // Windows locks the full chain of both names. POSIX requires an explicit
+  // lookup relative to the retained checkout, not just two pathname stats.
+  if ("matchesChild" in checkout && !(await checkout.matchesChild(relative, selectedIdentity)))
+    return false;
+  if (!(await namedDirectoryMatches(checkoutPath, checkout.identity))) return false;
+  if (!(await namedDirectoryMatches(selectedPath, selectedIdentity))) return false;
+  return !("matchesChild" in checkout) || checkout.matchesChild(relative, selectedIdentity);
+}
+
 /** Retain this pin until the last identity comparison. An open directory
  * prevents inode reuse even when libuv substitutes ctime for birthtime. */
-export async function openPinnedDirectory(canonicalPath: string, create = false) {
+export async function openPinnedDirectory(
+  canonicalPath: string,
+  create = false,
+  signal?: AbortSignal,
+) {
   checkCanonical(canonicalPath);
   if (platform === "win32") {
-    const pin = await openPinnedWindowsDirectory(canonicalPath, create);
+    const pin = await openPinnedWindowsDirectory(canonicalPath, create, signal);
     // The Windows pin prevents renames of the entire directory chain.
     return {
       ...pin,
       revision: async () => directoryRevision(await NodeFSP.stat(pin.directory, { bigint: true })),
     };
   }
-  const handle = await openVerifiedDirectory(canonicalPath, create);
+  const handle = await openVerifiedDirectory(canonicalPath, create, signal);
   try {
     const { dev, ino } = await handle.stat({ bigint: true });
     const identity = `${dev}:${ino}`;
@@ -169,6 +230,14 @@ export async function openPinnedDirectory(canonicalPath: string, create = false)
       directory: platform === "linux" ? `/proc/${process.pid}/fd/${handle.fd}` : canonicalPath,
       identity,
       cwdIdentity: identity,
+      matchesChild: async (relative: string, childIdentity: string) => {
+        if (platform === "darwin") return matchesDarwinChild(handle, relative, childIdentity);
+        const child = NodePath.join(`/proc/self/fd/${handle.fd}`, relative);
+        if ((await NodeFSP.realpath(child)) !== NodePath.join(canonicalPath, relative))
+          return false;
+        const stat = await NodeFSP.lstat(child, { bigint: true });
+        return stat.isDirectory() && `${stat.dev}:${stat.ino}` === childIdentity;
+      },
       revision: async () => directoryRevision(await handle.stat({ bigint: true })),
       close: () => handle.close(),
     };
@@ -233,9 +302,14 @@ export async function openVerifiedFile(canonicalPath: string): Promise<NodeFSP.F
 }
 
 /** Keep the parent pinned through creation and verify an existing inode before modifying it. */
-export async function writeVerifiedText(canonicalPath: string, text: string) {
+export async function writeVerifiedText(
+  canonicalPath: string,
+  text: string,
+  requestedPath = canonicalPath,
+) {
   checkCanonical(canonicalPath);
   const write = async (directory: string) => {
+    const parent = await NodeFSP.stat(directory, { bigint: true });
     const target = NodePath.join(directory, NodePath.basename(canonicalPath));
     const before = await NodeFSP.lstat(target, { bigint: true }).catch(
       (cause: NodeJS.ErrnoException) => {
@@ -268,16 +342,40 @@ export async function writeVerifiedText(canonicalPath: string, text: string) {
       }
       await handle.truncate(0);
       await handle.writeFile(contents);
-      return { replacesFile: before !== null, pathChanged: false };
+      const saved = await handle.stat({ bigint: true }).catch(() => null);
+      return { replacesFile: before !== null, pathChanged: false, parent, saved };
     } finally {
       await handle.close();
     }
   };
-  if (platform === "win32") return withWindowsWriteParent(canonicalPath, write);
-  // A failed post-write check cannot undo a completed save. Signal the
-  // change to the caller so it doesn't retry against the old name.
-  return withVerifiedDirectory(NodePath.dirname(canonicalPath), write, true, (result) => ({
-    ...result,
-    pathChanged: true,
-  }));
+  const directory = NodePath.dirname(canonicalPath);
+  const { replacesFile, pathChanged, parent, saved } =
+    platform === "win32"
+      ? await withWindowsWriteParent(canonicalPath, write)
+      : await withVerifiedDirectory(directory, write, true, (result) => ({
+          ...result,
+          pathChanged: true,
+        }));
+
+  // A pin keeps the write on the authorized object, but the public name can
+  // move even during close. Check both identities after releasing the handles.
+  // Any failed check here must preserve the completed write and pause retries.
+  const stillNamed = async () => {
+    if (!saved || (await NodeFSP.realpath(requestedPath)) !== canonicalPath) return false;
+    if (!sameObject(parent, await NodeFSP.lstat(directory, { bigint: true }))) return false;
+    const current = await NodeFSP.lstat(canonicalPath, { bigint: true });
+    return (
+      current.isFile() &&
+      current.nlink === 1n &&
+      sameObject(saved, current) &&
+      // POSIX may reuse an unlinked inode as soon as the handle closes.
+      (platform === "win32" || saved.ctimeNs === current.ctimeNs)
+    );
+  };
+  const checkDestination = () => stillNamed().catch(() => false);
+  return {
+    replacesFile,
+    pathChanged: pathChanged || !(await checkDestination()),
+    checkDestination,
+  };
 }

@@ -318,9 +318,8 @@ export const make = Effect.gen(function* () {
 
   /**
    * `onExit` records outcomes even on interruption; `matchCause` would be skipped.
-   * After git succeeds the rest is uninterruptible: the post-clone hook settles the
-   * project's folder before "done" is published, and a late Cancel waits, sees
-   * "done" and keeps the checkout.
+   * After Git succeeds, cancellation may stop read-only checks but never
+   * discard the completed checkout. The project commit stays protected.
    */
   const runClone = (projectId: ProjectId, tracked: TrackedClone) => {
     // The service can fail or be interrupted between Git's success and its
@@ -358,7 +357,7 @@ export const make = Effect.gen(function* () {
                 Effect.succeed([destinationPath]),
               ),
             );
-          return verify.pipe(
+          return restore(verify).pipe(
             Effect.andThen(() =>
               tracked.hooks.onCloned({
                 projectId,
@@ -368,12 +367,18 @@ export const make = Effect.gen(function* () {
                 destinationIdentity,
               }),
             ),
-            Effect.andThen(verify),
-            Effect.matchCauseEffect({
-              onFailure: (cause) =>
-                finish(projectId, "failed", describeCloneFailure(cause), "complete"),
-              onSuccess: () => finish(projectId, "done", null),
-            }),
+            // A late Cancel may already be pending when the protected commit
+            // settles. Preserve an immediate verification result, but never
+            // wait uninterruptibly for an outstanding filesystem read.
+            Effect.andThen(() => Effect.forkChild(verify, { startImmediately: true })),
+            Effect.flatMap((check) => check.pollUnsafe() ?? restore(Fiber.join(check))),
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit)
+                ? finish(projectId, "done", null)
+                : Cause.hasInterruptsOnly(exit.cause)
+                  ? finish(projectId, "cancelled", null, "complete")
+                  : finish(projectId, "failed", describeCloneFailure(exit.cause), "complete"),
+            ),
           );
         }),
       ),
