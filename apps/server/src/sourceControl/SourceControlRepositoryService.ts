@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -522,6 +523,19 @@ export const make = Effect.gen(function* () {
     return entries.length === 0 && before === after;
   }, Effect.scoped);
 
+  // The inspection owns its two pins. A slow open, pending stat or close
+  // can outlive cancellation, but only the caller can grant a retry. Interrupt
+  // the worker without joining its finalizers so late pins close in its scope.
+  const inspectForRetry = (destination: string, identity: string) =>
+    Effect.acquireUseRelease(
+      Effect.forkDetach(isVerifiedEmpty(destination, "cloneRepository", identity)),
+      Fiber.join,
+      (inspection, exit) =>
+        Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)
+          ? Effect.sync(() => inspection.interruptUnsafe())
+          : Effect.void,
+    );
+
   const verifyCloneDestination = Effect.fn("SourceControlRepositoryService.verifyCloneDestination")(
     function* (destinationPath: string, destinationIdentity: string) {
       const normalized = yield* normalizeDestinationPath(destinationPath);
@@ -643,7 +657,8 @@ export const make = Effect.gen(function* () {
         detail: "Unsupported repository URL.",
       });
     }
-    let launch: "unknown" | "not-started" | "verified-empty" | "exited" = "unknown";
+    const checkedCwd = platform === "darwin" || platform === "linux";
+    let launch: "unknown" | "not-started" | "verified-empty" | "refused" | "exited" = "unknown";
     const unconfirmed = options?.onCheckoutUnconfirmed ?? Effect.void;
     const complete = options?.onCheckoutComplete ?? Effect.void;
     const clone = withDestination(
@@ -655,7 +670,7 @@ export const make = Effect.gen(function* () {
           .execute({
             operation: "SourceControlRepositoryService.cloneRepository",
             cwd,
-            ...(platform === "darwin" || platform === "linux" ? { cwdIdentity } : {}),
+            ...(checkedCwd ? { cwdIdentity } : {}),
             args: ["clone", "--progress", "--", normalizedCloneUrl, "."],
             // The deadline is applied below so a timeout is reported as one, not as git's last line.
             timeoutMs: null,
@@ -670,23 +685,30 @@ export const make = Effect.gen(function* () {
             }),
             onProcessExit: (code) =>
               Effect.suspend(() => {
-                launch = "exited";
+                // The wrapper and Git share an exit channel. Code 125 cannot
+                // prove that Git started or created any files here.
+                launch = checkedCwd && code === CHECKED_CWD_REFUSED ? "refused" : "exited";
                 return code === 0 ? complete : Effect.void;
               }),
           })
           .pipe(
             Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
-            Effect.mapError(
-              (cause) =>
-                new SourceControlRepositoryError({
-                  operation: "cloneRepository",
-                  provider,
-                  detail:
-                    stderrTail.length > 0
-                      ? stderrTail.join(" ")
-                      : "The repository could not be cloned.",
-                  cause,
-                }),
+            Effect.mapError((cause) =>
+              launch === "refused" || (checkedCwd && cause.exitCode === CHECKED_CWD_REFUSED)
+                ? new CloneDestinationUnconfirmed({
+                    operation: "cloneRepository",
+                    provider,
+                    detail: "The clone working directory could not be verified.",
+                  })
+                : new SourceControlRepositoryError({
+                    operation: "cloneRepository",
+                    provider,
+                    detail:
+                      stderrTail.length > 0
+                        ? stderrTail.join(" ")
+                        : "The repository could not be cloned.",
+                    cause,
+                  }),
             ),
           ),
     ).pipe(
@@ -699,7 +721,7 @@ export const make = Effect.gen(function* () {
           !(options?.onCheckoutNotStarted || options?.onCheckoutUnconfirmed)
         )
           return Effect.void;
-        return isVerifiedEmpty(destinationPath, "cloneRepository", destinationIdentity).pipe(
+        return inspectForRetry(destinationPath, destinationIdentity).pipe(
           Effect.match({
             onFailure: () => undefined,
             onSuccess: (empty) => {
@@ -712,6 +734,7 @@ export const make = Effect.gen(function* () {
       // uncertain outcomes blocked, including failure to acquire the pin.
       Effect.onExit((exit) => {
         if (launch === "exited") return Effect.void;
+        if (launch === "refused") return unconfirmed;
         if (Exit.isSuccess(exit)) return complete;
         return launch === "verified-empty" && !Cause.hasInterrupts(exit.cause)
           ? (options?.onCheckoutNotStarted ?? Effect.void)
