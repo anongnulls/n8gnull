@@ -52,7 +52,7 @@ it.effect("passes each HTTP session's cleanup grant to project deletion", () =>
         Layer.provide(ProjectHttp.layer),
         Layer.provide(
           Layer.mock(ProjectService.ProjectService)({
-            delete: () => Effect.succeed(project),
+            deleteWithStatus: () => Effect.succeed({ project, committed: true }),
           }),
         ),
         Layer.provide(
@@ -70,7 +70,7 @@ it.effect("passes each HTTP session's cleanup grant to project deletion", () =>
             discardAfter: (_, deletion) =>
               Effect.gen(function* () {
                 grants.push(yield* Effect.flatten(CloneFilesystemAccess));
-                return yield* deletion;
+                return (yield* deletion).project;
               }),
           }),
         ),

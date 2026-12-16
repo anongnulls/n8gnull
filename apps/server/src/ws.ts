@@ -293,7 +293,7 @@ import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
-import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
+import { mutateProjectWithClone, registerCloneProject } from "./project/ProjectMutation.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
@@ -3867,27 +3867,7 @@ export const layerWsRpc = (
         [WS_METHODS.projectCloneStart]: (input) =>
           projectCloneTracker
             .start(input, {
-              createProject: (project) =>
-                projectService
-                  .create({
-                    commandId: CommandId.make(`project-clone-create:${project.projectId}`),
-                    projectId: project.projectId,
-                    title: project.title,
-                    workspaceRoot: project.workspaceRoot,
-                    // Preparation has already created and checked the target directory.
-                    createWorkspaceRootIfMissing: false,
-                  })
-                  .pipe(
-                    Effect.asVoid,
-                    Effect.mapError((cause) =>
-                      cause._tag === "ProjectConflictError"
-                        ? cause
-                        : new OrchestrationDispatchCommandError({
-                            message: "Failed to create clone project.",
-                            cause,
-                          }),
-                    ),
-                  ),
+              createProject: (project) => registerCloneProject(projectService, project),
               onCloned: (clone) =>
                 projectService.finishClone(clone).pipe(
                   Effect.flatMap((project) => refreshGitStatus(project.workspaceRoot)),

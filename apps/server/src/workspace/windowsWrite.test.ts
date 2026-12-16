@@ -1,7 +1,11 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
-import { assertWindowsWriteSupport, withWindowsWriteParent } from "./windowsWrite.ts";
+import {
+  assertWindowsWriteSupport,
+  openPinnedWindowsDirectory,
+  withWindowsWriteParent,
+} from "./windowsWrite.ts";
 
 const fs = vi.hoisted(() => ({ lstat: vi.fn(), mkdir: vi.fn(), realpath: vi.fn() }));
 vi.mock("node:fs/promises", async (original) => ({
@@ -22,8 +26,13 @@ function simulateWindows(reparse?: string) {
       handles.set(handle, name.toString("utf16le").slice(4, -1));
       return handle;
     }),
-    GetFileInformationByHandleEx: vi.fn((handle: bigint, _type: number, output: Buffer) => {
-      output.writeUInt32LE(handles.get(handle) === reparse ? 0x410 : 0x10);
+    GetFileInformationByHandleEx: vi.fn((handle: bigint, type: number, output: Buffer) => {
+      if (type === 18) {
+        output.writeBigUInt64LE(123n);
+        output.writeBigUInt64LE(456n, 16);
+      } else {
+        output.writeUInt32LE(handles.get(handle) === reparse ? 0x410 : 0x10);
+      }
       return 1;
     }),
     CloseHandle: vi.fn((handle: bigint) => Number(handles.delete(handle))),
@@ -111,3 +120,58 @@ it.each(["C:\\work\\file:stream", "C:\\work\\NUL", "C:\\docs.\\file", "\\\\share
     expect(fs.lstat).not.toHaveBeenCalled();
   },
 );
+
+it("pins the Windows clone directory and uses the full volume and file ID", async () => {
+  const { functions, handles, close } = simulateWindows();
+  fs.lstat
+    .mockResolvedValueOnce({})
+    .mockRejectedValueOnce(Object.assign(new Error("Missing"), { code: "ENOENT" }));
+  const target = "C:\\work\\checkout";
+  const pin = await openPinnedWindowsDirectory(target, true);
+  try {
+    expect(pin.directory).toBe(target);
+    expect(fs.mkdir).toHaveBeenCalledWith(target);
+    expect([...handles.values()]).toEqual(["C:\\", "C:\\work", target]);
+    expect(functions.GetFileInformationByHandleEx).toHaveBeenLastCalledWith(
+      3n,
+      18,
+      expect.any(Buffer),
+      24,
+    );
+    const id = Buffer.from(pin.identity, "hex");
+    expect(id.readBigUInt64LE()).toBe(123n);
+    expect(id.readBigUInt64LE(16)).toBe(456n);
+  } finally {
+    await pin.close();
+  }
+  expect(handles.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("never creates a missing directory on a Windows clone recheck", async () => {
+  const { handles, close } = simulateWindows();
+  fs.lstat.mockRejectedValueOnce(Object.assign(new Error("Missing"), { code: "ENOENT" }));
+  await expect(openPinnedWindowsDirectory("C:\\work", false)).rejects.toThrow("Missing");
+  expect(fs.mkdir).not.toHaveBeenCalled();
+  expect(handles.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("refuses a reparse point at the Windows clone destination itself", async () => {
+  const target = "C:\\work\\checkout";
+  const { handles, close } = simulateWindows(target);
+  await expect(openPinnedWindowsDirectory(target, false)).rejects.toThrow("ordinary");
+  expect(handles.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("closes every handle if Windows cannot report a file ID", async () => {
+  const { functions, handles, close } = simulateWindows();
+  const native = functions.GetFileInformationByHandleEx.getMockImplementation()!;
+  functions.GetFileInformationByHandleEx.mockImplementation((h, type, output) =>
+    type === 18 ? 0 : native(h, type, output),
+  );
+  await expect(openPinnedWindowsDirectory("C:\\work", false)).rejects.toThrow("identify");
+  expect(handles.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
+});

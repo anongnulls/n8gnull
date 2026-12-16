@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- FileSystem.symlink cannot create a Windows junction.
+import * as NodeFSP from "node:fs/promises";
 import {
   AuthFilesystemWriteScope,
   AuthSourceControlWriteScope,
@@ -202,11 +204,14 @@ it.effect("restricts clone writes before creating a directory or executing Git",
       }
       assert.isFalse(yield* fs.exists(managed));
       assert.isFalse(yield* fs.exists(workspaceRoot));
-      yield* fs.symlink(outside, managed);
+      // A Windows junction needs no symlink privilege.
+      const linkDirectory = (link: string) =>
+        Effect.promise(() => NodeFSP.symlink(outside, link, "junction"));
+      yield* linkDirectory(managed);
       yield* Effect.flip(clone(path.join(managed, "bad")));
       yield* fs.remove(managed);
       yield* fs.makeDirectory(managed);
-      yield* fs.symlink(outside, path.join(managed, "alias"));
+      yield* linkDirectory(path.join(managed, "alias"));
       yield* Effect.flip(clone(path.join(managed, "alias")));
       assert.deepStrictEqual(yield* fs.readDirectory(outside), []);
       assert.deepStrictEqual(calls, []);
@@ -409,7 +414,7 @@ it.effect("allows a single-letter SSH host alias with an explicit user", () =>
 );
 
 it.effect.each(["primary", "fallback"])(
-  "rejects a replaced checkout after a successful %s clone",
+  "prevents a replaced checkout from succeeding on the %s clone",
   (attempt) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -417,25 +422,30 @@ it.effect.each(["primary", "fallback"])(
       const urls: string[] = [];
       const events: string[] = [];
       const rejectSsh = rejectingSsh(urls, false);
-      const error = yield* Effect.flip(
-        cloneInTemporaryDirectory(
-          {
-            invalidateRefs: () => Effect.sync(() => void events.push("invalidate")),
-            execute: (input) =>
-              Effect.gen(function* () {
-                const output = yield* rejectSsh.execute(input);
-                const cwd = yield* fs.realPath(input.cwd).pipe(Effect.orDie);
-                yield* fs.rename(cwd, path.join(path.dirname(cwd), "moved")).pipe(Effect.orDie);
+      const windows = (yield* HostProcess.Platform) === "win32";
+      const error = yield* cloneInTemporaryDirectory(
+        {
+          invalidateRefs: () => Effect.sync(() => void events.push("invalidate")),
+          execute: (input) =>
+            Effect.gen(function* () {
+              const output = yield* rejectSsh.execute(input);
+              const cwd = yield* fs.realPath(input.cwd).pipe(Effect.orDie);
+              const rename = fs.rename(cwd, path.join(path.dirname(cwd), "moved"));
+              if (windows) {
+                assert.isTrue(yield* Effect.isFailure(rename));
+              } else {
+                yield* rename.pipe(Effect.orDie);
                 yield* fs.makeDirectory(cwd).pipe(Effect.orDie);
-                return output;
-              }),
-          },
-          { remoteUrl: attempt === "fallback" ? CLONE_URLS.sshUrl : CLONE_URLS.url },
-          { onCheckoutComplete: Effect.sync(() => void events.push("checkout")) },
-        ),
-      );
+              }
+              return output;
+            }),
+        },
+        { remoteUrl: attempt === "fallback" ? CLONE_URLS.sshUrl : CLONE_URLS.url },
+        { onCheckoutComplete: Effect.sync(() => void events.push("checkout")) },
+      ).pipe(Effect.match({ onFailure: (failure) => failure.detail, onSuccess: () => null }));
       assert.strictEqual(urls.length, attempt === "fallback" ? 2 : 1);
-      assert.include(error.detail, "replaced");
+      if (windows) assert.isNull(error);
+      else assert.include(error ?? "", "replaced");
       assert.deepStrictEqual(events, ["checkout", "invalidate"]);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
@@ -699,6 +709,61 @@ it.effect("strips embedded credentials from the remote URL it reports", () =>
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "win32")(
+  "rejects mixed path traversal and Git metadata aliases before preparing a clone",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "clone-paths-" }),
+      );
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      for (const component of ["..", ".GiT", "GIT~1"]) {
+        const destinationPath = path.join(parent, "empty") + "/" + component + "/repo";
+        yield* Effect.flip(service.prepareClone({ destinationPath, remoteUrl: CLONE_URLS.url }));
+      }
+      assert.deepStrictEqual(yield* fs.readDirectory(parent), []);
+    }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "pins the prepared inode through metadata changes and releases it with the claim",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "clone-pinned-" }),
+      );
+      const destinationPath = path.join(parent, "checkout");
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const pins = Effect.gen(function* () {
+        const fds = yield* fs.readDirectory("/proc/self/fd");
+        const targets = yield* Effect.forEach(fds, (fd) =>
+          fs.readLink(path.join("/proc/self/fd", fd)).pipe(Effect.orElseSucceed(() => "")),
+        );
+        return targets.filter((target) => target === destinationPath).length;
+      });
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const prepared = yield* service.prepareClone({
+            destinationPath,
+            remoteUrl: CLONE_URLS.url,
+          });
+          assert.strictEqual(yield* pins, 1);
+          // Some filesystems report ctime in place of birth time. Adding the
+          // checkout changes ctime but must not invalidate an open directory.
+          assert.match(prepared.destinationIdentity, /^\d+:\d+$/u);
+          yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+          yield* service.verifyCloneDestination(destinationPath, prepared.destinationIdentity);
+          assert.strictEqual(yield* pins, 1);
+        }),
+      );
+      assert.strictEqual(yield* pins, 0);
+    }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
+
 it.effect("discards only a directory git wrote to", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -754,8 +819,17 @@ it.effect("discards only a directory git wrote to", () =>
           ),
       );
 
-      const destinationIdentity = (yield* prepare(swapped)).destinationIdentity;
-      yield* fs.rename(swapped, path.join(parent, "old"));
+      const move = fs.rename(swapped, path.join(parent, "old"));
+      const destinationIdentity = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const prepared = yield* prepare(swapped);
+          if ((yield* HostProcess.Platform) === "win32") {
+            assert.isTrue(yield* Effect.isFailure(move));
+          }
+          return prepared.destinationIdentity;
+        }),
+      );
+      yield* move;
       yield* fs.makeDirectory(swapped);
       const retryError = yield* Effect.flip(
         service.cloneRepository(

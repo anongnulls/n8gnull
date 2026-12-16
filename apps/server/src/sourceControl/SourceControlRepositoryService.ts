@@ -7,6 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { checkedCwdCommand } from "../process/checkedCwd.ts";
 
@@ -44,7 +45,7 @@ import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
-import { openVerifiedDirectory } from "../workspace/verifiedFiles.ts";
+import { openPinnedDirectory } from "../workspace/verifiedFiles.ts";
 
 type CloneGrant = "full" | ReadonlyArray<string>;
 
@@ -94,9 +95,10 @@ export class SourceControlRepositoryService extends Context.Service<
     readonly lookupRepository: (
       input: SourceControlRepositoryLookupInput,
     ) => Effect.Effect<SourceControlRepositoryInfo, SourceControlRepositoryError>;
+    /** The caller owns the directory pin through all retries and cleanup. */
     readonly prepareClone: (
       input: SourceControlCloneRepositoryInput,
-    ) => Effect.Effect<SourceControlPreparedClone, SourceControlRepositoryError>;
+    ) => Effect.Effect<SourceControlPreparedClone, SourceControlRepositoryError, Scope.Scope>;
     readonly cloneRepository: (
       input: SourceControlCloneRepositoryInput,
       options?: SourceControlCloneOptions,
@@ -405,11 +407,17 @@ export const make = Effect.gen(function* () {
           }
         }
       }
-      const parts = expanded.split(path.sep);
+      const windows = platform === "win32";
+      const parts = [trimmed, expanded].flatMap((value) =>
+        windows ? value.split(/[\\/]/u) : value.split(path.sep),
+      );
       if (
         !path.isAbsolute(expanded) ||
+        (windows && !/^[a-z]:[\\/]/iu.test(expanded)) ||
         parts.includes("..") ||
-        parts.some((part) => part.toLowerCase() === ".git") ||
+        parts.some(
+          (part) => part.toLowerCase() === ".git" || (windows && /^git~\d+$/iu.test(part)),
+        ) ||
         normalized === path.dirname(normalized) ||
         !permitted
       ) {
@@ -423,55 +431,48 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const withDestination = <A, E>(
+  const acquireDestination = Effect.fnUntraced(function* (
     destination: string,
     operation: "cloneRepository" | "discardClone",
     expected: string | undefined,
-    use: (
-      directory: string,
-      cwdIdentity: string,
-      destinationIdentity: string,
-    ) => Effect.Effect<A, E>,
-  ) => {
-    const inspectionError = (cause: unknown) =>
-      new SourceControlRepositoryError({
-        operation,
-        provider: SourceControlProviderKind.make("unknown"),
-        detail: "The clone destination could not be inspected.",
-        cause,
-      });
-    return Effect.acquireUseRelease(
+  ) {
+    const handle = yield* Effect.acquireRelease(
       Effect.tryPromise({
         try: () =>
-          openVerifiedDirectory(
+          openPinnedDirectory(
             destination,
             operation === "cloneRepository" && expected === undefined,
           ),
-        catch: inspectionError,
+        catch: (cause) =>
+          new SourceControlRepositoryError({
+            operation,
+            provider: SourceControlProviderKind.make("unknown"),
+            detail: "The clone destination could not be inspected.",
+            cause,
+          }),
       }),
-      (handle) =>
-        Effect.gen(function* () {
-          const { dev, ino, birthtimeNs } = yield* Effect.tryPromise({
-            try: () => handle.stat({ bigint: true }),
-            catch: inspectionError,
-          });
-          const identity = `${dev}:${ino}:${birthtimeNs}`;
-          if (expected !== undefined && expected !== identity) {
-            return yield* new SourceControlRepositoryError({
-              operation,
-              provider: SourceControlProviderKind.make("unknown"),
-              detail: "The clone destination has been replaced.",
-            });
-          }
-          return yield* use(
-            platform === "linux" ? `/proc/self/fd/${handle.fd}` : destination,
-            `${dev}:${ino}`,
-            identity,
-          );
-        }),
-      (handle) => Effect.promise(() => handle.close()),
+      (pin) => Effect.promise(() => pin.close()),
     );
-  };
+    if (expected !== undefined && expected !== handle.identity) {
+      return yield* new SourceControlRepositoryError({
+        operation,
+        provider: SourceControlProviderKind.make("unknown"),
+        detail: "The clone destination has been replaced.",
+      });
+    }
+    return handle;
+  });
+
+  const withDestination = <A, E>(
+    destination: string,
+    operation: "cloneRepository" | "discardClone",
+    expected: string,
+    use: (directory: string, cwdIdentity: string) => Effect.Effect<A, E>,
+  ) =>
+    acquireDestination(destination, operation, expected).pipe(
+      Effect.flatMap((pin) => use(pin.directory, pin.cwdIdentity)),
+      Effect.scoped,
+    );
 
   const verifyCloneDestination = Effect.fn("SourceControlRepositoryService.verifyCloneDestination")(
     function* (destinationPath: string, destinationIdentity: string) {
@@ -508,15 +509,10 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    const { entries, destinationIdentity } = yield* withDestination(
-      destinationPath,
-      "cloneRepository",
-      expected,
-      (directory, _cwdIdentity, destinationIdentity) =>
-        fileSystem
-          .readDirectory(directory, { recursive: false })
-          .pipe(Effect.map((entries) => ({ entries, destinationIdentity }))),
-    );
+    // Keep the original inode pinned across Git, postchecks and recovery,
+    // even on filesystems where birth time falls back to mutable ctime.
+    const pin = yield* acquireDestination(destinationPath, "cloneRepository", expected);
+    const entries = yield* fileSystem.readDirectory(pin.directory, { recursive: false });
     if (entries.length > 0) {
       return yield* new SourceControlRepositoryError({
         operation: "cloneRepository",
@@ -527,7 +523,7 @@ export const make = Effect.gen(function* () {
 
     return {
       destinationPath,
-      destinationIdentity,
+      destinationIdentity: pin.identity,
       remoteUrl: redactRemoteUrl(remoteUrl),
       cloneUrl: remoteUrl,
       repository,
@@ -884,6 +880,7 @@ export const make = Effect.gen(function* () {
     }),
     cloneRepository: Effect.fnUntraced(function* (input, options) {
       return yield* cloneRepository(input, options).pipe(
+        Effect.scoped,
         mapRepositoryError(
           "cloneRepository",
           input.provider ?? SourceControlProviderKind.make("unknown"),

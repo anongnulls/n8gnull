@@ -5,6 +5,7 @@ import { afterEach, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import { ChildProcessSpawner } from "effect/process";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -13,6 +14,7 @@ import { vi } from "vite-plus/test";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { FallbackFileFinder } from "./FallbackFileFinder.ts";
+import * as verifiedFiles from "./verifiedFiles.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
 const testLayer = VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer));
@@ -741,9 +743,26 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
         }
       });
     yield* TestClock.adjust("2100 millis");
-    // Requests must finish even while the scoped scan is paused.
+    // Cancel the request that starts a passive scan while it is still running.
+    // The scan belongs to the index and must survive the cancellation.
+    const reading = Promise.withResolvers<void>();
+    const resumed = Promise.withResolvers<void>();
+    const grep = FallbackFileFinder.prototype.grepAsync;
+    vi.spyOn(FallbackFileFinder.prototype, "grepAsync").mockImplementationOnce(async function (
+      this: FallbackFileFinder,
+      ...args
+    ) {
+      reading.resolve();
+      const result = await grep.apply(this, args);
+      await resumed.promise;
+      return result;
+    });
+    const request = yield* Effect.forkChild(search());
+    yield* Effect.promise(() => Promise.all([started.promise, reading.promise]));
+    yield* Fiber.interrupt(request);
+    resumed.resolve();
+    // Other requests must finish even while the scoped scan is paused.
     expect((yield* search()).matches).toEqual([]);
-    yield* Effect.promise(() => started.promise);
     expect((yield* index.search("old", 3, "file")).entries).toEqual([
       { path: "old.txt", kind: "file" },
     ]);
@@ -832,5 +851,144 @@ it.live("terminates a stalled regex worker at the search deadline", () =>
         terminate.mockRestore();
       }
     });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("bounds grep reads when a verified file grows after stat", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const file = path.join(cwd, "example.txt");
+    yield* fs.writeFileString(file, "needle");
+    const finder = new FallbackFileFinder(cwd);
+    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    const grep = () => Effect.promise(() => finder.grepAsync("needle", { maxFileSize: 6 }));
+    expect(yield* grep()).toMatchObject({
+      ok: true,
+      value: { items: [{ lineContent: "needle" }] },
+    });
+    const handle = yield* Effect.promise(() => verifiedFiles.openVerifiedFile(file));
+    vi.spyOn(verifiedFiles, "openVerifiedFile").mockResolvedValueOnce(handle);
+    const stat = yield* Effect.promise(() => handle.stat());
+    vi.spyOn(handle, "stat").mockResolvedValueOnce(stat);
+    const read = vi.spyOn(handle, "read");
+    const readFile = vi.spyOn(handle, "readFile");
+    yield* fs.writeFileString(file, "more".repeat(1024), { flag: "a" });
+    expect(yield* grep()).toMatchObject({ ok: true, value: { items: [], totalFilesSearched: 0 } });
+    expect(readFile).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledWith(expect.any(Buffer), 0, 7, 0);
+    expect(read).toHaveBeenCalledTimes(1);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("applies glob constraints before ranking and paging filtered names", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.makeDirectory(path.join(cwd, "src"));
+    for (const name of ["0.md", "1.txt", "a.ts", "b.tsx", "private.ts", "src/a.tsx", "z.PNG"]) {
+      yield* fs.writeFileString(path.join(cwd, name), "");
+    }
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", {
+      needsFiltering: () => true,
+      isInternal: (file) => file.endsWith("private.ts"),
+    });
+    const mixed = yield* index.search("*.{ts,tsx}", 3);
+    expect(mixed.entries.map((entry) => entry.path).toSorted()).toEqual([
+      "a.ts",
+      "b.tsx",
+      "src/a.tsx",
+    ]);
+    expect(mixed.truncated).toBe(false);
+    expect(yield* index.search("a *.{ts,tsx}", 1, "file")).toEqual({
+      entries: [{ path: "a.ts", kind: "file" }],
+      truncated: true,
+    });
+    expect(yield* index.search("*.ts *.tsx !/src/", 2, "file")).toEqual({
+      entries: [
+        { path: "a.ts", kind: "file" },
+        { path: "b.tsx", kind: "file" },
+      ],
+      truncated: false,
+    });
+    expect((yield* index.search("src/{a}.tsx", 1, "file")).entries).toEqual([
+      { path: "src/a.tsx", kind: "file" },
+    ]);
+    expect((yield* index.search("{src,lib}", 1, "directory")).entries).toEqual([
+      { path: "src", kind: "directory" },
+    ]);
+    expect((yield* index.search("*.{ts,PNG}", 1, "file", true)).entries).toEqual([
+      { path: "z.PNG", kind: "file" },
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("keeps literal matches for a failed regex and translates mixed POSIX classes", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "one.txt"), "[\n7\na]");
+    yield* fs.writeFileString(path.join(cwd, "two.txt"), "a[\na");
+    yield* fs.writeFileString(path.join(cwd, "private.txt"), "[\n3");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content", {
+      needsFiltering: () => true,
+      isInternal: (file) => file.endsWith("private.txt"),
+    });
+    const search = (query: string) =>
+      index.searchContents({
+        query,
+        limit: 5,
+        useRegex: true,
+        caseSensitive: true,
+        wholeWord: false,
+      });
+    const invalid = yield* search("[");
+    expect(invalid.regexFallbackError).toBeDefined();
+    expect(invalid.matches.map((item) => item.path).toSorted()).toEqual(["one.txt", "two.txt"]);
+    expect(invalid.truncated).toBe(false);
+    const valid = yield* search("^[a[:digit:]]$");
+    expect(valid.regexFallbackError).toBeUndefined();
+    expect(valid.matches.map((item) => item.lineContent).toSorted()).toEqual(["7", "a"]);
+    expect((yield* search("[a[:unknown:]]")).regexFallbackError).toBeDefined();
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("omits partial highlights while preserving matches at the preview edge", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(
+      path.join(cwd, "example.txt"),
+      [
+        "x".repeat(510) + "needle",
+        "é".repeat(506) + "needle",
+        "needle" + "é".repeat(505) + "needle",
+        "x".repeat(511) + "🚀needle",
+      ].join("\n"),
+    );
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content", {
+      needsFiltering: () => true,
+      isInternal: () => false,
+    });
+    for (const useRegex of [false, true]) {
+      const result = yield* index.searchContents({
+        query: "needle",
+        limit: 5,
+        useRegex,
+        caseSensitive: true,
+        wholeWord: false,
+      });
+      expect(result.matches.map((item) => item.matchRanges)).toEqual([
+        [],
+        [{ start: 506, end: 512 }],
+        [{ start: 0, end: 6 }],
+        [],
+      ]);
+      expect(result.matches[3]?.lineContent).toEqual("x".repeat(511));
+    }
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

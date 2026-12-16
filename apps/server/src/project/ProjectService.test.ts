@@ -42,6 +42,7 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
+import { registerCloneProject } from "./ProjectMutation.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
 const layerWorkspacePaths = Layer.succeed(WorkspacePaths.WorkspacePaths, {
@@ -499,6 +500,36 @@ it.layer(layerTest)("ProjectService", (it) => {
         { path: path.join(moved, "web"), name: "web", discovered: true },
       ]);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("distinguishes replayed deletes and rejects stale clone registrations", () =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.ProjectService;
+      const projectId = ProjectId.make("project:clone-replay");
+      const registration = {
+        projectId,
+        title: "Clone",
+        workspaceRoot: "/work/clone-replay",
+        createdAt: "2026-01-01T00:00:00.000Z",
+      };
+      yield* registerCloneProject(service, registration);
+      yield* registerCloneProject(service, registration);
+      const conflicting = { ...registration, projectId: ProjectId.make("project:conflict-replay") };
+      assert.equal(
+        (yield* Effect.flip(registerCloneProject(service, conflicting)))._tag,
+        "ProjectConflictError",
+      );
+      const deletion = { projectId, commandId: CommandId.make("command:delete:clone-replay") };
+      const original = yield* service.deleteWithStatus(deletion);
+      assert.isTrue(original.committed);
+      const replay = yield* service.deleteWithStatus(deletion);
+      assert.equal(replay.project.id, projectId);
+      assert.isFalse(replay.committed);
+      for (const attempt of [registration, conflicting]) {
+        const error = yield* Effect.flip(registerCloneProject(service, attempt));
+        assert.equal(error._tag, "OrchestrationDispatchCommandError");
+      }
+    }),
   );
 
   it.effect("a finished clone opens at its subfolder when the checkout has it", () =>

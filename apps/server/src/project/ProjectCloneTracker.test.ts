@@ -32,6 +32,7 @@ const destinationError = new SourceControlRepositoryError({
 });
 
 function makeHarness(options?: {
+  readonly release?: () => void;
   readonly verify?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["verifyCloneDestination"];
   readonly discard?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["discardClone"];
   readonly clone?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["cloneRepository"];
@@ -50,12 +51,16 @@ function makeHarness(options?: {
     Layer.provide(
       Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
         prepareClone: (input) =>
-          Effect.succeed({
-            destinationPath: input.destinationPath,
-            destinationIdentity: "test-directory",
-            remoteUrl: input.remoteUrl ?? "",
-            cloneUrl: input.remoteUrl ?? "",
-            repository: null,
+          Effect.gen(function* () {
+            if (options?.release)
+              yield* Effect.addFinalizer(() => Effect.sync(() => options.release?.()));
+            return {
+              destinationPath: input.destinationPath,
+              destinationIdentity: "test-directory",
+              remoteUrl: input.remoteUrl ?? "",
+              cloneUrl: input.remoteUrl ?? "",
+              repository: null,
+            };
           }),
         cloneRepository:
           options?.clone ??
@@ -263,11 +268,98 @@ describe("ProjectCloneTracker", () => {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, Effect.succeed({ id: projectId }));
+      yield* tracker.discardAfter(
+        projectId,
+        Effect.succeed({ project: { id: projectId }, committed: true }),
+      );
       expect(yield* tracker.get(projectId)).toBeNull();
       expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
   });
+
+  it.effect("an old deletion receipt cannot cancel a newer clone reusing the project ID", () => {
+    const harness = makeHarness({ clone: () => Effect.never });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      const deletion = (committed: boolean) =>
+        Effect.succeed({ project: { id: projectId }, committed });
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      yield* tracker.discardAfter(projectId, deletion(true));
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      yield* tracker.discardAfter(projectId, deletion(false));
+      expect((yield* tracker.get(projectId))?.phase).toBe("running");
+      expect(harness.discarded).toEqual([startInput.destinationPath]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect(
+    "keeps the pin across cancellation and retry, releasing rejected claims and deletion",
+    () => {
+      let releases = 0;
+      const harness = makeHarness({
+        clone: () => Effect.never,
+        release: () => {
+          releases++;
+        },
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Effect.flip(tracker.start(startInput, harness.hooks));
+        expect(releases).toBe(1);
+        yield* tracker.cancel(projectId);
+        yield* tracker.retry(projectId);
+        expect(releases).toBe(1);
+        yield* tracker.discardAfter(
+          projectId,
+          Effect.succeed({ project: { id: projectId }, committed: true }),
+        );
+        expect(releases).toBe(2);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect(
+    "releases a completed pin before retention expires and closes pending pins on shutdown",
+    () => {
+      let releases = 0;
+      let pending = false;
+      const harness = makeHarness({
+        clone: (input) =>
+          pending
+            ? Effect.never
+            : Effect.succeed({
+                cwd: input.destinationPath,
+                remoteUrl: input.remoteUrl ?? "",
+                repository: null,
+              }),
+        release: () => {
+          releases++;
+        },
+      });
+      return Effect.gen(function* () {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+            yield* tracker.start(startInput, harness.hooks);
+            yield* tracker.stream.pipe(
+              Stream.takeUntil((clones) => clones[0]?.phase === "done"),
+              Stream.runDrain,
+            );
+            expect(releases).toBe(1);
+            pending = true;
+            yield* tracker.start(startInput, harness.hooks);
+            yield* tracker.cancel(projectId);
+            yield* tracker.start(startInput, harness.hooks);
+            expect(releases).toBe(2);
+          }).pipe(Effect.provide(harness.layer)),
+        );
+        expect(releases).toBe(3);
+      });
+    },
+  );
 
   it.effect("rejects a missing retry destination without publishing a new attempt", () => {
     const harness = makeHarness({
@@ -300,7 +392,10 @@ describe("ProjectCloneTracker", () => {
       });
       const refused = yield* Effect.flip(tracker.retry(projectId));
       expect(refused.detail).toContain("clone completed");
-      yield* tracker.discardAfter(projectId, Effect.succeed({ id: projectId }));
+      yield* tracker.discardAfter(
+        projectId,
+        Effect.succeed({ project: { id: projectId }, committed: true }),
+      );
       expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -331,7 +426,10 @@ describe("ProjectCloneTracker", () => {
         expect((yield* tracker.get(projectId))?.phase).toBe(outcome);
         expect(harness.cloned).toEqual([]);
         expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain("clone completed");
-        yield* tracker.discardAfter(projectId, Effect.succeed({ id: projectId }));
+        yield* tracker.discardAfter(
+          projectId,
+          Effect.succeed({ project: { id: projectId }, committed: true }),
+        );
         expect(harness.discarded).toEqual([]);
       }).pipe(Effect.provide(harness.layer));
     },
@@ -383,7 +481,7 @@ describe("ProjectCloneTracker", () => {
         projectId,
         Effect.sync(() => {
           deleted = true;
-          return { id: projectId };
+          return { project: { id: projectId }, committed: true };
         }),
       );
       expect(project.id).toBe(projectId);
@@ -407,7 +505,10 @@ describe("ProjectCloneTracker", () => {
       expect(yield* Effect.flip(tracker.discardAfter(projectId, Effect.fail("failed")))).toBe(
         "failed",
       );
-      yield* tracker.discardAfter(projectId, Effect.succeed({ id: ProjectId.make("other") }));
+      yield* tracker.discardAfter(
+        projectId,
+        Effect.succeed({ project: { id: ProjectId.make("other") }, committed: true }),
+      );
       expect(harness.discarded).toEqual([]);
       expect((yield* tracker.get(projectId))?.phase).toBe("running");
     }).pipe(Effect.provide(harness.layer));
@@ -436,7 +537,7 @@ describe("ProjectCloneTracker", () => {
         const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
         yield* tracker.start(startInput, harness.hooks);
         yield* Effect.yieldNow;
-        const deletion = Effect.succeed({ id: projectId });
+        const deletion = Effect.succeed({ project: { id: projectId }, committed: true });
         yield* tracker.discardAfter(projectId, deletion);
         expect(yield* tracker.get(projectId)).toBeNull();
         expect(yield* tracker.retry(projectId)).toBe(false);

@@ -167,6 +167,13 @@ export class ProjectService extends Context.Service<
       readonly subdirectory: string | null;
     }) => Effect.Effect<Project, ProjectServiceError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
+    /** Only a newly committed deletion may cancel a live clone. */
+    readonly deleteWithStatus: (
+      input: ProjectDeleteInput,
+    ) => Effect.Effect<
+      { readonly project: Project; readonly committed: boolean },
+      ProjectServiceError
+    >;
     readonly getById: (
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
@@ -456,7 +463,7 @@ export const make = Effect.gen(function* () {
         now,
       });
       if (Result.isSuccess(planned)) {
-        const { receipt } = yield* Effect.uninterruptible(
+        return yield* Effect.uninterruptible(
           Effect.gen(function* () {
             const committedCommand = yield* eventSink.commitProjectCommand({
               commandId: command.commandId,
@@ -478,7 +485,6 @@ export const make = Effect.gen(function* () {
             return committedCommand;
           }),
         );
-        return { receipt };
       }
       const receipt = yield* eventSink.commitRejectedProjectCommand({
         commandId: command.commandId,
@@ -487,7 +493,7 @@ export const make = Effect.gen(function* () {
         rejectedAt: now,
         error: encodeProjectCommandRejection(planned.failure),
       });
-      return { receipt };
+      return { receipt, committed: false };
     });
     const outcome = yield* projectLocks
       .withLock(
@@ -500,7 +506,7 @@ export const make = Effect.gen(function* () {
             ),
       )
       .pipe(Effect.mapError(dispatchError));
-    if (outcome === null) return;
+    if (outcome === null) return false;
     if ("refused" in outcome) return yield* Effect.failCause(outcome.refused);
     const { receipt } = outcome;
     if (receipt.projectId !== projectId || receipt.commandType !== initial.type) {
@@ -509,7 +515,7 @@ export const make = Effect.gen(function* () {
       );
     }
     // Retries re-plan against their own effects; the first receipt determines the outcome.
-    if (receipt.status === "accepted") return;
+    if (receipt.status === "accepted") return outcome.committed;
     const rejection = Option.getOrUndefined(decodeProjectCommandRejection(receipt.error));
     switch (rejection?._tag) {
       case "ProjectWorkspaceConflictError":
@@ -918,27 +924,31 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
-    function* (input) {
-      const { projectId } = input;
-      // Read deleted rows so retries replay receipts and other command ids fail as not found.
-      const existing = yield* readRow(projectId, { includeDeleted: true });
-      if (Option.isNone(existing)) {
-        return yield* new ProjectNotFoundError({ projectId });
-      }
+  const deleteWithStatus: ProjectService["Service"]["deleteWithStatus"] = Effect.fn(
+    "ProjectService.deleteWithStatus",
+  )(function* (input) {
+    const { projectId } = input;
+    // Read deleted rows so retries replay receipts and other command ids fail as not found.
+    const existing = yield* readRow(projectId, { includeDeleted: true });
+    if (Option.isNone(existing)) {
+      return yield* new ProjectNotFoundError({ projectId });
+    }
 
-      const isFirstDelete = existing.value.deletedAt === null;
-      if (isFirstDelete) {
-        yield* deleteChildThreads(input);
-      }
-      yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
-      if (isFirstDelete) {
-        yield* clearProjectSettingsOverrides(projectId);
-      }
-      yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
-      return yield* readCommitted(projectId);
-    },
-  );
+    const isFirstDelete = existing.value.deletedAt === null;
+    if (isFirstDelete) {
+      yield* deleteChildThreads(input);
+    }
+    const committed = yield* commit({
+      type: "project.delete",
+      commandId: input.commandId,
+      projectId,
+    });
+    if (committed) {
+      yield* clearProjectSettingsOverrides(projectId);
+    }
+    yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
+    return { project: yield* readCommitted(projectId), committed };
+  });
 
   const enrichShell = (shell: OrchestrationProjectShell) =>
     projectEnrichment.getAvailable(shell.workspaceRoot).pipe(
@@ -1015,7 +1025,10 @@ export const make = Effect.gen(function* () {
     bootstrap,
     update,
     finishClone,
-    delete: deleteProject,
+    delete: Effect.fn("ProjectService.delete")(function* (input) {
+      return (yield* deleteWithStatus(input)).project;
+    }),
+    deleteWithStatus,
     getById,
     getByWorkspaceRoot,
     workspaceScanDirectory,

@@ -4,7 +4,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { withWindowsWriteParent } from "./windowsWrite.ts";
+import { openPinnedWindowsDirectory, withWindowsWriteParent } from "./windowsWrite.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 
@@ -100,6 +100,27 @@ export async function openVerifiedDirectory(
     return parent;
   } catch (error) {
     await parent.close();
+    throw error;
+  }
+}
+
+/** Retain this pin until the last identity comparison. An open directory
+ * prevents inode reuse even when libuv substitutes ctime for birthtime. */
+export async function openPinnedDirectory(canonicalPath: string, create = false) {
+  checkCanonical(canonicalPath);
+  if (platform === "win32") return openPinnedWindowsDirectory(canonicalPath, create);
+  const handle = await openVerifiedDirectory(canonicalPath, create);
+  try {
+    const { dev, ino } = await handle.stat({ bigint: true });
+    const identity = `${dev}:${ino}`;
+    return {
+      directory: platform === "linux" ? `/proc/self/fd/${handle.fd}` : canonicalPath,
+      identity,
+      cwdIdentity: identity,
+      close: () => handle.close(),
+    };
+  } catch (error) {
+    await handle.close();
     throw error;
   }
 }

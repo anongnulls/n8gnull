@@ -25,9 +25,26 @@ try {
       default: throw new Error("Unsupported POSIX character class");
     }
   }
-  const pattern = query.replace(/\[(\^?)\[:([a-z]+):\]\]/gi,
-    (_, negate, name) => "[" + negate + posix(name) + "]");
-  if (/\[\^?\[:/.test(pattern)) throw new Error("Unsupported POSIX character class");
+  // Translate tokens anywhere in a bracket expression, including mixed
+  // classes such as [a[:digit:]]. Leave escaped brackets untouched.
+  let inClass = false;
+  let pattern = "";
+  for (let i = 0; i < query.length; i++) {
+    const char = query[i];
+    if (char === "\\") {
+      pattern += query.slice(i, i + 2);
+      i++;
+    } else if (inClass && query.startsWith("[:", i)) {
+      const end = query.indexOf(":]", i + 2);
+      if (end < 0) throw new Error("Unsupported POSIX character class");
+      pattern += posix(query.slice(i + 2, end));
+      i = end + 1;
+    } else {
+      if (char === "[") inClass = true;
+      if (char === "]") inClass = false;
+      pattern += char;
+    }
+  }
   // Non-Unicode expressions permit escaped punctuation such as foo\-bar.
   regex = new RegExp(pattern, caseSensitive ? "g" : "gi");
 } catch (cause) {

@@ -23,13 +23,16 @@ import type {
   WatchOptions,
   WatchUnsubscribe,
 } from "@ff-labs/fff-node";
+import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import { parseGlobQuery } from "./WorkspaceGlob.ts";
 import { FallbackRegex } from "./FallbackRegex.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".turbo", ".cache", "dist", "build"]);
+const CONTENT_LINE_MAX_LENGTH = 512;
 const MAX_SCAN_FILES = 25_000;
 const MAX_GREP_FILE_BYTES = 2 * 1024 * 1024;
 
@@ -54,13 +57,6 @@ function emptyScore(total: number, exactMatch: boolean): Score {
 
 function normalizeRel(rel: string): string {
   return rel.split(NodePath.sep).join("/");
-}
-
-function parseGlobConstraint(query: string): { text: string; ext?: string } {
-  const trimmed = query.trim();
-  const extMatch = trimmed.match(/^\*\.([a-zA-Z0-9_-]+)$/);
-  if (extMatch) return { text: "", ext: `.${extMatch[1]!.toLowerCase()}` };
-  return { text: trimmed };
 }
 
 // Regex offsets come from the worker in file order. Plain queries are
@@ -204,13 +200,12 @@ export class FallbackFileFinder {
   ): Promise<Result<SearchResult>> {
     await this.waitForIndexReady();
     const pageSize = options?.pageSize ?? 100;
-    const { text, ext } = parseGlobConstraint(query);
-    const q = text.toLowerCase();
+    const { fuzzy: q, matches } = parseGlobQuery(query);
     const scored: Array<{ item: FileItem; score: number }> = [];
 
     for (const item of this.files) {
       if (options?.imageOnly && !isProjectFaviconPath(item.relativePath)) continue;
-      if (ext && !item.relativePath.toLowerCase().endsWith(ext)) continue;
+      if (!matches(item.relativePath)) continue;
       if (q === "") {
         scored.push({ item, score: 1 });
         continue;
@@ -219,7 +214,7 @@ export class FallbackFileFinder {
       if (s !== null) scored.push({ item, score: s });
     }
 
-    if (q !== "") scored.sort((a, b) => b.score - a.score);
+    if (q !== "") scored.sort((a, b) => a.score - b.score);
     const slice = scored.slice(0, pageSize);
     return okResult({
       items: slice.map((entry) => entry.item),
@@ -238,10 +233,11 @@ export class FallbackFileFinder {
   ): Promise<Result<DirSearchResult>> {
     await this.waitForIndexReady();
     const pageSize = options?.pageSize ?? 100;
-    const q = query.trim().toLowerCase();
+    const { fuzzy: q, matches } = parseGlobQuery(query);
     const scored: Array<{ item: DirItem; score: number }> = [];
 
     for (const item of this.dirs) {
+      if (!matches(item.relativePath.slice(0, -1))) continue;
       if (q === "") {
         scored.push({ item, score: 1 });
         continue;
@@ -250,7 +246,7 @@ export class FallbackFileFinder {
       if (s !== null) scored.push({ item, score: s });
     }
 
-    if (q !== "") scored.sort((a, b) => b.score - a.score);
+    if (q !== "") scored.sort((a, b) => a.score - b.score);
     const offset = options?.pageIndex ?? 0;
     const slice = scored.slice(offset, offset + pageSize);
     return okResult({
@@ -270,10 +266,11 @@ export class FallbackFileFinder {
   ): Promise<Result<MixedSearchResult>> {
     await this.waitForIndexReady();
     const pageSize = options?.pageSize ?? 100;
-    const q = query.trim().toLowerCase();
+    const { fuzzy: q, matches } = parseGlobQuery(query);
     const scored: Array<{ entry: MixedItem; score: number; path: string }> = [];
 
     for (const item of this.files) {
+      if (!matches(item.relativePath)) continue;
       if (q === "") {
         scored.push({ entry: { type: "file", item }, score: 1, path: item.relativePath });
       } else {
@@ -284,6 +281,7 @@ export class FallbackFileFinder {
       }
     }
     for (const item of this.dirs) {
+      if (!matches(item.relativePath.slice(0, -1))) continue;
       if (q === "") {
         scored.push({ entry: { type: "directory", item }, score: 1, path: item.relativePath });
       } else {
@@ -294,7 +292,7 @@ export class FallbackFileFinder {
       }
     }
 
-    if (q !== "") scored.sort((a, b) => b.score - a.score);
+    if (q !== "") scored.sort((a, b) => a.score - b.score);
     const slice = scored.slice(0, pageSize);
     return okResult({
       items: slice.map((e) => e.entry),
@@ -320,6 +318,7 @@ export class FallbackFileFinder {
     await this.waitForIndexReady();
     const pageSize = options?.pageSize ?? 50;
     const maxFileSize = options?.maxFileSize ?? MAX_GREP_FILE_BYTES;
+    let readBuffer: Buffer | undefined;
     const maxPerFile = options?.maxMatchesPerFile ?? 200;
     const caseSensitive =
       options?.caseSensitive ?? (options?.smartCase === false || /[A-Z]/.test(query));
@@ -351,7 +350,25 @@ export class FallbackFileFinder {
               incomplete = true;
               break;
             }
-            buf = await handle.readFile();
+            // Reuse a single bounded buffer. Even after stat, a writer can grow
+            // the file. One extra byte distinguishes an exact fit from overflow.
+            readBuffer ??= Buffer.allocUnsafe(maxFileSize + 1);
+            let offset = 0;
+            while (offset < readBuffer.length) {
+              const { bytesRead } = await handle.read(
+                readBuffer,
+                offset,
+                readBuffer.length - offset,
+                offset,
+              );
+              if (bytesRead === 0) break;
+              offset += bytesRead;
+              if (expired()) {
+                incomplete = true;
+                break files;
+              }
+            }
+            buf = readBuffer.subarray(0, offset);
           } finally {
             await handle.close();
           }
@@ -363,7 +380,7 @@ export class FallbackFileFinder {
 
         const text = buf.toString("utf8");
         let offsets: Uint32Array | undefined;
-        if (worker) {
+        if (worker && regexFallbackError === undefined) {
           const response = await worker.match(text, deadline);
           if (!response || expired()) {
             incomplete = true;
@@ -371,10 +388,11 @@ export class FallbackFileFinder {
           }
           if ("error" in response) {
             regexFallbackError = response.error;
-            break;
+            worker.close();
+          } else {
+            offsets = response.offsets;
+            if (offsets.length === 0) continue;
           }
-          offsets = response.offsets;
-          if (offsets.length === 0) continue;
         }
         let position = 0;
         const lines = text.split("\n");
@@ -407,10 +425,17 @@ export class FallbackFileFinder {
             const startByte = Buffer.byteLength(line.slice(0, start), "utf8");
             ranges.push([startByte, startByte + Buffer.byteLength(line.slice(start, end), "utf8")]);
             // Hits beyond the preview qualify the line but do not require extra ranges.
-            if (end >= 512) break;
+            if (end >= CONTENT_LINE_MAX_LENGTH) break;
           }
           if (ranges.length > 0) {
             fileMatches += 1;
+            const lineContent = line.slice(
+              0,
+              splitsSurrogatePair(line, CONTENT_LINE_MAX_LENGTH)
+                ? CONTENT_LINE_MAX_LENGTH - 1
+                : CONTENT_LINE_MAX_LENGTH,
+            );
+            const previewBytes = Buffer.byteLength(lineContent);
             items.push({
               ...file,
               size: buf.length,
@@ -418,8 +443,8 @@ export class FallbackFileFinder {
               lineNumber: i + 1,
               col: ranges[0]![0],
               byteOffset,
-              lineContent: line.slice(0, 512),
-              matchRanges: ranges,
+              lineContent,
+              matchRanges: ranges.filter(([, end]) => end <= previewBytes),
             });
           }
           byteOffset += Buffer.byteLength(raw, "utf8") + 1;

@@ -11,6 +11,7 @@ const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 const FILE_ATTRIBUTE_DIRECTORY = 0x10;
 const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
 const FILE_ATTRIBUTE_TAG_INFO = 9;
+const FILE_ID_INFO = 18;
 
 interface KernelFunctions {
   CreateFileW: (
@@ -94,13 +95,14 @@ function pin(directory: string, kernel: KernelFunctions, handles: bigint[]) {
   if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
     throw new Error("Destination parent is not an ordinary directory");
   }
+  return handle;
 }
 
 /** Pin local drive paths only. Reject stream names, device names and Win32 aliases. */
-export async function withWindowsWriteParent<T>(
+async function openWindowsDirectory(
   target: string,
-  save: (parent: string) => Promise<T>,
-): Promise<T> {
+  { create, parentOnly }: { create: boolean; parentOnly: boolean },
+) {
   const root = NodePath.win32.parse(target).root;
   const components = target.slice(root.length).split("\\");
   if (
@@ -116,25 +118,70 @@ export async function withWindowsWriteParent<T>(
 
   const { functions, lib } = bindKernel();
   const handles: bigint[] = [];
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    for (const handle of handles.reverse()) functions.CloseHandle(handle);
+    lib.close();
+  };
   try {
     let directory = root;
-    pin(directory, functions, handles);
-    for (const component of components.slice(0, -1)) {
+    let leaf = pin(directory, functions, handles);
+    for (const component of parentOnly ? components.slice(0, -1) : components) {
       directory = NodePath.win32.join(directory, component);
       try {
         await NodeFSP.lstat(directory);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (!create || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         await NodeFSP.mkdir(directory).catch((cause: NodeJS.ErrnoException) => {
           if (cause.code !== "EEXIST") throw cause;
         });
       }
-      pin(directory, functions, handles);
+      leaf = pin(directory, functions, handles);
       if ((await NodeFSP.realpath(directory)) !== directory) throw new Error("Directory changed");
     }
+    return { directory, leaf, functions, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+export async function openPinnedWindowsDirectory(target: string, create: boolean) {
+  const { directory, leaf, functions, close } = await openWindowsDirectory(target, {
+    create,
+    parentOnly: false,
+  });
+  try {
+    // FILE_ID_INFO holds the volume serial number and the full 128-bit file
+    // ID. Keep the handle open across comparisons to prevent file ID reuse.
+    const info = Buffer.alloc(24);
+    if (
+      !functions.GetFileInformationByHandleEx(leaf, FILE_ID_INFO, info, info.length) ||
+      info.subarray(8).every((byte) => byte === 0)
+    ) {
+      throw new Error("Cannot identify the destination directory");
+    }
+    const identity = info.toString("hex");
+    return { directory, identity, cwdIdentity: identity, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+export async function withWindowsWriteParent<T>(
+  target: string,
+  save: (parent: string) => Promise<T>,
+): Promise<T> {
+  const { directory, close } = await openWindowsDirectory(target, {
+    create: true,
+    parentOnly: true,
+  });
+  try {
     return await save(directory);
   } finally {
-    for (const handle of handles.reverse()) functions.CloseHandle(handle);
-    lib.close();
+    await close();
   }
 }
