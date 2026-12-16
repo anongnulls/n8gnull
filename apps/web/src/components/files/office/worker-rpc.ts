@@ -192,7 +192,7 @@ export function serveWorker<M extends Methods>(handlers: {
     | Promise<M[K]["output"] | Transfer<M[K]["output"]>>;
 }) {
   // Only dispatch explicitly registered methods, never inherited Object properties.
-  const methods = new Map(Object.entries(handlers));
+  const methods = Object.entries(handlers);
   const queue: Request[] = [];
 
   const state: ServerState = { running: false, current: undefined };
@@ -213,7 +213,8 @@ export function serveWorker<M extends Methods>(handlers: {
 
       if (!request) break;
 
-      const handler = methods.get(request.method);
+      const method = typeof request.method === "string" ? request.method : null;
+      const handler = methods.find(([name]) => name === method)?.[1];
       const controller = new AbortController();
 
       state.current = { id: request.id, controller };
@@ -224,7 +225,7 @@ export function serveWorker<M extends Methods>(handlers: {
           ok: false,
           superseded: false,
           // oxlint-disable-next-line t3code/no-untranslated-copy -- internal worker RPC error, never shown
-          message: `Unknown method ${request.method}`,
+          message: method === null ? "Invalid method" : `Unknown method ${method}`,
         });
         continue;
       }

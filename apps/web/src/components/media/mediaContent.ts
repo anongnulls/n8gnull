@@ -21,8 +21,19 @@ export function videoSourceUrl(src: string | null): string | null {
   if (!url) {
     // Relative references cannot contain a scheme or an authority.
     if (/^[\s\\]|^\/[/\\]|[\r\n\t]/.test(value)) return null;
-    const base = "https://media.invalid";
-    return parseUrl(value, base)?.origin === base ? value : null;
+    // Resolve against the document path, including in custom-scheme desktop windows.
+    // A fixed origin keeps the returned URL root-relative and free of page credentials.
+    const base = new URL("https://media.invalid");
+    if (!value.startsWith("/") && typeof document !== "undefined") {
+      const current = parseUrl(document.baseURI);
+      if (!current) return null;
+      base.pathname = current.pathname;
+      base.search = current.search;
+    }
+    const parsed = parseUrl(value, base.href);
+    // Removing dot segments can expose a leading double slash. Never emit it as a new host.
+    if (!parsed || parsed.origin !== base.origin || parsed.pathname.startsWith("//")) return null;
+    return parsed.href.slice(base.origin.length);
   }
   if (["http:", "https:", "blob:"].includes(url.protocol)) return url.href;
   return /^data:video\//i.test(url.href) ? url.href : null;

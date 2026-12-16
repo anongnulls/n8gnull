@@ -18,6 +18,20 @@ it("accepts playback URLs but rejects executable and ambiguous sources", () => {
   }
 });
 
+it("serializes workspace paths without turning normalized paths into authorities", () => {
+  expect(videoSourceUrl("/asset/dir/../my clip.mp4?token=a%2Fb#t=1")).toBe(
+    "/asset/my%20clip.mp4?token=a%2Fb#t=1",
+  );
+  expect(videoSourceUrl("/asset/..//another.example/file")).toBeNull();
+  vi.stubGlobal("document", { baseURI: "app://desktop/path/thread?mode=play" });
+  try {
+    expect(videoSourceUrl("./my clip.mp4")).toBe("/path/my%20clip.mp4");
+    expect(videoSourceUrl("#t=1")).toBe("/path/thread?mode=play#t=1");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("validates playback on browsers without URL.parse", () => {
   using parse = vi.spyOn(URL, "parse").mockImplementation(() => {
     throw new Error("URL.parse unavailable");

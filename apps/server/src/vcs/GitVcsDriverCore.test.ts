@@ -182,8 +182,8 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);
 
-    yield* TestClock.adjust("2 seconds");
-    const started = yield* Queue.takeAll(starts);
+    // Wait for both lanes to fill before checking which commands started.
+    const started = yield* Queue.takeBetween(starts, 6, 16);
     assert.deepStrictEqual([...started].toSorted(), [
       "background",
       "background",
