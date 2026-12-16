@@ -6,6 +6,7 @@ import {
   CommandId,
   ProjectId,
   SourceControlProviderKind,
+  SourceControlRepositoryError,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodePath from "@effect/platform-node/NodePath";
@@ -1792,6 +1793,159 @@ it.effect.each([
     assert.equal(result.cloneCleanup?.status, expected);
     assert.isNull(yield* tracker.get(projectId));
     assert.equal(yield* fs.exists(partial), phase === "replacement");
+  }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
+
+it.effect.each([
+  ["remove", "verification-close"],
+  ["cancel", "verification-close"],
+  ["retry", "verification-close"],
+  ["remove", "pending-open"],
+  ["remove", "removal-close"],
+] as const)("bounds %s while cleanup waits on %s", ([action, phase]) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const tracker = yield* ProjectCloneTracker.make.pipe(
+      Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+        ...service,
+        cloneRepository: () =>
+          action === "retry"
+            ? Effect.fail(
+                new SourceControlRepositoryError({
+                  operation: "cloneRepository",
+                  provider: SourceControlProviderKind.make("unknown"),
+                  detail: "Clone failed.",
+                }),
+              )
+            : Effect.never,
+      }),
+    );
+    const projectId = ProjectId.make("cleanup-timeout");
+    const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const destinationPath = path.join(parent, "checkout");
+    const input = {
+      projectId,
+      title: "repo",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      destinationPath,
+      remoteUrl: CLONE_URLS.url,
+    };
+    const hooks = { createProject: () => Effect.void, onCloned: () => Effect.void };
+    yield* tracker.start(input, hooks);
+    yield* Effect.yieldNow;
+    yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+    const partial = path.join(destinationPath, "partial");
+    yield* fs.writeFileString(partial, "original");
+
+    let count = 0;
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const wait = async () => {
+      entered.resolve();
+      await gate.promise;
+    };
+    const open = verifiedFiles.openPinnedDirectory;
+    const target = 1 + Number(action === "remove") + Number(phase === "verification-close");
+    const spy = vi
+      .spyOn(verifiedFiles, "openPinnedDirectory")
+      .mockImplementation(async (...args) => {
+        const pin = await open(...args);
+        if (args[0] !== destinationPath || ++count !== target) return pin;
+        if (phase === "pending-open") await wait();
+        return {
+          ...pin,
+          close: async () => {
+            if (phase !== "pending-open") await wait();
+            await pin.close();
+            closed.resolve();
+          },
+        };
+      });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        gate.resolve();
+        spy.mockRestore();
+      }),
+    );
+    const outcomes: Array<string | null> = [];
+    const commandId = CommandId.make("delete-timeout");
+    const remove = (committed: boolean) =>
+      tracker.discardAfter(
+        projectId,
+        () =>
+          Effect.succeed({
+            projectId,
+            committed,
+            readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+            settleCleanup: (outcome: string | null) =>
+              Effect.sync(() => {
+                outcomes.push(outcome);
+              }),
+          }),
+        commandId,
+      );
+    const request =
+      action === "remove"
+        ? remove(true).pipe(Effect.asVoid)
+        : action === "cancel"
+          ? tracker.cancel(projectId).pipe(Effect.asVoid)
+          : tracker.retry(projectId).pipe(Effect.flip, Effect.asVoid);
+    const pending = yield* request.pipe(Effect.forkChild);
+    yield* Effect.promise(() => entered.promise);
+    yield* TestClock.adjust("6 seconds");
+    const settled = yield* Fiber.await(pending).pipe(
+      Effect.timeoutOption("250 millis"),
+      TestClock.withLive,
+    );
+    try {
+      assert.equal(settled._tag, "Some");
+      yield* Fiber.join(pending);
+      if (action === "remove") {
+        assert.deepEqual(outcomes, ["unknown"]);
+        assert.deepEqual((yield* remove(false)).cloneCleanup, { status: "unknown" });
+      } else {
+        assert.equal((yield* tracker.get(projectId))?.retryBlocked, "cleanup-unknown");
+        assert.isTrue(yield* Effect.isFailure(tracker.retry(projectId)));
+      }
+      yield* tracker.start(
+        {
+          ...input,
+          projectId: ProjectId.make("other"),
+          destinationPath: path.join(parent, "other"),
+        },
+        hooks,
+      );
+      assert.isTrue(yield* Effect.isFailure(tracker.start(input, hooks)));
+      assert.isTrue(yield* Effect.isFailure(service.cloneRepository(input)));
+      const nested = path.join(destinationPath, "sub");
+      assert.isTrue(
+        yield* Effect.isFailure(service.cloneRepository({ ...input, destinationPath: nested })),
+      );
+      assert.isFalse(yield* fs.exists(nested));
+      if (phase === "removal-close" && HostProcess.Platform.defaultValue() !== "win32") {
+        const moved = path.join(parent, "moved");
+        yield* fs.rename(destinationPath, moved);
+        const child = path.join(moved, "new");
+        assert.isTrue(
+          yield* Effect.isFailure(service.cloneRepository({ ...input, destinationPath: moved })),
+        );
+        assert.isTrue(
+          yield* Effect.isFailure(service.cloneRepository({ ...input, destinationPath: child })),
+        );
+        assert.isFalse(yield* fs.exists(child));
+        yield* fs.rename(moved, destinationPath);
+      }
+    } finally {
+      gate.resolve();
+    }
+    yield* Effect.promise(() => closed.promise);
+    yield* Effect.yieldNow;
+    assert.equal(yield* fs.exists(partial), phase === "pending-open");
+    if (action === "remove") assert.deepEqual(outcomes, ["unknown"]);
+    else assert.equal((yield* tracker.get(projectId))?.retryBlocked, "cleanup-unknown");
   }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
 );
 

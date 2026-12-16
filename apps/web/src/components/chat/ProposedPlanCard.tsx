@@ -165,8 +165,8 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
           toastManager.add({
             type: "warning",
             timeout: 0,
-            title: gt`Plan saved, but its folder changed`,
-            description: gt`Check the location of ${{ path: result.value.relativePath }} before saving again.`,
+            title: gt`Plan written, but the saved file could not be verified`,
+            description: gt`Check the contents and location of ${{ path: result.value.relativePath }} before saving again.`,
           });
           return;
         }

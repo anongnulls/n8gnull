@@ -32,6 +32,7 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
+import { cleanupPending, cleanupPendingAtPath } from "../project/PendingCloneCleanup.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
@@ -95,7 +96,7 @@ const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
 
 /** A missing or replaced path says nothing about files in the original checkout. */
-class CloneDestinationUnconfirmed extends SourceControlRepositoryError {
+export class CloneDestinationUnconfirmed extends SourceControlRepositoryError {
   readonly destinationUnconfirmed = true;
 }
 
@@ -134,6 +135,7 @@ export class SourceControlRepositoryService extends Context.Service<
     readonly discardClone: (
       destinationPath: string,
       destinationIdentity: string,
+      signal?: AbortSignal,
     ) => Effect.Effect<void, SourceControlRepositoryError>;
     readonly publishRepository: (
       input: SourceControlPublishRepositoryInput,
@@ -616,6 +618,15 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const checkAvailable = Effect.fnUntraced(function* (destination: string, identity?: string) {
+    if (cleanupPending(destination, identity) || (yield* cleanupPendingAtPath(destination)))
+      return yield* new CloneDestinationUnconfirmed({
+        operation: "cloneRepository",
+        provider: SourceControlProviderKind.make("unknown"),
+        detail: "Cleanup is still in progress at the clone destination.",
+      });
+  });
+
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
     expected?: string,
@@ -647,6 +658,7 @@ export const make = Effect.gen(function* () {
 
     // Keep the original inode pinned across Git, postchecks and recovery,
     // even on filesystems where birth time falls back to mutable ctime.
+    yield* checkAvailable(destinationPath, expected);
     const pin = yield* acquireDestination(destinationPath, "cloneRepository", expected, release);
     const entries = yield* fileSystem.readDirectory(pin.directory, { recursive: false });
     if (entries.length > 0) {
@@ -657,6 +669,7 @@ export const make = Effect.gen(function* () {
       });
     }
 
+    yield* checkAvailable(destinationPath, pin.identity);
     return {
       destinationPath,
       destinationIdentity: pin.identity,
@@ -744,8 +757,9 @@ export const make = Effect.gen(function* () {
       destinationPath,
       "cloneRepository",
       destinationIdentity,
-      (cwd, cwdIdentity) =>
-        git
+      Effect.fnUntraced(function* (cwd: string, cwdIdentity: string) {
+        yield* checkAvailable(destinationPath, destinationIdentity);
+        return yield* git
           .execute({
             operation: "SourceControlRepositoryService.cloneRepository",
             cwd,
@@ -791,7 +805,8 @@ export const make = Effect.gen(function* () {
                 cause,
               });
             }),
-          ),
+          );
+      }),
     ).pipe(
       // Inspection runs inside the existing clone deadline, before the
       // uninterruptible exit notification. A blocked listing must not delay
@@ -891,6 +906,7 @@ export const make = Effect.gen(function* () {
   const discardClone = Effect.fn("SourceControlRepositoryService.discardClone")(function* (
     destinationPath: string,
     destinationIdentity: string,
+    signal?: AbortSignal,
   ) {
     const normalized = yield* normalizeDestinationPath(destinationPath);
     const unconfirmed = (cause?: unknown) =>
@@ -900,6 +916,11 @@ export const make = Effect.gen(function* () {
         detail: "The clone destination could not be verified during cleanup.",
         cause,
       });
+    // A caller can stop waiting during a native removal. Finish only the
+    // in-flight operation; never start another batch on a late read.
+    const stillActive = Effect.suspend(() =>
+      signal?.aborted ? Effect.fail(unconfirmed()) : Effect.void,
+    );
     const inspect = (directory: string) =>
       fileSystem.readDirectory(directory).pipe(Effect.mapError(unconfirmed));
     const verifyEmpty = isVerifiedEmpty(normalized, "discardClone", destinationIdentity).pipe(
@@ -908,13 +929,16 @@ export const make = Effect.gen(function* () {
     );
     // Always open the original directory before certifying cleanup. A missing
     // path could mean a move, even if the caller verified it just before commit.
+    yield* stillActive;
     yield* withDestination(
       normalized,
       "discardClone",
       destinationIdentity,
       (directory, cwdIdentity) =>
         Effect.gen(function* () {
+          yield* stillActive;
           const entries = yield* inspect(directory);
+          yield* stillActive;
           if (entries.length > 0 && !entries.includes(".git")) {
             return yield* new CloneDestinationUnconfirmed({
               operation: "discardClone",
@@ -929,6 +953,7 @@ export const make = Effect.gen(function* () {
             // Darwin cannot traverse /dev/fd/N. Recheck cwd in each child
             // and keep .git in its own invocation since rm continues on errors.
             const removeBatch = Effect.fnUntraced(function* (batch: readonly string[]) {
+              yield* stillActive;
               const cleanup = checkedCwdCommand(platform, cwdIdentity, "/bin/rm", [
                 "-rf",
                 ...batch.map((name) => "./" + name),
@@ -958,7 +983,11 @@ export const make = Effect.gen(function* () {
           }
           // Never unlink the checked directory and recreate it through an unchecked parent.
           const removeEntry = (entry: string) =>
-            fileSystem.remove(path.join(directory, entry), { recursive: true, force: true });
+            stillActive.pipe(
+              Effect.andThen(() =>
+                fileSystem.remove(path.join(directory, entry), { recursive: true, force: true }),
+              ),
+            );
           yield* Effect.forEach(contents, removeEntry, { discard: true });
           yield* removeEntry(".git");
         }),
@@ -984,6 +1013,7 @@ export const make = Effect.gen(function* () {
           ),
       ),
     );
+    yield* stillActive;
     yield* verifyEmpty;
   });
 
@@ -1117,8 +1147,8 @@ export const make = Effect.gen(function* () {
       );
     }),
     verifyCloneDestination,
-    discardClone: Effect.fnUntraced(function* (destinationPath, destinationIdentity) {
-      return yield* discardClone(destinationPath, destinationIdentity).pipe(
+    discardClone: Effect.fnUntraced(function* (destinationPath, destinationIdentity, signal) {
+      return yield* discardClone(destinationPath, destinationIdentity, signal).pipe(
         mapRepositoryError("discardClone", SourceControlProviderKind.make("unknown")),
       );
     }),

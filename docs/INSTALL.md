@@ -19,7 +19,7 @@ Ensure the following tools are installed before cloning the repository.
 
 The standard Node.js 26.15.0 build enables the experimental `node:ffi` module by default. No extra flags or `NODE_OPTIONS` are needed. The macOS desktop launcher clears `NODE_OPTIONS`. The server checks its native bindings at startup and warns if the runtime lacks FFI or a permission policy prevents access. Operations that require these checks stop if the bindings are unavailable.
 
-- On macOS, creating missing parent directories requires `mkdirat`. Selecting a folder such as `app` inside a cloned repository also requires FFI to verify the folder against the original checkout with `openat`, even when the destination and nested folder already exist.
+- On macOS, selecting the checkout root (`.`) in an existing empty destination needs no FFI. Creating missing parent directories requires `mkdirat`. Selecting a folder such as `app` inside a cloned repository also requires FFI to verify the folder against the original checkout with `openat`, even when the destination and nested folder already exist.
 - On Windows, workspace saves and clones require `kernel32.dll` bindings to hold directory handles. Use local drive paths without reparse points. Clones also require a filesystem that provides a native file ID for the destination directory.
 
 ### macOS (targets macOS 14 or later)
@@ -182,7 +182,21 @@ When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictl
 
 ## 7. Troubleshooting
 
-If Git finished but project registration failed, keep the completed checkout. Check the original folder and its contents, then restore a compatible runtime if the server reported missing FFI. Restarting the server alone does not register that checkout. Check whether the project already opens at the intended location. If needed, use **Add project** to select the existing local folder, including the nested folder you intended to open. Avoid cloning again into the populated folder.
+### Recover a completed checkout
+
+If Git finished but project registration failed, verify the original checkout on disk. Restore a compatible runtime if the server reported missing FFI. Restarting alone does not register the checkout.
+
+1. If the intended folder already has a usable project, open that project.
+2. If a failed project registration still owns the folder, preserve any threads and drafts you need first. Removing a project can delete its threads, including archived threads, and clear drafts. Use **Remove project** on the failed clone only after confirming the path and that the checkout completed. A completed checkout stays on disk. Removal can delete files in an unfinished clone.
+3. Once the folder is free, use **Add project** to select the existing folder or the intended nested folder. Avoid cloning again into the populated folder.
+
+### Workspace saves
+
+The editor requires a regular file with exactly one filesystem link. It refuses to save a hard-linked file even if all its names are inside the workspace. A write through one name would change every linked name, including any outside the workspace. Save your changes to a separate file with its own contents. To keep the names linked, edit with a tool that supports that workflow after checking every affected path.
+
+If a write succeeds but the editor cannot verify the saved file, for example because the file is write-only, the editor warns you and keeps the draft. Check the destination and its contents before saving again.
+
+### Other issues
 
 - **`scriptc` not found on macOS:** Install `scriptc@0.5.2` (`npm install --global scriptc@0.5.2`) and confirm `command -v scriptc` succeeds before running `just install` or `just build`.
 - **`Refusing to replace ...` / `Refusing to overwrite ...` during `just install`:** `N8GNULL_BIN_DIR` and `N8GNULL_APP_INSTALL_DIR` fail closed by design. Remove the existing symlink or `.app` bundle first, pick a fresh directory, or use `bash scripts/rebuild-app.sh` (without `N8GNULL_APP_INSTALL_DIR`) to replace `/Applications/n8gnull.app`.

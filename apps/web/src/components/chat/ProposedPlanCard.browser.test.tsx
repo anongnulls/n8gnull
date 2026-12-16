@@ -57,7 +57,9 @@ it("acknowledges the saved plan and warns when the destination changed", async (
   await page.getByRole("menuitem", { name: "Save to workspace" }).click();
   await page.getByRole("textbox", { name: "Workspace path" }).fill("plan.md");
   await page.getByRole("button", { name: "Save", exact: true }).click();
-  await expect.element(page.getByText("Plan saved, but its folder changed")).toBeVisible();
-  await expect.element(page.getByText(/Check the location of plan.md/)).toBeVisible();
+  await expect
+    .element(page.getByText("Plan written, but the saved file could not be verified"))
+    .toBeVisible();
+  await expect.element(page.getByText(/Check the contents and location of plan.md/)).toBeVisible();
   expect(writeFile).toHaveBeenCalledOnce();
 });

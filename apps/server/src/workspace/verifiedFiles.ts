@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeOS from "node:os";
+import * as Schema from "effect/Schema";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import { openDarwinDirectoryBinding } from "./darwinDirectory.ts";
@@ -19,9 +20,9 @@ const platform = HostProcess.Platform.defaultValue();
 // opens each component relative to a pinned directory through procfs.
 const noFollow = platform === "darwin" ? 0x20000000 : (NodeFS.constants.O_NOFOLLOW ?? 0);
 const safeFlags = noFollow | (NodeFS.constants.O_NONBLOCK ?? 0);
-// Linux O_PATH (not exposed by Node) only requires directory traversal
-// permission. Reading entries through /proc/self/fd still requires read access.
-const directoryAccess = platform === "linux" ? 1 << 21 : NodeFS.constants.O_RDONLY;
+// Linux O_PATH and Darwin O_SEARCH (O_EXEC | O_DIRECTORY) need only
+// traversal permission. Listing directory entries still requires read access.
+const directoryAccess = platform === "darwin" ? 0x40000000 : 1 << 21;
 const directoryFlags = directoryAccess | NodeFS.constants.O_DIRECTORY | safeFlags;
 
 function checkCanonical(name: string) {
@@ -309,7 +310,18 @@ export async function openVerifiedFile(canonicalPath: string): Promise<NodeFSP.F
   };
   const directory = NodePath.dirname(canonicalPath);
   // O_NOFOLLOW_ANY checks the full path in the open itself.
-  return platform === "darwin" ? open(directory) : withVerifiedDirectory(directory, open);
+  if (platform === "darwin") return open(directory);
+  // Ownership transfers to the caller only after the parent closes successfully.
+  let leaf: NodeFSP.FileHandle | undefined;
+  try {
+    return await withVerifiedDirectory(directory, async (pinned) => {
+      leaf = await open(pinned);
+      return leaf;
+    });
+  } catch (cause) {
+    await leaf?.close();
+    throw cause;
+  }
 }
 
 /** Duplicate the open file before closing its writer. Keep its identity live
@@ -323,15 +335,25 @@ function retainSavedFile(handle: NodeFSP.FileHandle, canonicalPath: string) {
   return () => NodeFS.closeSync(fd);
 }
 
-// A mode change and an edit that restores mtime can both change only ctime.
-// Compare bounded chunks only on that slow path, while the saved inode is pinned.
-async function matchesSavedContents(name: string, saved: NodeFS.BigIntStats, contents: string) {
+function sameVersion(a: NodeFS.BigIntStats, b: NodeFS.BigIntStats) {
+  return (
+    sameObject(a, b) &&
+    b.nlink === 1n &&
+    a.size === b.size &&
+    a.ctimeNs === b.ctimeNs &&
+    a.mtimeNs === b.mtimeNs
+  );
+}
+
+// The first post-write stat may already reflect someone else's edit.
+// Only a stable, byte-for-byte match can establish a confirmed version.
+async function verifiedContents(name: string, saved: NodeFS.BigIntStats, contents: string) {
   const file = await openVerifiedFile(name);
   try {
     const stat = await file.stat({ bigint: true });
-    if (!sameObject(saved, stat) || stat.size !== saved.size) return false;
+    if (!sameObject(saved, stat) || stat.nlink !== 1n || stat.size !== saved.size) return null;
     const expected = Buffer.from(contents);
-    if (stat.size !== BigInt(expected.length)) return false;
+    if (stat.size !== BigInt(expected.length)) return null;
     const buffer = Buffer.alloc(Math.min(expected.length, 64 * 1024));
     let offset = 0;
     while (offset < expected.length) {
@@ -345,14 +367,28 @@ async function matchesSavedContents(name: string, saved: NodeFS.BigIntStats, con
         !bytesRead ||
         !buffer.subarray(0, bytesRead).equals(expected.subarray(offset, offset + bytesRead))
       )
-        return false;
+        return null;
       offset += bytesRead;
     }
     const after = await file.stat({ bigint: true });
-    return after.nlink === 1n && after.ctimeNs === stat.ctimeNs;
+    return sameVersion(stat, after) ? after : null;
   } finally {
     await file.close();
   }
+}
+
+export class WorkspaceHardLinkedFileError extends Schema.TaggedError<WorkspaceHardLinkedFileError>()(
+  "WorkspaceHardLinkedFileError",
+  {},
+) {
+  override get message() {
+    return "Cannot save a hard-linked file. Save a separate copy or remove the extra links first.";
+  }
+}
+
+function requireWriteTarget(stat: NodeFS.BigIntStats) {
+  if (!stat.isFile() || stat.nlink === 0n) throw new Error("Cannot replace this file");
+  if (stat.nlink !== 1n) throw new WorkspaceHardLinkedFileError();
 }
 
 function saveDiagnostic(stage: string, cause: unknown) {
@@ -372,6 +408,7 @@ export async function writeVerifiedText(
 ) {
   checkCanonical(canonicalPath);
   let committed = false;
+  let created = false;
   let releasePin: (() => void) | undefined;
   const diagnostics: Array<ReturnType<typeof saveDiagnostic>> = [];
   let stage = "retain-file";
@@ -393,9 +430,7 @@ export async function writeVerifiedText(
         return null;
       },
     );
-    if (before && (!before.isFile() || before.nlink !== 1n)) {
-      throw new Error("Cannot replace this file");
-    }
+    if (before) requireWriteTarget(before);
     let checkBom = before !== null && !text.startsWith("\uFEFF");
     const flags = safeFlags | (before ? 0 : NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL);
     const handle = await NodeFSP.open(
@@ -410,7 +445,7 @@ export async function writeVerifiedText(
     });
     try {
       const stat = await verifyName(canonicalPath, handle, before ?? undefined);
-      if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Ambiguous write target");
+      requireWriteTarget(stat);
       let contents = text;
       if (checkBom) {
         const { buffer, bytesRead } = await handle.read(Buffer.alloc(3), 0, 3, 0);
@@ -419,6 +454,7 @@ export async function writeVerifiedText(
       await handle.truncate(0);
       await handle.writeFile(contents);
       committed = true;
+      created = before === null;
       releasePin = retainSavedFile(handle, canonicalPath);
       // The Windows reference was opened by name under a locked parent.
       // Compare it to the still-open writer before either can be replaced.
@@ -427,7 +463,7 @@ export async function writeVerifiedText(
           ? await verifyName(canonicalPath, handle)
           : await handle.stat({ bigint: true });
       stage = "release-directory";
-      return { replacesFile: before !== null, parent, saved, contents };
+      return { parent, saved, contents };
     } finally {
       // Preserve the original failure when the write itself failed.
       await handle.close().catch((cause) => {
@@ -449,6 +485,7 @@ export async function writeVerifiedText(
     return null;
   });
 
+  let confirmed: NodeFS.BigIntStats | null = null;
   const stillNamed = async () => {
     if (!result || !releasePin || diagnostics.length) return false;
     const { parent, saved } = result;
@@ -462,10 +499,12 @@ export async function writeVerifiedText(
       current.size !== saved.size
     )
       return false;
-    if (current.mtimeNs !== saved.mtimeNs || current.ctimeNs !== saved.ctimeNs) {
-      if (!(await matchesSavedContents(canonicalPath, saved, result.contents))) return false;
-      const after = await NodeFSP.lstat(canonicalPath, { bigint: true });
-      if (!sameObject(saved, after) || after.nlink !== 1n || after.mtimeNs !== current.mtimeNs)
+    if (!confirmed || !sameVersion(confirmed, current)) {
+      confirmed = await verifiedContents(canonicalPath, saved, result.contents);
+      if (
+        !confirmed ||
+        !sameVersion(confirmed, await NodeFSP.lstat(canonicalPath, { bigint: true }))
+      )
         return false;
     }
     // A symlink can be retargeted while the physical destination is checked.
@@ -477,7 +516,7 @@ export async function writeVerifiedText(
       return false;
     });
   return {
-    replacesFile: result?.replacesFile ?? false,
+    created,
     pathChanged: !(await checkDestination()),
     checkDestination,
     diagnostics,

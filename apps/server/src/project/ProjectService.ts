@@ -49,7 +49,9 @@ import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { cleanupPending, cleanupPendingAtPath } from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
+import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
 import {
   isMissingOrDisallowedDirectory,
@@ -474,10 +476,39 @@ export const make = Effect.gen(function* () {
     } = {},
   ) {
     const { projectId } = initial;
-    const { beforeCommit, verifyWorkspaceRoot, cloneCleanupDestination, deletionCascade } = options;
+    const { cloneCleanupDestination, deletionCascade } = options;
     const dispatchError = (cause: unknown) =>
       new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
     const workspaceRoot = initial.type === "project.delete" ? undefined : initial.workspaceRoot;
+    // Existing receipts skip both callbacks. A new root must be available
+    // before settings are written and still available when the transaction commits.
+    let refusal: ProjectInvalidError | undefined;
+    const requireAvailable = (pending: boolean) => {
+      if (!pending) return Effect.void;
+      refusal = new ProjectInvalidError({
+        projectId,
+        detail:
+          "This folder overlaps a clone being removed. Wait for cleanup to finish and try again.",
+      });
+      return Effect.fail(refusal);
+    };
+    const available =
+      workspaceRoot === undefined
+        ? undefined
+        : cleanupPendingAtPath(workspaceRoot).pipe(Effect.flatMap(requireAvailable));
+    const beforeCommit =
+      available === undefined
+        ? options.beforeCommit
+        : available.pipe(Effect.andThen(options.beforeCommit ?? Effect.void));
+    // Resolve aliases first. No additional filesystem waits may follow the
+    // clone validator's final checks of the pinned checkout and selected root.
+    const verifyWorkspaceRoot =
+      available === undefined || workspaceRoot === undefined
+        ? options.verifyWorkspaceRoot
+        : available.pipe(
+            Effect.andThen(options.verifyWorkspaceRoot ?? Effect.void),
+            Effect.andThen(() => requireAvailable(cleanupPending(workspaceRoot))),
+          );
     const planAndCommit = Effect.gen(function* () {
       const project = Option.getOrUndefined(yield* readRow(projectId, { includeDeleted: true }));
       let command = initial;
@@ -551,7 +582,13 @@ export const make = Effect.gen(function* () {
               planAndCommit,
             ),
       )
-      .pipe(Effect.mapError(dispatchError));
+      .pipe(
+        Effect.mapError((cause) =>
+          refusal !== undefined && cause._tag === "EventSinkWriteError" && cause.cause === refusal
+            ? refusal
+            : dispatchError(cause),
+        ),
+      );
     if (outcome === null) return false;
     if ("refused" in outcome) return yield* Effect.failCause(outcome.refused);
     const { receipt } = outcome;
@@ -900,8 +937,26 @@ export const make = Effect.gen(function* () {
         try: () => openPinnedDirectory(directory),
         catch: inspectionError(directory),
       });
+    // A native close may release its descriptor before reporting failure.
+    // Never retry it or propagate a native error that can expose a pathname.
+    const close = (handle: Awaited<ReturnType<typeof openPinnedDirectory>>) =>
+      Effect.tryPromise({
+        try: () => handle.close(),
+        catch: () =>
+          new ProjectOperationError({
+            operation: "normalize-workspace",
+            projectId,
+            cause: "Could not confirm clone directory handle release.",
+          }),
+      });
     const retain = (directory: string) =>
-      Effect.acquireRelease(open(directory), (handle) => Effect.promise(() => handle.close()));
+      Effect.acquireRelease(open(directory), (handle) =>
+        close(handle).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Could not release a retained clone directory handle."),
+          ),
+        ),
+      );
     const verify = (directory: string, matches: () => Promise<boolean>) =>
       Effect.tryPromise({ try: matches, catch: inspectionError(directory) }).pipe(
         Effect.flatMap((same) => (same ? Effect.void : Effect.fail(changed()))),
@@ -914,9 +969,7 @@ export const make = Effect.gen(function* () {
       // A requested folder can be a symlink in the checkout. Only select a
       // real directory below the repository, excluding Git's own metadata.
       const nested =
-        subdirectory !== null &&
-        !path.isAbsolute(subdirectory) &&
-        !subdirectory.split(/[\\/]/u).some((part) => /^(?:\.\.|\.git|git~\d+)$/iu.test(part))
+        selectsCloneSubdirectory(subdirectory) && !path.isAbsolute(subdirectory)
           ? path.resolve(checkout, subdirectory)
           : null;
       const selected =
@@ -983,14 +1036,13 @@ export const make = Effect.gen(function* () {
     });
     // Finish the temporary traversal and close before entering the write
     // transaction. Inside it, recheck both names and their relationship.
-    const traverse = Effect.acquireUseRelease(
-      open(checkout),
-      (pin) =>
-        pin.identity === destinationIdentity
-          ? Effect.void
-          : Effect.fail(inspectionError(checkout)(changed())),
-      (pin) => Effect.promise(() => pin.close()),
-    );
+    const traverse = Effect.gen(function* () {
+      // The bounded reader runs uninterruptibly from open through close.
+      // Report a failed close before admitting the write.
+      const pin = yield* open(checkout);
+      yield* close(pin);
+      if (pin.identity !== destinationIdentity) return yield* inspectionError(checkout)(changed());
+    });
     // A response read can fail after commit. The clone worker needs only
     // the root it verified and committed, never a rehydrated project.
     const committedRoot = yield* commitUpdate(

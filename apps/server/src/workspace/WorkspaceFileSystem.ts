@@ -29,9 +29,14 @@ import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
-import { openVerifiedFile, writeVerifiedText } from "./verifiedFiles.ts";
+import {
+  openVerifiedFile,
+  writeVerifiedText,
+  WorkspaceHardLinkedFileError,
+} from "./verifiedFiles.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
+const isHardLinkedFile = Schema.is(WorkspaceHardLinkedFileError);
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
 // Reading a file whose bytes never arrive (macOS evicted it to iCloud and the sync is stalled) holds a
 // libuv pool thread until the OS answers; no timeout or interruption frees it. Two lanes leave half of
@@ -125,6 +130,7 @@ export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceFilePathEscapeError,
   WorkspacePathNotFileError,
   WorkspaceBinaryFileError,
+  WorkspaceHardLinkedFileError,
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
@@ -641,23 +647,25 @@ export const make = Effect.gen(function* () {
       Effect.tryPromise({
         try: () => writeVerifiedText(realTargetPath, input.contents, target.requestedPath),
         catch: (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: realTargetPath,
-            operation: "write-file",
-            cause,
-          }),
+          isHardLinkedFile(cause)
+            ? cause
+            : new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "write-file",
+                cause,
+              }),
       }),
       (save) =>
         Effect.gen(function* () {
           let pathChanged = save.pathChanged;
           // Only new files require a refresh. It can outlast the write itself,
           // so keep the reference and verify the name again before returning.
-          if (!pathChanged && !save.replacesFile) {
+          if (save.created) {
             yield* workspaceEntries.refresh(input.cwd);
-            pathChanged = !(yield* Effect.promise(save.checkDestination));
+            if (!pathChanged) pathChanged = !(yield* Effect.promise(save.checkDestination));
           }
           return { pathChanged, diagnostics: save.diagnostics };
         }),

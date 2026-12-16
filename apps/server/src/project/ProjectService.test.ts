@@ -25,6 +25,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
@@ -44,6 +45,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as verifiedFiles from "../workspace/verifiedFiles.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
+import { reserveCleanup } from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -1414,6 +1416,83 @@ it.effect("rejects a checkout moved during the final relative child lookup", () 
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect.each(["temporary checkout", "retained checkout", "retained subfolder"] as const)(
+  "reports a rejected clone %s close once without exposing the native error",
+  (phase) =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.make;
+      const { app, clone, finish } = yield* registeredClone(service);
+      const checkout = clone.workspaceRoot;
+      const marker = "sensitive-native-close-detail";
+      const logs: string[] = [];
+      const warned = Promise.withResolvers<void>();
+      const logger = Logger.make(({ message, logLevel, cause }) => {
+        if (logLevel !== "Warn") return;
+        logs.push(String(message) + Cause.pretty(cause));
+        warned.resolve();
+      });
+      const open = verifiedFiles.openPinnedDirectory;
+      let checkoutOpens = 0;
+      let attempts = 0;
+      const spy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          const pin = await open(...args);
+          const kind =
+            args[0] === app
+              ? "retained subfolder"
+              : ++checkoutOpens === 1
+                ? "retained checkout"
+                : "temporary checkout";
+          if (kind !== phase) return pin;
+          return {
+            ...pin,
+            close: async () => {
+              attempts++;
+              await pin.close();
+              throw new Error(`${marker} at ${args[0]}`);
+            },
+          };
+        });
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+      const result = yield* finish.pipe(
+        Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+        Effect.exit,
+      );
+      const readRoot = service
+        .getById(clone.projectId)
+        .pipe(Effect.map((project) => Option.getOrThrow(project).workspaceRoot));
+      if (phase === "temporary checkout") {
+        assert.isTrue(Exit.isFailure(result));
+        if (Exit.isFailure(result)) {
+          assert.isFalse(Cause.hasDies(result.cause));
+          assert.isTrue(Cause.hasFails(result.cause));
+          const error = Cause.squash(result.cause);
+          assert.propertyVal(error, "_tag", "ProjectOperationError");
+          const diagnostic = Cause.pretty(result.cause) + JSON.stringify(error);
+          assert.notInclude(diagnostic, marker);
+          assert.notInclude(diagnostic, checkout);
+        }
+        assert.equal(yield* readRoot, checkout);
+        spy.mockRestore();
+        // The rejected verification must not consume this attempt's receipt.
+        assert.equal(yield* finish, app);
+      } else {
+        assert.deepEqual(result, Exit.succeed(app));
+        yield* Effect.promise(() => warned.promise).pipe(
+          Effect.timeoutOption("500 millis"),
+          TestClock.withLive,
+        );
+        assert.lengthOf(logs, 1);
+        assert.include(logs[0]!, "Could not release a retained clone directory handle.");
+        assert.notInclude(logs[0]!, marker);
+        assert.notInclude(logs[0]!, checkout);
+        assert.equal(yield* readRoot, app);
+      }
+      assert.equal(attempts, 1);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 const holdPinClose = Effect.fnUntraced(function* (directory: string, skip: number) {
   const entered = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
@@ -1605,6 +1684,145 @@ it.effect.each(["checkout", "subdirectory"])(
       yield* fs.rename(moved, target);
       assert.equal(yield* finish, app);
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect.each(["/pending", "/pending/checkout", "/pending/checkout/app"])(
+  "blocks registration of %s during pending clone cleanup without rejecting receipt replays",
+  (workspaceRoot) =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.make;
+      const projectId = ProjectId.make("pending-registration");
+      const create = service.create({
+        projectId,
+        workspaceRoot,
+        title: "Pending",
+        commandId: CommandId.make("pending-create"),
+      });
+      const move = service.update({
+        projectId,
+        workspaceRoot,
+        commandId: CommandId.make("pending-move"),
+      });
+      const reserve = Effect.acquireRelease(
+        Effect.sync(() => reserveCleanup("/pending/checkout", "held")),
+        (release) => Effect.sync(release),
+      );
+      const release = yield* reserve;
+      assert.equal((yield* Effect.flip(create))._tag, "ProjectInvalidError");
+      assert.isTrue(Option.isNone(yield* service.getById(projectId)));
+      release();
+      assert.equal((yield* create).workspaceRoot, workspaceRoot);
+
+      const away = (id: string) =>
+        service.update({
+          projectId,
+          workspaceRoot: "/pending/checkout-other",
+          commandId: CommandId.make(id),
+        });
+      yield* away("move-away");
+      const resume = yield* reserve;
+      assert.equal((yield* Effect.flip(move))._tag, "ProjectInvalidError");
+      assert.equal(
+        Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot,
+        "/pending/checkout-other",
+      );
+      resume();
+      assert.equal((yield* move).workspaceRoot, workspaceRoot);
+
+      yield* away("move-again");
+      yield* reserve;
+      assert.equal((yield* create).workspaceRoot, "/pending/checkout-other");
+      assert.equal((yield* move).workspaceRoot, "/pending/checkout-other");
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect.each(["at registration", "before commit", "through an aliased child"])(
+  "blocks a moved checkout under pending cleanup %s",
+  (phase) =>
+    Effect.gen(function* () {
+      // The Windows handle prevents this move for the lifetime of the reservation.
+      if (yield* HostProcess.isWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "registration-alias-" }),
+      );
+      const checkout = path.join(parent, "checkout");
+      const moved = path.join(parent, "moved");
+      yield* fs.makeDirectory(checkout);
+      const pin = yield* pinCheckout(checkout);
+      const release = reserveCleanup(checkout, pin.identity);
+      yield* Effect.addFinalizer(() => Effect.sync(release));
+      const sink = yield* EventSink.EventSinkV2;
+      let renamed = false;
+      const move = Effect.gen(function* () {
+        if (renamed) return;
+        yield* fs.rename(checkout, moved);
+        renamed = true;
+      });
+      if (phase !== "before commit") yield* move;
+      let workspaceRoot = moved;
+      if (phase === "through an aliased child") {
+        const child = path.join(moved, "app");
+        yield* fs.makeDirectory(child);
+        workspaceRoot = path.join(parent, "alias");
+        yield* fs.symlink(child, workspaceRoot);
+      }
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, {
+          ...sink,
+          commitProjectCommand: (input) =>
+            sink.commitProjectCommand(
+              phase === "before commit" ? { ...input, beforeCommit: move } : input,
+            ),
+        }),
+      );
+      const projectId = ProjectId.make("held-checkout");
+      const register = service.create({
+        projectId,
+        commandId: CommandId.make("register-moved-checkout"),
+        title: "Moved checkout",
+        workspaceRoot,
+      });
+      assert.equal((yield* Effect.flip(register))._tag, "ProjectInvalidError");
+      assert.isTrue(renamed);
+      assert.isTrue(Option.isNone(yield* service.getById(projectId)));
+      release();
+      assert.equal((yield* register).workspaceRoot, workspaceRoot);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("rolls back a registration if pending clone cleanup starts during beforeCommit", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const projectId = ProjectId.make("cleanup-race");
+    const workspaceRoot = "/cleanup-race";
+    let release: (() => void) | undefined;
+    yield* Effect.addFinalizer(() => Effect.sync(() => release?.()));
+    const service = yield* ProjectService.make.pipe(
+      Effect.provideService(EventSink.EventSinkV2, {
+        ...sink,
+        commitProjectCommand: (input) =>
+          sink.commitProjectCommand({
+            ...input,
+            // Simulate cleanup starting between the first guard and the transaction.
+            beforeCommit: Effect.sync(() => {
+              release ??= reserveCleanup(workspaceRoot, "late");
+            }),
+          }),
+      }),
+    );
+    const register = service.create({
+      projectId,
+      title: "Registration",
+      workspaceRoot,
+      commandId: CommandId.make("registration-race"),
+    });
+    assert.equal((yield* Effect.flip(register))._tag, "ProjectInvalidError");
+    assert.isTrue(Option.isNone(yield* service.getById(projectId)));
+    release?.();
+    assert.equal((yield* register).workspaceRoot, workspaceRoot);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
 it.effect("serializes two projects claiming the same workspace root", () =>

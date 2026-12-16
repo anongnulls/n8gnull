@@ -123,8 +123,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         const dismissFailure = visibleFailures.get(key);
         visibleFailures.delete(key);
         dismissFailure?.();
-        // The bytes reached the moved file. Confirming the old name would
-        // refresh it and let a replacement file displace this unsaved draft.
+        // Confirming an unverified save could replace this draft with different bytes.
         if (changedPaths.has(key)) return false;
         return deps.confirm(target, contents);
       },
@@ -235,7 +234,7 @@ const fileSaveSessions = createFileSaveSessions({
       title: m(msg`Autosave paused for ${{ relativePath }}`),
       description: m(
         msg(
-          "The last save completed, but the folder changed. Copy any newer edits, then reload the app and check the file location.",
+          "The last write completed, but the saved file could not be verified. Copy your draft before reloading the app, then check the file and its location.",
         ),
       ),
       onRemove: onDismissed,

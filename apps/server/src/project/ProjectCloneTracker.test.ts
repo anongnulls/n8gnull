@@ -105,9 +105,52 @@ function makeHarness(options?: {
 }
 
 describe("ProjectCloneTracker", () => {
-  it.effect.each(["darwin", "win32"] as const)(
-    "reports missing %s FFI before creating a nested project or invoking Git",
-    (platform) => {
+  it.effect.each([".", "./", ".//./"] as const)(
+    "allows an existing macOS checkout root %s without FFI on start and retry",
+    (subdirectory) => {
+      let launches = 0;
+      const harness = makeHarness({
+        clone: (input) =>
+          Effect.suspend(() =>
+            ++launches === 1
+              ? Effect.fail(destinationError)
+              : Effect.succeed({
+                  cwd: input.destinationPath,
+                  remoteUrl: input.remoteUrl!,
+                  repository: null,
+                }),
+          ),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        const native = process.getBuiltinModule;
+        const stub = vi
+          .spyOn(process, "getBuiltinModule")
+          .mockImplementation(((id: string) =>
+            id === "node:ffi" ? undefined : native(id)) as typeof process.getBuiltinModule);
+        try {
+          yield* tracker.start({ ...startInput, subdirectory }, harness.hooks);
+          yield* Effect.yieldNow;
+          expect((yield* tracker.get(projectId))?.phase).toBe("failed");
+          expect(yield* tracker.retry(projectId)).toBe(true);
+          yield* Effect.yieldNow;
+          expect((yield* tracker.get(projectId))?.phase).toBe("done");
+          expect(stub).not.toHaveBeenCalledWith("node:ffi");
+        } finally {
+          stub.mockRestore();
+        }
+      }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, "darwin"));
+    },
+  );
+
+  it.effect.each([
+    { platform: "darwin", subdirectory: "app" },
+    { platform: "darwin", subdirectory: "./app" },
+    { platform: "win32", subdirectory: "app" },
+    { platform: "win32", subdirectory: "." },
+  ] as const)(
+    "reports missing $platform FFI for $subdirectory before creating a project or invoking Git",
+    ({ platform, subdirectory }) => {
       const prepare = vi.fn(() => Effect.succeed("test-directory"));
       const harness = makeHarness({ prepareIdentity: prepare });
       return Effect.gen(function* () {
@@ -119,7 +162,7 @@ describe("ProjectCloneTracker", () => {
             id === "node:ffi" ? undefined : native(id)) as typeof process.getBuiltinModule);
         try {
           const error = yield* Effect.flip(
-            tracker.start({ ...startInput, subdirectory: "app" }, harness.hooks),
+            tracker.start({ ...startInput, subdirectory }, harness.hooks),
           );
           expect(error.message).toContain("node:ffi");
           expect(prepare).not.toHaveBeenCalled();
@@ -157,7 +200,10 @@ describe("ProjectCloneTracker", () => {
       const snapshot = yield* tracker.get(projectId);
       expect(snapshot?.retryBlocked).toBe("checkout-complete");
       expect(snapshot?.error).toContain("node:ffi");
-      expect(snapshot?.error).toContain("Add project");
+      expect(snapshot?.error).toContain("already usable");
+      expect(snapshot?.error).toContain("threads and drafts");
+      expect(snapshot?.error).toMatch(/remove the failed project registration.*Add project/u);
+      expect(snapshot?.error).toContain("completed checkout stays on disk");
       const refusal = yield* Effect.flip(
         ProjectCloneTracker.rejectCommandsDuringClone(tracker, {
           type: "thread.create",
@@ -1002,6 +1048,89 @@ describe("ProjectCloneTracker", () => {
       }).pipe(Effect.provide(harness.layer));
     },
   );
+
+  it.effect("retains a timed-out removal's pin and claim until the worker exits", () => {
+    const entered = Deferred.makeUnsafe<void>();
+    const gate = Deferred.makeUnsafe<void>();
+    const released = Deferred.makeUnsafe<void>();
+    let expired = false;
+    let count = 0;
+    const harness = makeHarness({
+      clone: () => Effect.never,
+      discard: (_path, _identity, signal) =>
+        Effect.gen(function* () {
+          count++;
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(gate);
+          expired = signal?.aborted === true;
+        }),
+      release: () => {
+        Deferred.doneUnsafe(released, Effect.void);
+      },
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      const deletion = (committed: boolean) =>
+        tracker.discardAfter(
+          projectId,
+          () => Effect.succeed(receipt(projectId, committed)),
+          deleteId,
+        );
+      const pending = yield* deletion(true).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      try {
+        yield* TestClock.adjust("6 seconds");
+        expect((yield* Fiber.join(pending)).cloneCleanup).toEqual({ status: "unknown" });
+        expect(yield* Deferred.isDone(released)).toBe(false);
+        expect(yield* Effect.isFailure(tracker.start(startInput, harness.hooks))).toBe(true);
+        expect((yield* deletion(false)).cloneCleanup).toEqual({ status: "unknown" });
+      } finally {
+        yield* Deferred.succeed(gate, undefined);
+      }
+      yield* Deferred.await(released);
+      expect(expired).toBe(true);
+      yield* tracker.start(startInput, harness.hooks);
+      expect((yield* deletion(false)).cloneCleanup).toEqual({ status: "unknown" });
+      expect((yield* tracker.get(projectId))?.phase).toBe("running");
+      expect(count).toBe(1);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("bounds the final Retry inspection after a confirmed discard", () => {
+    const entered = Deferred.makeUnsafe<void>();
+    const gate = Deferred.makeUnsafe<void>();
+    let attempts = 0;
+    const harness = makeHarness({
+      clone: () => Effect.fail(destinationError),
+      verify: () =>
+        Effect.gen(function* () {
+          attempts++;
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(gate);
+        }).pipe(Effect.uninterruptible),
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      const retry = yield* tracker.retry(projectId).pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+      yield* TestClock.adjust("6 seconds");
+      const settled = yield* Fiber.await(retry).pipe(
+        Effect.timeoutOption("250 millis"),
+        TestClock.withLive,
+      );
+      yield* Deferred.succeed(gate, undefined);
+      const exit = yield* Fiber.await(retry);
+      expect(settled._tag).toBe("Some");
+      expect(exit._tag).toBe("Failure");
+      expect(yield* tracker.retry(projectId)).toBe(true);
+      expect(attempts).toBe(2);
+      expect(harness.discarded).toEqual([startInput.destinationPath]);
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   it.effect("retires the pin after retry cleanup even if fresh verification fails", () => {
     let releases = 0;

@@ -2,7 +2,8 @@ import "~/index.css";
 import { page } from "vite-plus/test/browser";
 import { ToastProvider } from "../ui/toast";
 import { render, fakeTimers } from "../../../test/render";
-import { type AuthSessionState, EnvironmentId } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
+import { type AuthSessionState, EnvironmentId, ProjectWriteFileError } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -34,6 +35,7 @@ import {
 } from "./projectFilesQueryState";
 import { changeFileSaveSession, useFileSaveSession } from "./fileSaveSessions";
 
+const decodeWriteError = Schema.decodeUnknownSync(ProjectWriteFileError);
 const target = {
   environmentId: EnvironmentId.make("file-save-sessions-browser"),
   cwd: "/workspace",
@@ -109,7 +111,7 @@ it("keeps the draft over replacement file contents and warns when autosave pause
     changeFileSaveSession(file, "committed");
     await expect.element(page.getByText("Autosave paused for README.md")).toBeVisible();
     await expect
-      .element(page.getByText(/The last save completed, but the folder changed/))
+      .element(page.getByText(/The last write completed, but the saved file could not be verified/))
       .toBeVisible();
     expect(getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.contents).toBe(
       "committed",
@@ -122,6 +124,39 @@ it("keeps the draft over replacement file contents and warns when autosave pause
     await expect.element(page.getByText("committed", { exact: true })).toBeVisible();
     expect(onPendingChange).toHaveBeenLastCalledWith("README.md", true);
     expect(runAtomCommand).toHaveBeenCalledOnce();
+  } finally {
+    clearProjectFileQueryData(environmentId, cwd, relativePath);
+  }
+});
+
+it("shows the hard-link refusal and keeps the editor draft pending", async () => {
+  const file = { ...target, cwd: "/linked" };
+  const { environmentId, cwd, relativePath } = file;
+  const message =
+    "Cannot save a hard-linked file. Save a separate copy or remove the extra links first.";
+  const error = decodeWriteError({
+    _tag: "ProjectWriteFileError",
+    cwd,
+    relativePath,
+    failure: "operation_failed",
+    operation: "write-file",
+    message,
+  });
+  runAtomCommand.mockReset().mockResolvedValue(AsyncResult.fail(error));
+  await using _screen = await render(
+    <ToastProvider>
+      <EditorSurface file={file} />
+    </ToastProvider>,
+  );
+  try {
+    setProjectFileQueryData(environmentId, cwd, relativePath, "draft");
+    changeFileSaveSession(file, "draft");
+    await expect.element(page.getByText("Could not save file")).toBeVisible();
+    await expect.element(page.getByText(message)).toBeVisible();
+    expect(getUnsavedProjectFileQueryData(environmentId, cwd, relativePath)?.contents).toBe(
+      "draft",
+    );
+    expect(onPendingChange).toHaveBeenLastCalledWith("README.md", true);
   } finally {
     clearProjectFileQueryData(environmentId, cwd, relativePath);
   }

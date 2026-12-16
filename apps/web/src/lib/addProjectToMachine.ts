@@ -235,12 +235,12 @@ export async function addProjectToMachine(
         failed.push(`${read.relativePath}: ${failureMessage(written)}`);
       } else if (written.value.pathChanged) {
         const warning = m(
-          msg`Saved ${{ path: written.value.relativePath }}, but its folder changed. Check the destination before copying more files.`,
+          msg`Wrote ${{ path: written.value.relativePath }}, but the saved file could not be verified. Check the destination before copying more files.`,
         );
         const failures = [warning, ...failed];
         setFileCopy(copyKey, {
           phase: "failed",
-          title: msg("File transfer stopped because the destination changed"),
+          title: msg("File transfer stopped because verification failed"),
           failures,
         });
         if (options) throw new Error(failures.join("\n"));

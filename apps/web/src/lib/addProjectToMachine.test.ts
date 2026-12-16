@@ -108,7 +108,9 @@ describe("addProjectToMachine", () => {
     if (files.length === 0) {
       await expect(added).resolves.toBe(reusedId);
     } else {
-      await expect(added).rejects.toThrow("Saved first.txt, but its folder changed");
+      await expect(added).rejects.toThrow(
+        "Wrote first.txt, but the saved file could not be verified",
+      );
       expect(copyFile).toHaveBeenCalledOnce();
     }
   });

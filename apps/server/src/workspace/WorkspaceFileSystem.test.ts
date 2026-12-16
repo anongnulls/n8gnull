@@ -307,6 +307,8 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
     "directory close",
     "write failure",
     "chmod",
+    "before saved stat",
+    "after comparison",
     "external edit",
     "restored mtime",
     "replacement",
@@ -349,18 +351,21 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             const handle = await original(name, ...args);
             const basename = path.basename(String(name));
             const close = handle.close.bind(handle);
-            if (basename === "status.txt") {
+            if (basename === "status.txt" && writes === 0) {
               const write = handle.writeFile.bind(handle);
               handle.writeFile = async (...data) => {
                 if (change === "write failure") throw new Error("Write failed");
                 await write(...data);
-                if (change === "restored mtime") await handle.utimes(fixedTime, fixedTime);
+                if (change === "before saved stat") await NodeFSP.writeFile(target, "other");
+                if (change === "restored mtime" || change === "after comparison")
+                  await handle.utimes(fixedTime, fixedTime);
                 writes++;
               };
               handle.close = async () => {
                 await close();
                 if (change === "file close") throw new Error("File close failed");
-                if (change === "chmod") await NodeFSP.chmod(target, 0o644);
+                if (change === "chmod" || change === "after comparison")
+                  await NodeFSP.chmod(target, 0o644);
                 if (change === "external edit") await NodeFSP.writeFile(target, "other");
                 if (change === "restored mtime" && !changed) {
                   changed = true;
@@ -371,6 +376,12 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
                   await NodeFSP.unlink(target);
                   await NodeFSP.writeFile(target, "saved");
                 }
+              };
+            } else if (basename === "status.txt" && change === "after comparison") {
+              handle.close = async () => {
+                await close();
+                await NodeFSP.writeFile(target, "other");
+                await NodeFSP.utimes(target, fixedTime, fixedTime);
               };
             } else if (basename === "docs" && change === "directory close") {
               handle.close = async () => {
@@ -392,7 +403,11 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             const result = outcome.value;
             expect(writes).toBe(1);
             expect(yield* fs.readFileString(target)).toBe(
-              change === "external edit" || change === "restored mtime" ? "other" : "saved",
+              ["before saved stat", "after comparison", "external edit", "restored mtime"].includes(
+                change,
+              )
+                ? "other"
+                : "saved",
             );
             if (change === "alias") expect(yield* fs.readFileString(alias)).toBe("other");
             if (change === "chmod") {
@@ -447,6 +462,73 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       }),
   );
 
+  for (const phase of ["writer", "parent"]) {
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      `refreshes committed creations despite a close failure (${phase})`,
+      () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const entries = yield* WorkspaceEntries.WorkspaceEntries;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const cwd = yield* fs.realPath(yield* makeTempDir);
+          const relativePath = "notes/new.txt";
+          const refresh = vi.spyOn(entries, "refresh").mockReturnValue(Effect.void);
+          const open = vi.mocked(NodeFSP.open);
+          const original = open.getMockImplementation()!;
+          let written = false;
+          open.mockImplementation(async (name, ...args) => {
+            const handle = await original(name, ...args);
+            const basename = path.basename(String(name));
+            if (basename === "new.txt") written = true;
+            if (basename === (phase === "writer" ? "new.txt" : "notes")) {
+              const close = handle.close.bind(handle);
+              handle.close = async () => {
+                await close();
+                if (written) throw new Error("Close failed");
+              };
+            }
+            return handle;
+          });
+          try {
+            for (const contents of ["created", "overwritten"]) {
+              written = false;
+              const result = yield* service.writeFile({ cwd, relativePath, contents });
+              expect(result).toEqual({ relativePath, pathChanged: true });
+              expect(yield* fs.readFileString(path.join(cwd, relativePath))).toBe(contents);
+              expect(refresh).toHaveBeenCalledOnce();
+            }
+          } finally {
+            open.mockImplementation(original);
+            refresh.mockRestore();
+          }
+        }),
+    );
+  }
+
+  it.effect("rejects a hard-linked save with a specific explanation", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* makeTempDir;
+      const relativePath = "original.txt";
+      const file = path.join(cwd, relativePath);
+      const other = path.join(cwd, "other.txt");
+      yield* writeTextFile(cwd, relativePath, "unchanged");
+      yield* Effect.promise(() => NodeFSP.link(file, other));
+      const error = yield* service
+        .writeFile({ cwd, relativePath, contents: "edited" })
+        .pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "WorkspaceHardLinkedFileError",
+        message: expect.stringContaining("hard-linked file"),
+      });
+      expect(yield* fs.readFileString(file)).toBe("unchanged");
+      expect(yield* fs.readFileString(other)).toBe("unchanged");
+    }),
+  );
+
   it.effect("rechecks a newly created file after the workspace refresh", () =>
     Effect.gen(function* () {
       const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
@@ -474,8 +556,8 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
     }),
   );
 
-  it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(
-    "reads a file beneath an execute-only ancestor",
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "reads, overwrites and creates files beneath a search-only ancestor",
     () =>
       Effect.gen(function* () {
         const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
@@ -485,10 +567,17 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         yield* writeTextFile(cwd, relativePath, "readable");
         const ancestor = path.join(cwd, "restricted");
         yield* Effect.promise(() => NodeFSP.chmod(ancestor, 0o111));
-        const result = yield* service
-          .readFile({ cwd, relativePath })
-          .pipe(Effect.ensuring(Effect.promise(() => NodeFSP.chmod(ancestor, 0o700))));
-        expect(result.contents).toBe("readable");
+        try {
+          expect((yield* service.readFile({ cwd, relativePath })).contents).toBe("readable");
+          for (const name of [relativePath, "restricted/docs/new/file.txt"]) {
+            expect(
+              yield* service.writeFile({ cwd, relativePath: name, contents: "edited" }),
+            ).toEqual({ relativePath: name });
+            expect((yield* service.readFile({ cwd, relativePath: name })).contents).toBe("edited");
+          }
+        } finally {
+          yield* Effect.promise(() => NodeFSP.chmod(ancestor, 0o700));
+        }
       }),
   );
 
@@ -503,9 +592,10 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         yield* writeTextFile(cwd, relativePath, "original");
         const target = path.join(cwd, relativePath);
         yield* Effect.promise(() => NodeFSP.chmod(target, 0o200));
-        yield* service
+        const result = yield* service
           .writeFile({ cwd, relativePath, contents: "updated" })
           .pipe(Effect.ensuring(Effect.promise(() => NodeFSP.chmod(target, 0o600))));
+        if (process.getuid?.() !== 0) expect(result).toEqual({ relativePath, pathChanged: true });
         expect((yield* service.readFile({ cwd, relativePath })).contents).toBe("updated");
       }),
   );
