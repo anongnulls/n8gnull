@@ -207,23 +207,29 @@ export const make = Effect.gen(function* () {
 
   // A cached result can outlive a link or its target. Recheck the canonical
   // destination before returning paths, metadata or matching lines.
-  const visible = Effect.fnUntraced(function* (root: string, candidate: string) {
+  const visible = Effect.fnUntraced(function* (
+    root: string,
+    candidate: string,
+    kind: ProjectEntry["kind"],
+  ) {
     const real = yield* Effect.promise(() => NodeFSP.realpath(candidate).catch(() => null));
     if (!real || policy.isInternal(real) || isNetworkPath(real)) return false;
     if (!KnownWorkspaces.isWithinRoot(path, real, root) && !(yield* known.contains(real)))
       return false;
     return yield* Effect.promise(() =>
       NodeFSP.lstat(real).then(
-        (stat) => stat.isDirectory() || (stat.isFile() && stat.nlink === 1),
+        (stat) => (kind === "directory" ? stat.isDirectory() : stat.isFile() && stat.nlink === 1),
         () => false,
       ),
     );
   });
-  const filterPaths = <A extends { readonly path: string }>(
+  const filterPaths = <A extends { readonly path: string; readonly kind?: ProjectEntry["kind"] }>(
     root: string,
     items: ReadonlyArray<A>,
   ) =>
-    Effect.filter(items, (item) => visible(root, path.join(root, item.path)), { concurrency: 16 });
+    Effect.filter(items, (item) => visible(root, path.join(root, item.path), item.kind ?? "file"), {
+      concurrency: 16,
+    });
 
   const normalizeWorkspaceRoot = Effect.fn("WorkspaceEntries.normalizeWorkspaceRoot")(function* (
     cwd: string,
@@ -353,9 +359,13 @@ export const make = Effect.gen(function* () {
         }
       }
 
-      const allowed = yield* Effect.filter(entries, (entry) => visible(root, entry.fullPath), {
-        concurrency: 16,
-      });
+      const allowed = yield* Effect.filter(
+        entries,
+        (entry) => visible(root, entry.fullPath, "directory"),
+        {
+          concurrency: 16,
+        },
+      );
       return {
         parentPath,
         entries: allowed.toSorted((left, right) =>
@@ -752,29 +762,51 @@ export const make = Effect.gen(function* () {
     // Filter while streaming so files past any output size stay reachable by search,
     // and keep only the first paths in sort order to bound memory.
     const query = input.query?.toLowerCase() ?? "";
-    let paths: Array<string> = [];
+    let files: Array<{ path: string; byteLength: number }> = [];
     let truncated = false;
     let pending = Buffer.alloc(0);
-    const keepSmallest = () => {
-      paths = paths.toSorted();
-      if (paths.length > IGNORED_FILES_LIMIT) {
-        truncated = true;
-        paths = paths.slice(0, IGNORED_FILES_LIMIT);
-      }
-    };
-    const onStdoutChunk = (chunk: Uint8Array) => {
+    const consumeStdoutChunk = Effect.fnUntraced(function* (chunk: Uint8Array) {
       const buffer = pending.length === 0 ? Buffer.from(chunk) : Buffer.concat([pending, chunk]);
       let start = 0;
+      const candidates: string[] = [];
+      const cutoff = truncated ? files.at(-1)?.path : undefined;
       for (let end = buffer.indexOf(0); end !== -1; end = buffer.indexOf(0, start)) {
         const entry = buffer.toString("utf8", start, end);
         start = end + 1;
-        if (entry.length > 0 && !entry.endsWith("/") && entry.toLowerCase().includes(query)) {
-          paths.push(entry);
-          if (paths.length > IGNORED_FILES_LIMIT * 4) keepSmallest();
+        if (
+          entry.length > 0 &&
+          (cutoff === undefined || entry < cutoff) &&
+          !entry.endsWith("/") &&
+          entry.toLowerCase().includes(query)
+        ) {
+          candidates.push(entry);
         }
       }
       pending = buffer.subarray(start);
-    };
+      const checked = yield* Effect.forEach(
+        candidates,
+        Effect.fnUntraced(function* (relativePath) {
+          const name = path.join(normalizedCwd, relativePath);
+          // Reject links before resolving the name, including links to slow network shares.
+          const stat = yield* Effect.promise(() => NodeFSP.lstat(name).catch(() => null));
+          if (
+            !stat?.isFile() ||
+            stat.nlink !== 1 ||
+            !(yield* visible(normalizedCwd, name, "file"))
+          ) {
+            return null;
+          }
+          return { path: relativePath, byteLength: stat.size };
+        }),
+        { concurrency: 16 },
+      );
+      for (const file of checked) if (file) files.push(file);
+      files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      if (files.length > IGNORED_FILES_LIMIT) {
+        truncated = true;
+        files = files.slice(0, IGNORED_FILES_LIMIT);
+      }
+    });
     // `--directory` reports a folder holding nothing but ignored files as one
     // `name/` entry, which is how `node_modules` and build output drop out.
     const result = yield* vcsProcess
@@ -797,29 +829,11 @@ export const make = Effect.gen(function* () {
         timeoutMs: 10_000,
         maxOutputBytes: 1,
         outputMode: "truncate",
-        onStdoutChunk,
+        consumeStdoutChunk,
       })
       .pipe(Effect.orElseSucceed(() => undefined));
     if (!result || result.exitCode !== 0) return { files: [], truncated: false };
-    keepSmallest();
-    const files = yield* Effect.promise(() =>
-      Promise.all(
-        paths.map(async (relativePath) => {
-          // lstat: following a link could stall on a slow or remote target.
-          const stat = await NodeFSP.lstat(path.join(normalizedCwd, relativePath)).catch(
-            () => null,
-          );
-          return stat?.isFile() ? { path: relativePath, byteLength: stat.size } : null;
-        }),
-      ),
-    );
-    return {
-      files: yield* filterPaths(
-        normalizedCwd,
-        files.filter((file) => file !== null),
-      ),
-      truncated,
-    };
+    return { files: yield* filterPaths(normalizedCwd, files), truncated };
   });
 
   return WorkspaceEntries.of({ browse, list, listIgnoredFiles, refresh, search, searchContents });

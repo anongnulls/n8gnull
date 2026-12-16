@@ -38,7 +38,7 @@ export class PortDiscovery extends Context.Service<
   PortDiscovery,
   {
     readonly scan: (
-      configuredUrls?: ReadonlyArray<string>,
+      configuredUrls?: ReadonlyArray<string> | Effect.Effect<ReadonlyArray<string>>,
     ) => Effect.Effect<ReadonlyArray<DiscoveredLocalServer>>;
     readonly subscribe: (
       input: {
@@ -258,14 +258,20 @@ const projectWebProbeSnapshot = (
     if (!firstConfiguredByServer.has(serverKey)) firstConfiguredByServer.set(serverKey, raw);
     if (visibleByServer.has(serverKey)) continue;
     const configured = snapshot.configured.get(webProbeCacheKey(raw));
-    if (configured) visibleByServer.set(serverKey, { ...configured, url: raw });
+    if (configured)
+      visibleByServer.set(serverKey, { ...configured, url: raw, probeStatus: "succeeded" });
   }
   // An owned listener whose configured check failed still opens at this caller's configured URL.
   for (const server of snapshot.discovered) {
     const key = localServerKey(server.host, server.port);
     if (visibleByServer.has(key)) continue;
     const configuredUrl = firstConfiguredByServer.get(key);
-    visibleByServer.set(key, configuredUrl ? { ...server, url: configuredUrl } : server);
+    visibleByServer.set(
+      key,
+      configuredUrl
+        ? { ...server, url: configuredUrl, probeStatus: "failed" }
+        : { ...server, probeStatus: "not-probed" },
+    );
   }
   return [...visibleByServer.values()].toSorted((left, right) => left.port - right.port);
 };
@@ -617,6 +623,7 @@ const serversEqual = (
       a.host !== b.host ||
       a.port !== b.port ||
       a.url !== b.url ||
+      a.probeStatus !== b.probeStatus ||
       a.processName !== b.processName ||
       a.pid !== b.pid ||
       a.terminal?.threadId !== b.terminal?.threadId ||
@@ -1215,16 +1222,17 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     );
   });
 
-  const scanSnapshot = (configuredUrls: ReadonlyArray<string>) =>
-    scanSemaphore.withPermits(1)(scanUnlocked(configuredUrls));
-
-  const scanOnce: PortDiscovery["Service"]["scan"] = (configuredUrls = []) => {
-    const normalized = normalizeConfiguredUrls(configuredUrls);
-    return scanSnapshot(normalized).pipe(
-      Effect.map((snapshot) => projectWebProbeSnapshot(snapshot, normalized)),
-      Effect.withSpan("PortDiscovery.scan"),
-    );
-  };
+  const scanOnce: PortDiscovery["Service"]["scan"] = (configuredUrls = []) =>
+    scanSemaphore
+      .withPermits(1)(
+        Effect.gen(function* () {
+          // Approval can change while another scan holds the permit.
+          const urls = Effect.isEffect(configuredUrls) ? yield* configuredUrls : configuredUrls;
+          const normalized = normalizeConfiguredUrls(urls);
+          return projectWebProbeSnapshot(yield* scanUnlocked(normalized), normalized);
+        }),
+      )
+      .pipe(Effect.withSpan("PortDiscovery.scan"));
 
   const pollTick = Effect.fnUntraced(
     function* () {

@@ -103,7 +103,8 @@ export function useProjectCloneBanner(activeProjectRef: ScopedProjectRef | null)
       variant: cancelled ? "warning" : "error",
       icon: <DownloadIcon />,
       title: cancelled ? gt`Cancelled cloning ${{ name }}` : gt`Failed to clone ${{ name }}`,
-      description: cancelled ? gt`Retry to bring in the repository.` : activeProjectClone.error,
+      description:
+        activeProjectClone.error ?? (cancelled ? gt`Retry to bring in the repository.` : null),
       actions: (
         <>
           <Button

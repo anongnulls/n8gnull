@@ -24,12 +24,14 @@ export function useDiscoveredLocalServers(
   return mergeServers({
     scanner: scannerState.servers.map((server) => ({
       ...server,
-      url: resolveDiscoveredServerUrl(input.environmentId, server.url),
       requestedUrl: server.url,
     })),
     configuredUrls: input.configuredUrls ?? [],
     configuredUrlProbing: scannerState.configuredUrlProbing,
-  });
+  }).map((server) => ({
+    ...server,
+    url: resolveDiscoveredServerUrl(input.environmentId, server.requestedUrl),
+  }));
 }
 
 export function mergeServers(input: {
@@ -50,10 +52,14 @@ export function mergeServers(input: {
   for (const server of input.scanner) {
     const key = canonicalKey(server.host, server.port);
     const configured = configuredByServer.get(key);
+    // Passive discovery supplies a listener, not a navigation target. Only
+    // use its configured path for an explicit click, never for a probe.
+    const passive =
+      server.probeStatus === "not-probed" ||
+      (server.probeStatus === undefined && input.configuredUrlProbing === false);
     live.push({
       ...server,
-      requestedUrl:
-        configured && input.configuredUrlProbing === false ? configured.url : server.requestedUrl,
+      requestedUrl: configured && passive ? configured.url : server.requestedUrl,
       source: configured ? "configured" : "scanner",
     });
   }
@@ -79,7 +85,8 @@ function parseLocalUrl(raw: string): { host: string; port: number; url: string }
   try {
     const parsed = new URL(raw);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (!isLoopbackHost(parsed.hostname)) return null;
+    if (!isLoopbackHost(parsed.hostname) || parsed.username || parsed.password) return null;
+    if (parsed.hostname === "0.0.0.0") parsed.hostname = "localhost";
     const port = parsed.port
       ? Number.parseInt(parsed.port, 10)
       : parsed.protocol === "http:"

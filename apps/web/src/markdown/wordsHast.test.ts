@@ -99,6 +99,16 @@ const CASES: ReadonlyArray<readonly [markdown: string, html: string]> = [
 ];
 
 describe("wordsHast", () => {
+  it("keeps headings inside comments hidden when a preview is chunked", () => {
+    const text = "<!-- " + "x".repeat(5000) + " --!>\n\n# hidden\n\n-->\n\n# visible";
+    const { chunks } = splitMarkdown(text);
+    expect(chunks.length).toBeGreaterThan(1);
+    const whole = wordsHtml(text);
+    expect(whole).not.toContain("hidden");
+    expect(whole).toContain("visible");
+    expect(chunks.map(({ text }) => wordsHtml(text)).join("\n")).toBe(whole);
+  });
+
   it.each(CASES)("renders %j as the remark pipeline did", (markdown, html) => {
     expect(wordsHtml(markdown)).toBe(html);
   });

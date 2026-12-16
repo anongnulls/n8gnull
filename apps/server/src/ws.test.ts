@@ -7104,8 +7104,9 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
           trackAgent: () => () => undefined,
           retain: Effect.void,
           scan: (urls) =>
-            Effect.sync(() => {
-              observed.push(urls);
+            Effect.gen(function* () {
+              assert.isTrue(Effect.isEffect(urls));
+              observed.push(Effect.isEffect(urls) ? yield* urls : urls);
               return [];
             }),
           subscribe: (input) =>

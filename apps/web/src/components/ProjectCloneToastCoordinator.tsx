@@ -200,7 +200,7 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
           ? m(msg`Cancelled cloning ${{ name }}`)
           : m(msg`Failed to clone ${{ name }}`),
         description: cancelled
-          ? clone.destinationPath
+          ? (clone.error ?? clone.destinationPath)
           : (clone.error ?? m(msg("The clone failed."))),
         timeout: 0,
         actionProps: {

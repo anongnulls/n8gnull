@@ -1,0 +1,128 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+const FILE_TRAVERSE = 0x20;
+const FILE_READ_ATTRIBUTES = 0x80;
+const FILE_SHARE_READ = 1;
+const OPEN_EXISTING = 3;
+const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+const FILE_ATTRIBUTE_DIRECTORY = 0x10;
+const FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+const FILE_ATTRIBUTE_TAG_INFO = 9;
+
+interface KernelFunctions {
+  CreateFileW: (
+    path: Buffer,
+    access: number,
+    share: number,
+    security: bigint,
+    disposition: number,
+    flags: number,
+    template: bigint,
+  ) => bigint;
+  GetFileInformationByHandleEx: (
+    handle: bigint,
+    infoClass: number,
+    buffer: Buffer,
+    size: number,
+  ) => number;
+  CloseHandle: (handle: bigint) => number;
+}
+
+function bindKernel() {
+  const ffi = process.getBuiltinModule("node:ffi") as
+    | {
+        dlopen: (
+          name: string,
+          definitions: object,
+        ) => {
+          functions: KernelFunctions;
+          lib: { close: () => void };
+        };
+      }
+    | undefined;
+  if (!ffi) throw new Error("Windows saves require Node with node:ffi enabled");
+  return ffi.dlopen("kernel32.dll", {
+    CreateFileW: {
+      arguments: ["buffer", "uint32", "uint32", "pointer", "uint32", "uint32", "pointer"],
+      return: "pointer",
+    },
+    GetFileInformationByHandleEx: {
+      arguments: ["pointer", "int32", "buffer", "uint32"],
+      return: "int32",
+    },
+    CloseHandle: { arguments: ["pointer"], return: "int32" },
+  });
+}
+
+// Keep every ancestor open without delete or write sharing. Open the reparse
+// point itself and inspect its handle before using that directory as a parent.
+function pin(directory: string, kernel: KernelFunctions, handles: bigint[]) {
+  const name = NodePath.win32.toNamespacedPath(directory);
+  const handle = kernel.CreateFileW(
+    Buffer.from(name + "\0", "utf16le"),
+    FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ,
+    0n,
+    OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    0n,
+  );
+  if (handle === 0n || BigInt.asIntN(64, handle) === -1n || handle === 0xffffffffn) {
+    throw new Error("Cannot pin the destination directory");
+  }
+  handles.push(handle);
+  const info = Buffer.alloc(8);
+  if (!kernel.GetFileInformationByHandleEx(handle, FILE_ATTRIBUTE_TAG_INFO, info, info.length)) {
+    throw new Error("Cannot verify the destination directory");
+  }
+  const attrs = info.readUInt32LE();
+  if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+    throw new Error("Destination parent is not an ordinary directory");
+  }
+}
+
+/** Pin local drive paths only. Reject stream names, device names and Win32 aliases. */
+export async function withWindowsWriteParent<T>(
+  target: string,
+  save: (parent: string) => Promise<T>,
+): Promise<T> {
+  const root = NodePath.win32.parse(target).root;
+  const components = target.slice(root.length).split("\\");
+  if (
+    !/^[a-z]:\\$/i.test(root) ||
+    components.some(
+      (part) =>
+        !part ||
+        /[\0:/]|[ .]$/.test(part) ||
+        /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part),
+    )
+  )
+    throw new Error("Unsupported Windows destination");
+
+  const { functions, lib } = bindKernel();
+  const handles: bigint[] = [];
+  try {
+    let directory = root;
+    pin(directory, functions, handles);
+    for (const component of components.slice(0, -1)) {
+      directory = NodePath.win32.join(directory, component);
+      try {
+        await NodeFSP.lstat(directory);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        await NodeFSP.mkdir(directory).catch((cause: NodeJS.ErrnoException) => {
+          if (cause.code !== "EEXIST") throw cause;
+        });
+      }
+      pin(directory, functions, handles);
+      if ((await NodeFSP.realpath(directory)) !== directory) throw new Error("Directory changed");
+    }
+    return await save(directory);
+  } finally {
+    for (const handle of handles.reverse()) functions.CloseHandle(handle);
+    lib.close();
+  }
+}

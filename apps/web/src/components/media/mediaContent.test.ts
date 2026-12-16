@@ -18,6 +18,17 @@ it("accepts playback URLs but rejects executable and ambiguous sources", () => {
   }
 });
 
+it("validates playback on browsers without URL.parse", () => {
+  using parse = vi.spyOn(URL, "parse").mockImplementation(() => {
+    throw new Error("URL.parse unavailable");
+  });
+  expect(videoSourceUrl("/asset/clip.mp4")).toBe("/asset/clip.mp4");
+  expect(videoSourceUrl("https://example.com/clip")).toBe("https://example.com/clip");
+  expect(videoSourceUrl("javascript:void(0)")).toBeNull();
+  expect(videoSourceUrl("/\\other")).toBeNull();
+  expect(parse).not.toHaveBeenCalled();
+});
+
 const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
 it("copies a data URL image without fetching it", async () => {

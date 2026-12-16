@@ -168,6 +168,48 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
     }),
   );
 
+  it.effect("rejects a stale cached entry when its current kind changed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir();
+      yield* writeTextFile(cwd, "swap");
+      yield* fs.makeDirectory(path.join(cwd, "docs"));
+      const search = () => searchWorkspaceEntries({ cwd, query: "swap", kind: "file", limit: 5 });
+      const docs = () =>
+        searchWorkspaceEntries({ cwd, query: "docs", kind: "directory", limit: 5 });
+      expect((yield* search()).entries).toEqual([{ path: "swap", kind: "file" }]);
+      expect((yield* docs()).entries).toEqual([{ path: "docs", kind: "directory" }]);
+      yield* fs.remove(path.join(cwd, "swap"));
+      yield* fs.makeDirectory(path.join(cwd, "swap"));
+      yield* fs.remove(path.join(cwd, "docs"), { recursive: true });
+      yield* writeTextFile(cwd, "docs");
+      expect((yield* search()).entries).toEqual([]);
+      expect((yield* docs()).entries).toEqual([]);
+    }),
+  );
+
+  it.effect("does not count invisible ignored files against the visible limit", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceEntries.WorkspaceEntries;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir({ git: true });
+      yield* writeTextFile(cwd, ".gitignore", "*.ignored\n");
+      yield* writeTextFile(cwd, "source.txt", "not a single-link file");
+      yield* Effect.forEach(
+        Array.from({ length: 201 }, (_, i) => i),
+        (n) => fs.link(path.join(cwd, "source.txt"), path.join(cwd, `a${n}.ignored`)),
+        { concurrency: 8 },
+      );
+      yield* writeTextFile(cwd, "z.ignored", "shown");
+      expect(yield* service.listIgnoredFiles({ cwd })).toEqual({
+        files: [{ path: "z.ignored", byteLength: 5 }],
+        truncated: false,
+      });
+    }),
+  );
+
   it.effect("drops stale native content even when the path still exists", () =>
     Effect.gen(function* () {
       const service = yield* WorkspaceEntries.WorkspaceEntries;

@@ -24,8 +24,10 @@ const starts = (text: string) =>
   splitLargeMarkdown(text, 1).map((chunk) => chunk.text.split("\n")[0]);
 
 describe("splitMarkdown", () => {
-  it("starts a new block after an HTML comment ending in --!>", () => {
-    expect(starts("<!-- comment\n--!>\n\n# heading")).toEqual(["<!-- comment", "# heading"]);
+  it("keeps a Markdown comment open across a browser-only closer", () => {
+    expect(starts("<!-- comment\n--!>\n\n# heading")).toEqual(["<!-- comment"]);
+    expect(starts("<!-->\n\n# heading")).toEqual(["<!-->", "# heading"]);
+    expect(starts("<!--->\n\n# heading")).toEqual(["<!--->", "# heading"]);
   });
 
   it("cuts only where a new top-level block starts, and keeps every byte", () => {

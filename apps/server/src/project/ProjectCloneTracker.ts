@@ -47,8 +47,11 @@ export class ProjectCloneTracker extends Context.Service<
     /** Interrupts a running clone and deletes the partial checkout. */
     readonly cancel: (projectId: ProjectId) => Effect.Effect<boolean>;
     readonly retry: (projectId: ProjectId) => Effect.Effect<boolean, SourceControlRepositoryError>;
-    /** Stops tracking, interrupts any running clone and removes unfinished checkouts. */
-    readonly discard: (projectId: ProjectId) => Effect.Effect<void>;
+    /** Check cleanup authority before deletion, then discard only the committed project's clone. */
+    readonly discardAfter: <A extends { readonly id: ProjectId }, E>(
+      projectId: ProjectId,
+      deletion: Effect.Effect<A, E>,
+    ) => Effect.Effect<A, E>;
     readonly get: (projectId: ProjectId) => Effect.Effect<ProjectCloneSnapshot | null>;
     readonly stream: Stream.Stream<ReadonlyArray<ProjectCloneSnapshot>>;
   }
@@ -84,6 +87,8 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
 interface TrackedClone {
   readonly snapshot: ProjectCloneSnapshot;
+  /** A completed checkout must survive even when its final pathname check fails. */
+  readonly checkoutComplete?: boolean;
   readonly fiber: Fiber.Fiber<unknown, unknown> | null;
   readonly hooks: ProjectCloneHooks;
   readonly input: {
@@ -101,6 +106,12 @@ interface TrackedClone {
 export const make = Effect.gen(function* () {
   const repositories = yield* SourceControlRepositoryService.SourceControlRepositoryService;
   const clones = yield* Ref.make(new Map<ProjectId, TrackedClone>());
+  // A deletion receipt can be replayed. Keep only the identity needed to retry
+  // refused cleanup, never the clone URL, credentials, hooks or original grant.
+  const pendingDiscards = new Map<
+    ProjectId,
+    Pick<TrackedClone["input"], "destinationPath" | "destinationIdentity">
+  >();
   const changes = yield* PubSub.unbounded<ReadonlyArray<ProjectCloneSnapshot>>();
   const retentionFibers = new Map<ProjectId, Fiber.Fiber<unknown, never>>();
   let sequence = 0;
@@ -201,11 +212,13 @@ export const make = Effect.gen(function* () {
     projectId: ProjectId,
     phase: "done" | "failed" | "cancelled",
     error: string | null,
+    checkoutComplete = phase === "done",
   ) {
     const endedAt = yield* nowIso;
     yield* modify(projectId, (tracked) => ({
       ...tracked,
       fiber: null,
+      checkoutComplete,
       snapshot: {
         ...tracked.snapshot,
         phase,
@@ -264,7 +277,26 @@ export const make = Effect.gen(function* () {
             })
             .pipe(Effect.ignoreCause({ log: true })),
         ),
-        Effect.andThen(finish(projectId, "done", null)),
+        Effect.flatMap(() =>
+          repositories
+            .verifyCloneDestination(
+              tracked.input.destinationPath,
+              tracked.input.destinationIdentity,
+            )
+            .pipe(
+              // Project finalization can narrow its registered root to a
+              // subdirectory. This read-only check is for the exact checkout
+              // Git just verified, even if the old root is no longer listed.
+              Effect.provideService(
+                SourceControlRepositoryService.CloneFilesystemAccess,
+                Effect.succeed([tracked.input.destinationPath]),
+              ),
+              Effect.matchEffect({
+                onFailure: (error) => finish(projectId, "failed", error.detail, true),
+                onSuccess: () => finish(projectId, "done", null),
+              }),
+            ),
+        ),
       ),
     ).pipe(Effect.ignoreCause());
 
@@ -345,6 +377,12 @@ export const make = Effect.gen(function* () {
         detail: "A clone into this destination is already in progress.",
       });
       if (claim === null) return yield* alreadyInProgress;
+      // A fresh claim over an empty destination supersedes prior cleanup rights.
+      for (const [id, pending] of pendingDiscards) {
+        if (id === input.projectId || pending.destinationPath === prepared.destinationPath) {
+          pendingDiscards.delete(id);
+        }
+      }
       // A superseded done entry's pending removal would otherwise delete the new claim.
       yield* Effect.forEach(claim, clearRetention, { discard: true });
       // Finish or release the claim despite disconnects; a claim without a fiber cannot be cancelled or retried.
@@ -398,12 +436,20 @@ export const make = Effect.gen(function* () {
       yield* Effect.uninterruptible(
         Effect.gen(function* () {
           yield* Fiber.interrupt(tracked.fiber!);
-          const after = yield* get(projectId);
-          if (after?.phase === "done") return;
-          if (after?.phase === "running") yield* finish(projectId, "cancelled", null);
+          const after = (yield* Ref.get(clones)).get(projectId);
+          if (!after || after.checkoutComplete) return;
+          if (after.snapshot.phase === "running") yield* finish(projectId, "cancelled", null);
           yield* repositories
             .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
-            .pipe(Effect.ignore);
+            .pipe(
+              Effect.catch(() =>
+                finish(
+                  projectId,
+                  "cancelled",
+                  "Clone cancelled, but cleanup could not remove the partial checkout.",
+                ),
+              ),
+            );
         }),
       );
       return true;
@@ -420,7 +466,21 @@ export const make = Effect.gen(function* () {
       ) {
         return false;
       }
+      if (tracked.checkoutComplete) {
+        return yield* new SourceControlRepositoryError({
+          operation: "cloneRepository",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail:
+            "The clone completed but the destination changed. Check the original checkout before starting a new clone.",
+        });
+      }
       yield* repositories.discardClone(
+        tracked.input.destinationPath,
+        tracked.input.destinationIdentity,
+      );
+      // Discard treats an absent checkout as clean, but a retry must be able
+      // to open the original directory before replacing the previous error.
+      yield* repositories.verifyCloneDestination(
         tracked.input.destinationPath,
         tracked.input.destinationIdentity,
       );
@@ -444,24 +504,57 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const discard: ProjectCloneTracker["Service"]["discard"] = Effect.fn(
-    "ProjectCloneTracker.discard",
-  )(function* (projectId) {
-    const current = yield* Ref.get(clones);
-    const tracked = current.get(projectId);
-    if (!tracked) return;
-    if (tracked.fiber) yield* Fiber.interrupt(tracked.fiber);
-    // Git may have finished while the interrupt was landing; the project
-    // is going away either way, but a complete checkout is the user's.
-    const after = yield* get(projectId);
-    if (after?.phase !== "done") {
-      yield* repositories
-        .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
-        .pipe(Effect.ignore);
-    }
-    yield* clearRetention(projectId);
-    yield* remove(projectId);
-  });
+  const discardAfter: ProjectCloneTracker["Service"]["discardAfter"] = (projectId, deletion) =>
+    locked(
+      Effect.gen(function* () {
+        const current = yield* Ref.get(clones);
+        const tracked = current.get(projectId);
+        const target = tracked?.input ?? pendingDiscards.get(projectId);
+        if (!target) return yield* deletion;
+        const { destinationPath, destinationIdentity } = target;
+
+        // The session grant may be derived from the very project being removed.
+        // Capture only a successful check of this exact path and identity under
+        // the action lock, and never broaden a refused grant after deletion.
+        const authorized =
+          !tracked?.checkoutComplete &&
+          (yield* Effect.isSuccess(
+            repositories.verifyCloneDestination(destinationPath, destinationIdentity),
+          ));
+        const deleted = yield* deletion;
+        if (deleted.id !== projectId) return deleted;
+
+        if (tracked?.fiber) yield* Fiber.interrupt(tracked.fiber);
+        const after = (yield* Ref.get(clones)).get(projectId);
+        // A completed checkout's retention timer can also expire during deletion.
+        if (!tracked || (after && !after.checkoutComplete)) {
+          // discardClone reopens and checks the identity again before removal.
+          const removed =
+            authorized &&
+            (yield* Effect.isSuccess(
+              repositories
+                .discardClone(destinationPath, destinationIdentity)
+                .pipe(
+                  Effect.provideService(
+                    SourceControlRepositoryService.CloneFilesystemAccess,
+                    Effect.succeed([destinationPath]),
+                  ),
+                ),
+            ));
+          if (removed) {
+            pendingDiscards.delete(projectId);
+          } else {
+            pendingDiscards.set(projectId, { destinationPath, destinationIdentity });
+            yield* Effect.logWarning("Project deleted, partial clone cleanup remains pending.", {
+              projectId,
+            });
+          }
+        }
+        yield* clearRetention(projectId);
+        if (tracked) yield* remove(projectId);
+        return deleted;
+      }).pipe(Effect.uninterruptible),
+    );
 
   const stream: ProjectCloneTracker["Service"]["stream"] = Stream.callback<
     ReadonlyArray<ProjectCloneSnapshot>
@@ -491,9 +584,7 @@ export const make = Effect.gen(function* () {
     retry: Effect.fnUntraced(function* (projectId) {
       return yield* locked(retry(projectId));
     }),
-    discard: Effect.fnUntraced(function* (projectId) {
-      return yield* locked(discard(projectId));
-    }),
+    discardAfter,
     get,
     stream,
   });

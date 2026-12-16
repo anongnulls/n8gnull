@@ -34,6 +34,13 @@ describe("path helpers", () => {
 
 describe("resolvePastedPath", () => {
   it.each([
+    ["after an escaped prefix", "/tmp/a'\\'", "/tmp/a'\\''/new path'", "/new path"],
+    [
+      "after an escaped prefix with an apostrophe",
+      "/tmp/a'\\'",
+      "/tmp/a'\\''/team/it'\\''s me'",
+      "/team/it's me",
+    ],
     ["quoted apostrophe", "", "'/team/it'\\''s my code'", "/team/it's my code"],
     ["quoted double quote", "", '"/team/\\"one\\""', '/team/"one"'],
     ["Explorer, drive root", "", '"C:\\"', "C:\\"],

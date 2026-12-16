@@ -2628,9 +2628,11 @@ export const layerWsRpc = (
       );
 
       const mutateProject = Effect.fn("ws.projects.mutate")(function* (mutation: ProjectMutation) {
-        return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation).pipe(
-          withCloneAccess,
-        );
+        const operation = mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+        // Only deletion needs the session grant to capture clone cleanup rights.
+        return yield* mutation.type === "project.delete"
+          ? operation.pipe(withCloneAccess)
+          : operation;
       });
 
       const resolveSearchThreadInput = Effect.fn("ws.orchestrationV2.resolveSearchThreadInput")(
@@ -4409,7 +4411,7 @@ export const layerWsRpc = (
                 }),
               );
               yield* portDiscovery.retain;
-              const initial = yield* portDiscovery.scan(yield* configuredUrls);
+              const initial = yield* portDiscovery.scan(configuredUrls);
               const initialScannedAt = DateTime.formatIso(yield* DateTime.now);
               yield* Queue.offer(queue, {
                 servers: initial,

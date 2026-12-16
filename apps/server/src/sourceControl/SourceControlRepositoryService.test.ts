@@ -3,6 +3,7 @@ import {
   AuthSourceControlWriteScope,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -190,6 +191,9 @@ it.effect("restricts clone writes before creating a directory or executing Git",
       for (const url of [
         "file:///tmp/repo",
         "ext::helper",
+        "x:drive-relative",
+        "C:/local/repo",
+        "git@x::helper",
         "git://example.com/repo",
         "/local",
         "http://example.com/repo",
@@ -391,6 +395,70 @@ const cloneInTemporaryDirectory = (
       });
     }).pipe(Effect.provide(layer({ git }).pipe(Layer.orDie)));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+it.effect("allows a single-letter SSH host alias with an explicit user", () =>
+  Effect.gen(function* () {
+    const remoteUrl = "git@x:team/repo.git";
+    const result = yield* cloneInTemporaryDirectory({}, { remoteUrl });
+    assert.strictEqual(result.remoteUrl, remoteUrl);
+  }),
+);
+
+it.effect.each(["primary", "fallback"])(
+  "rejects a replaced checkout after a successful %s clone",
+  (attempt) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const urls: string[] = [];
+      const rejectSsh = rejectingSsh(urls, false);
+      const error = yield* Effect.flip(
+        cloneInTemporaryDirectory(
+          {
+            execute: (input) =>
+              Effect.gen(function* () {
+                const output = yield* rejectSsh.execute(input);
+                const cwd = yield* fs.realPath(input.cwd).pipe(Effect.orDie);
+                yield* fs.rename(cwd, path.join(path.dirname(cwd), "moved")).pipe(Effect.orDie);
+                yield* fs.makeDirectory(cwd).pipe(Effect.orDie);
+                return output;
+              }),
+          },
+          { remoteUrl: attempt === "fallback" ? CLONE_URLS.sshUrl : CLONE_URLS.url },
+        ),
+      );
+      assert.strictEqual(urls.length, attempt === "fallback" ? 2 : 1);
+      assert.include(error.detail, "replaced");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("checks both spellings of a Darwin system alias against the physical grant", () =>
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) !== "darwin") return;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({
+      directory: "/var/tmp",
+      prefix: "clone-alias-",
+    });
+    const physical = yield* fs.realPath(parent);
+    const alias = path.join("/var/tmp", path.basename(parent));
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const clone = (root: string, grant: string) =>
+      service
+        .cloneRepository({ destinationPath: path.join(root, "repo"), remoteUrl: CLONE_URLS.url })
+        .pipe(
+          Effect.provideService(
+            SourceControlRepositoryService.CloneFilesystemAccess,
+            Effect.succeed([grant]),
+          ),
+        );
+    yield* Effect.flip(clone(alias, path.join(physical, "other")));
+    assert.isFalse(yield* fs.exists(path.join(physical, "repo")));
+    assert.strictEqual((yield* clone(alias, physical)).cwd, path.join(physical, "repo"));
+    assert.strictEqual((yield* clone(physical, alias)).cwd, path.join(physical, "repo"));
+  }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
 
 it.effect("retries a clone over HTTPS when the SSH login is refused", () =>
   Effect.gen(function* () {
@@ -623,7 +691,17 @@ it.effect("discards only a directory git wrote to", () =>
       const partialIdentity = (yield* prepare(partial)).destinationIdentity;
       yield* fs.makeDirectory(path.join(partial, ".git"));
       yield* fs.writeFileString(path.join(partial, "README.md"), "half");
+      if ((yield* HostProcess.Platform) === "darwin") {
+        // Cross two batch boundaries and include names that resemble flags.
+        yield* Effect.forEach(
+          Array.from({ length: 260 }, (_, index) => "--entry-" + index),
+          (name) => fs.writeFileString(path.join(partial, name), "half"),
+          { concurrency: 8, discard: true },
+        );
+      }
+      yield* service.verifyCloneDestination(partial, partialIdentity);
       yield* service.discardClone(partial, partialIdentity);
+      assert.deepStrictEqual(yield* fs.readDirectory(partial), []);
 
       const foreignIdentity = (yield* prepare(foreign)).destinationIdentity;
       yield* fs.writeFileString(path.join(foreign, "notes.txt"), "mine");
@@ -634,6 +712,21 @@ it.effect("discards only a directory git wrote to", () =>
       const replacedError = yield* Effect.flip(service.discardClone(replaced, partialIdentity));
       assert.include(replacedError.detail, "could not be inspected");
       yield* service.discardClone(path.join(parent, "missing"), partialIdentity);
+
+      yield* Effect.flip(
+        service.verifyCloneDestination(path.join(parent, "missing"), partialIdentity),
+      );
+      assert.isFalse(yield* fs.exists(path.join(parent, "missing")));
+      yield* Effect.flip(
+        service
+          .verifyCloneDestination(partial, partialIdentity)
+          .pipe(
+            Effect.provideService(
+              SourceControlRepositoryService.CloneFilesystemAccess,
+              Effect.succeed([]),
+            ),
+          ),
+      );
 
       const destinationIdentity = (yield* prepare(swapped)).destinationIdentity;
       yield* fs.rename(swapped, path.join(parent, "old"));
@@ -705,6 +798,7 @@ it.effect("preserves destination probe failures instead of treating them as miss
       Effect.provide(
         layer({
           fileSystem: FileSystem.makeNoop({
+            realPath: fs.realPath,
             makeDirectory: () => Effect.void,
             readDirectory: () => Effect.fail(fileSystemCause),
           }),

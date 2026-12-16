@@ -42,7 +42,7 @@ import { serverInternalPaths } from "../auth/serverInternalPaths.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
-import { createFallbackFileFinder } from "./FallbackFileFinder.ts";
+import { FallbackFileFinder, createFallbackFileFinder } from "./FallbackFileFinder.ts";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
 // fff-node's native library stays external; standalone native builds fall back to FallbackFileFinder when absent.
@@ -81,7 +81,7 @@ const CONTENT_LINE_MAX_LENGTH = 512;
 const SYMLINK_SCAN_CONCURRENCY = 16;
 const IGNORE_FILE_PATH = /(^|[\\/])\.(git)?ignore$/;
 // A scan no watcher can invalidate is reused this long, so typing does not rescan every folder.
-const UNWATCHED_SYMLINK_SCAN_TTL_MS = 2_000;
+const UNWATCHED_SCAN_TTL_MS = 2_000;
 // A rescan that outlasts this leaves the read on the previous scan.
 const SYMLINK_RESCAN_WAIT = "5 millis";
 // Each page is a synchronous native call; small pages let searches run between them.
@@ -1038,7 +1038,7 @@ const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
 
 const waitForIndexReady = Effect.fn("WorkspaceSearchIndex.waitForIndexReady")(function* <E>(
   cwd: string,
-  finder: FileFinderType,
+  finder: Pick<FileFinderType, "waitForIndexReady">,
   onFailure: (input: { readonly reason: string; readonly cause?: unknown }) => E,
 ): Effect.fn.Return<void, E | WorkspaceSearchIndexScanTimedOut> {
   const result = yield* Effect.tryPromise({
@@ -1086,6 +1086,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       catch: (cause) => new WorkspaceSearchIndexDestroyFailed({ cwd, cause }),
     }).pipe(Effect.orDie),
   );
+  const fallback = finder instanceof FallbackFileFinder ? finder : undefined;
   let initialScanTimedOut = false;
   // The content index reads every file, which takes minutes where antivirus scans each open,
   // so content searches do not wait for it; git grep answers until it is ready.
@@ -1613,7 +1614,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       lastSymlinkScanExpiresAt =
         watched && result.indexComplete
           ? undefined
-          : (yield* Clock.currentTimeMillis) + UNWATCHED_SYMLINK_SCAN_TTL_MS;
+          : (yield* Clock.currentTimeMillis) + UNWATCHED_SCAN_TTL_MS;
       return result;
     }).pipe(
       Effect.onExit((exit) =>
@@ -1687,7 +1688,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   });
 
   const refreshPermit = yield* Semaphore.make(1);
-  let lastRefreshStartedAt: number | undefined;
+  let lastRefreshAt = fallback ? yield* Clock.currentTimeMillis : undefined;
   const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
     "WorkspaceSearchIndex.refresh",
   )(
@@ -1695,8 +1696,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       const now = yield* Clock.currentTimeMillis;
       if (mode === "passive") {
         if (
-          lastRefreshStartedAt !== undefined &&
-          now - lastRefreshStartedAt < PASSIVE_REFRESH_INTERVAL_MS
+          lastRefreshAt !== undefined &&
+          now - lastRefreshAt < (fallback ? UNWATCHED_SCAN_TTL_MS : PASSIVE_REFRESH_INTERVAL_MS)
         ) {
           return;
         }
@@ -1719,7 +1720,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           reason: result.error,
         });
       }
-      lastRefreshStartedAt = now;
+      lastRefreshAt = fallback ? yield* Clock.currentTimeMillis : now;
       // A rescan that outlasts the wait keeps running, and the finder answers
       // from its previous index until it finishes, so the index stays usable.
       yield* waitForIndexReady(
@@ -1741,8 +1742,26 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         : refreshPermit.withPermit(effect),
   );
 
+  // The fallback has no watcher to deliver external edits. Share the passive
+  // refresh permit so typing and simultaneous searches cannot start duplicate scans.
+  const refreshFallback = fallback
+    ? refresh("passive").pipe(
+        Effect.mapError(
+          (cause) =>
+            new WorkspaceSearchIndexSearchFailed({
+              cwd,
+              queryLength: 0,
+              pageSize: 0,
+              reason: cause.reason,
+              cause,
+            }),
+        ),
+      )
+    : Effect.void;
+
   const list: WorkspaceSearchIndex["Service"]["list"] = Effect.fn("WorkspaceSearchIndex.list")(
     function* () {
+      yield* refreshFallback;
       const incompleteBeforeQuery = yield* hasIncompleteInitialScan();
       const result = yield* searchVisible(
         "",
@@ -1793,6 +1812,16 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           (fetchSize) => finder.fileSearchAsync(fileQuery, { pageSize: fetchSize }),
           (item: FileItem) => item.relativePath,
         );
+      if (fallback && imageOnly) {
+        const result = yield* searchVisible(
+          query,
+          pageSize,
+          "fileSearch",
+          (fetchSize) => fallback.fileSearchAsync(query, { pageSize: fetchSize, imageOnly: true }),
+          (item: FileItem) => item.relativePath,
+        );
+        return merge(mapFileSearchResult(result, indexLimit, hostIsWindows, true));
+      }
       // Adding a constraint changes fff's lone-path parse; offset pages can skip tied matches.
       if (imageOnly && isLoneFuzzyPath(query)) {
         const result = yield* searchFiles(query, WORKSPACE_INDEX_PAGE_SIZE);
@@ -1843,6 +1872,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     // fff parses any word containing "[" or "{" as a glob and has no escape for them; fuzzy
     // matching is subsequence-based, so dropping them still matches "[id]" and "a{b}" paths.
     // "{" is dropped only when the query finds nothing as a glob, so "*.{ts,tsx}" keeps working.
+    yield* refreshFallback;
     const query = rawQuery.replaceAll("[", "");
     const incompleteBeforeQuery = yield* hasIncompleteInitialScan();
     let mapped = yield* searchNames(query, limit, kind, imageOnly);
@@ -1858,6 +1888,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const wordRegex =
       input.wholeWord && input.useRegex ? simplifyWholeWordRegex(input.query) : undefined;
     if (wordRegex === "") return { matches: [], truncated: false };
+    yield* refreshFallback;
     // Path reads subscribe through the symlink scan; content reads never reach it.
     yield* ensureWatching();
     yield* reloadIgnoredPaths(true);
@@ -1879,6 +1910,35 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           }),
       );
       contentIndexPending = false;
+    }
+    if (fallback) {
+      // The fallback matches JavaScript patterns on the complete line. Keep fff's
+      // inline flags, byte regexes and path constraints out of its query.
+      const result = yield* runSearch(input.query, input.limit, "grep", () =>
+        fallback.grepAsync(wordRegex ?? input.query, {
+          mode: input.useRegex ? "regex" : "plain",
+          caseSensitive: input.caseSensitive,
+          ...(input.wholeWord ? { wholeWord: isWholeWordRange } : {}),
+          ignored: (file) => isIgnoredPath(ignoredPaths, file, hostIsWindows),
+          maxMatchesPerFile: CONTENT_SEARCH_MAX_MATCHES_PER_FILE,
+          pageSize: input.limit,
+          timeBudgetMs: CONTENT_SEARCH_TIME_BUDGET_MS,
+        }),
+      );
+      return {
+        matches: result.items.map((item) => ({
+          path: toPosixPath(item.relativePath, hostIsWindows),
+          lineNumber: item.lineNumber,
+          lineContent: item.lineContent,
+          matchRanges: mapContentMatchRanges(item.lineContent, item.matchRanges).filter(
+            (range) => range.end > range.start,
+          ),
+        })),
+        truncated: result.incomplete,
+        ...(result.regexFallbackError === undefined
+          ? {}
+          : { regexFallbackError: result.regexFallbackError }),
+      };
     }
     // fff reads glob and path syntax out of a query even in regex mode, so only a bare word qualifies.
     const wholeWordPrefilter = buildWholeWordPrefilter(input);

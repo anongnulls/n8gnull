@@ -4,13 +4,18 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { withWindowsWriteParent } from "./windowsWrite.ts";
+
 const platform = HostProcess.Platform.defaultValue();
 
 // Darwin's O_NOFOLLOW_ANY rejects symlinks in every component. Linux instead
 // opens each component relative to a pinned directory through procfs.
 const noFollow = platform === "darwin" ? 0x20000000 : (NodeFS.constants.O_NOFOLLOW ?? 0);
 const safeFlags = noFollow | (NodeFS.constants.O_NONBLOCK ?? 0);
-const directoryFlags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_DIRECTORY | safeFlags;
+// Linux O_PATH (not exposed by Node) only requires directory traversal
+// permission. Reading entries through /proc/self/fd still requires read access.
+const directoryAccess = platform === "linux" ? 1 << 21 : NodeFS.constants.O_RDONLY;
+const directoryFlags = directoryAccess | NodeFS.constants.O_DIRECTORY | safeFlags;
 
 function checkCanonical(name: string) {
   if (name.includes("\0") || NodePath.resolve(name) !== name) throw new Error("Noncanonical path");
@@ -148,40 +153,45 @@ export async function openVerifiedFile(canonicalPath: string): Promise<NodeFSP.F
 /** Keep the parent pinned through creation and verify an existing inode before modifying it. */
 export async function writeVerifiedText(canonicalPath: string, text: string) {
   checkCanonical(canonicalPath);
-  return withVerifiedDirectory(
-    NodePath.dirname(canonicalPath),
-    async (directory) => {
-      const target = NodePath.join(directory, NodePath.basename(canonicalPath));
-      const before = await NodeFSP.lstat(target, { bigint: true }).catch(
-        (cause: NodeJS.ErrnoException) => {
-          if (cause.code !== "ENOENT") throw cause;
-          return null;
-        },
-      );
-      if (before && (!before.isFile() || before.nlink !== 1n)) {
-        throw new Error("Cannot replace this file");
+  const write = async (directory: string) => {
+    const target = NodePath.join(directory, NodePath.basename(canonicalPath));
+    const before = await NodeFSP.lstat(target, { bigint: true }).catch(
+      (cause: NodeJS.ErrnoException) => {
+        if (cause.code !== "ENOENT") throw cause;
+        return null;
+      },
+    );
+    if (before && (!before.isFile() || before.nlink !== 1n)) {
+      throw new Error("Cannot replace this file");
+    }
+    let checkBom = before !== null && !text.startsWith("\uFEFF");
+    const flags = safeFlags | (before ? 0 : NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL);
+    const handle = await NodeFSP.open(
+      target,
+      flags | (checkBom ? NodeFS.constants.O_RDWR : NodeFS.constants.O_WRONLY),
+    ).catch((error: NodeJS.ErrnoException) => {
+      if (!checkBom || (error.code !== "EACCES" && error.code !== "EPERM")) throw error;
+      // A write-only file cannot be inspected for a BOM. Reuse the same
+      // pinned parent and require the same inode before truncation below.
+      checkBom = false;
+      return NodeFSP.open(target, flags | NodeFS.constants.O_WRONLY);
+    });
+    try {
+      const stat = await verifyName(canonicalPath, handle, before ?? undefined);
+      if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Ambiguous write target");
+      let contents = text;
+      if (checkBom) {
+        const { buffer, bytesRead } = await handle.read(Buffer.alloc(3), 0, 3, 0);
+        if (bytesRead === 3 && buffer.toString("utf8") === "\uFEFF") contents = "\uFEFF" + text;
       }
-      const handle = await NodeFSP.open(
-        target,
-        safeFlags |
-          NodeFS.constants.O_RDWR |
-          (before ? 0 : NodeFS.constants.O_CREAT | NodeFS.constants.O_EXCL),
-      );
-      try {
-        const stat = await verifyName(canonicalPath, handle, before ?? undefined);
-        if (!stat.isFile() || stat.nlink !== 1n) throw new Error("Ambiguous write target");
-        let contents = text;
-        if (before && !text.startsWith("\uFEFF")) {
-          const { buffer, bytesRead } = await handle.read(Buffer.alloc(3), 0, 3, 0);
-          if (bytesRead === 3 && buffer.toString("utf8") === "\uFEFF") contents = "\uFEFF" + text;
-        }
-        await handle.truncate(0);
-        await handle.writeFile(contents);
-        return before !== null;
-      } finally {
-        await handle.close();
-      }
-    },
-    true,
-  );
+      await handle.truncate(0);
+      await handle.writeFile(contents);
+      return before !== null;
+    } finally {
+      await handle.close();
+    }
+  };
+  return platform === "win32"
+    ? withWindowsWriteParent(canonicalPath, write)
+    : withVerifiedDirectory(NodePath.dirname(canonicalPath), write, true);
 }

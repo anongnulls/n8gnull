@@ -17,6 +17,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./WorkspaceFileSystem.ts";
+import { withWindowsWriteParent } from "./windowsWrite.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
@@ -198,6 +199,81 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }
       }
     }),
+  );
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(
+    "reads a file beneath an execute-only ancestor",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const relativePath = "restricted/docs/example.txt";
+        yield* writeTextFile(cwd, relativePath, "readable");
+        const ancestor = path.join(cwd, "restricted");
+        yield* Effect.promise(() => NodeFSP.chmod(ancestor, 0o111));
+        const result = yield* service
+          .readFile({ cwd, relativePath })
+          .pipe(Effect.ensuring(Effect.promise(() => NodeFSP.chmod(ancestor, 0o700))));
+        expect(result.contents).toBe("readable");
+      }),
+  );
+
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "overwrites a write-only file even when the BOM cannot be read",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const relativePath = "private.txt";
+        yield* writeTextFile(cwd, relativePath, "original");
+        const target = path.join(cwd, relativePath);
+        yield* Effect.promise(() => NodeFSP.chmod(target, 0o200));
+        yield* service
+          .writeFile({ cwd, relativePath, contents: "updated" })
+          .pipe(Effect.ensuring(Effect.promise(() => NodeFSP.chmod(target, 0o600))));
+        expect((yield* service.readFile({ cwd, relativePath })).contents).toBe("updated");
+      }),
+  );
+
+  it.effect("creates nested directories and overwrites the same file preserving its BOM", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* makeTempDir;
+      const relativePath = "new/nested/example.txt";
+      yield* service.writeFile({ cwd, relativePath, contents: "\uFEFFfirst" });
+      yield* service.writeFile({ cwd, relativePath, contents: "second" });
+      expect(Buffer.from(yield* fs.readFile(path.join(cwd, relativePath))).toString("utf8")).toBe(
+        "\uFEFFsecond",
+      );
+    }),
+  );
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() === "win32")(
+    "pins Windows parents against rename and refuses junctions",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.realPath(yield* makeTempDir);
+        const outside = yield* fs.realPath(yield* makeTempDir);
+        const parent = path.join(cwd, "new", "nested");
+        yield* Effect.promise(async () => {
+          await withWindowsWriteParent(path.join(parent, "file.txt"), async (directory) => {
+            expect(directory).toBe(parent);
+            await expect(NodeFSP.rename(directory, directory + ".old")).rejects.toThrow();
+          });
+          await NodeFSP.rename(parent, parent + ".old");
+          await NodeFSP.symlink(outside, parent, "junction");
+          await expect(
+            withWindowsWriteParent(path.join(parent, "child", "file.txt"), async () => undefined),
+          ).rejects.toThrow("ordinary directory");
+          expect(await NodeFSP.readdir(outside)).toEqual([]);
+        });
+      }),
   );
 
   describe("getMetadata", () => {

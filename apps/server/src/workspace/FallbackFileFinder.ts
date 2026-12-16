@@ -8,7 +8,6 @@ import type {
   DirItem,
   DirSearchOptions,
   DirSearchResult,
-  FileFinder as FileFinderType,
   FileItem,
   GrepMatch,
   GrepOptions,
@@ -24,6 +23,7 @@ import type {
   WatchOptions,
   WatchUnsubscribe,
 } from "@ff-labs/fff-node";
+import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
@@ -62,7 +62,7 @@ function parseGlobConstraint(query: string): { text: string; ext?: string } {
   return { text: trimmed };
 }
 
-class FallbackFileFinder {
+export class FallbackFileFinder {
   private readonly basePath: string;
   private files: FileItem[] = [];
   private dirs: DirItem[] = [];
@@ -174,10 +174,13 @@ class FallbackFileFinder {
     _callback: WatchBatchCallback,
     _options?: WatchOptions,
   ): Promise<Result<WatchUnsubscribe>> {
-    return okResult(() => {});
+    return { ok: false, error: "File watching is unavailable." };
   }
 
-  async fileSearchAsync(query: string, options?: SearchOptions): Promise<Result<SearchResult>> {
+  async fileSearchAsync(
+    query: string,
+    options?: SearchOptions & { readonly imageOnly?: boolean },
+  ): Promise<Result<SearchResult>> {
     await this.waitForIndexReady();
     const pageSize = options?.pageSize ?? 100;
     const { text, ext } = parseGlobConstraint(query);
@@ -185,6 +188,7 @@ class FallbackFileFinder {
     const scored: Array<{ item: FileItem; score: number }> = [];
 
     for (const item of this.files) {
+      if (options?.imageOnly && !isProjectFaviconPath(item.relativePath)) continue;
       if (ext && !item.relativePath.toLowerCase().endsWith(ext)) continue;
       if (q === "") {
         scored.push({ item, score: 1 });
@@ -281,40 +285,55 @@ class FallbackFileFinder {
     });
   }
 
-  async grepAsync(query: string, options?: GrepOptions): Promise<Result<GrepResult>> {
+  async grepAsync(
+    query: string,
+    options?: GrepOptions & {
+      readonly caseSensitive?: boolean;
+      readonly wholeWord?: (line: string, range: { start: number; end: number }) => boolean;
+      readonly ignored?: (relativePath: string) => boolean;
+    },
+  ): Promise<Result<GrepResult & { incomplete: boolean }>> {
+    const budget = options?.timeBudgetMs ?? 0;
+    const deadline = budget > 0 ? performance.now() + budget : Infinity;
+    const expired = () => performance.now() >= deadline;
     await this.waitForIndexReady();
     const pageSize = options?.pageSize ?? 50;
     const maxFileSize = options?.maxFileSize ?? MAX_GREP_FILE_BYTES;
     const maxPerFile = options?.maxMatchesPerFile ?? 200;
-    const mode = options?.mode ?? "plain";
-    const smartCase = options?.smartCase ?? true;
-    const caseSensitive = smartCase ? /[A-Z]/.test(query) : true;
-
-    let regex: RegExp | null = null;
+    const caseSensitive =
+      options?.caseSensitive ?? (options?.smartCase === false || /[A-Z]/.test(query));
+    const flags = caseSensitive ? "gu" : "giu";
     let regexFallbackError: string | undefined;
-    if (mode === "regex") {
-      try {
-        regex = new RegExp(query, caseSensitive ? "g" : "gi");
-      } catch (error) {
-        regexFallbackError = error instanceof Error ? error.message : String(error);
-      }
+    let regex: RegExp;
+    try {
+      regex = new RegExp(options?.mode === "regex" ? query : RegExp.escape(query), flags);
+    } catch (error) {
+      regexFallbackError = error instanceof Error ? error.message : String(error);
+      regex = new RegExp(RegExp.escape(query), flags);
     }
-
-    const needle = caseSensitive ? query : query.toLowerCase();
     const items: GrepMatch[] = [];
     let totalFilesSearched = 0;
+    let incomplete = false;
 
-    for (const file of this.files) {
-      if (items.length >= pageSize) break;
-      if (file.size <= 0 || file.size > maxFileSize) continue;
+    files: for (const file of this.files) {
+      if (expired()) {
+        incomplete = true;
+        break;
+      }
+      if (options?.ignored?.(file.relativePath)) continue;
       let buf: Buffer;
       try {
         const name = NodePath.join(this.basePath, file.relativePath);
         if (this.excluded?.(name)) continue;
         const handle = await openVerifiedFile(name);
         try {
+          // A cached zero-size file may have grown since the last scan.
           const stat = await handle.stat();
-          if (!stat.isFile() || stat.size > maxFileSize) continue;
+          if (!stat.isFile() || stat.size === 0 || stat.size > maxFileSize) continue;
+          if (expired()) {
+            incomplete = true;
+            break;
+          }
           buf = await handle.readFile();
         } finally {
           await handle.close();
@@ -325,53 +344,43 @@ class FallbackFileFinder {
       if (buf.subarray(0, 8192).includes(0)) continue;
       totalFilesSearched += 1;
 
-      const text = buf.toString("utf8");
-      const lines = text.split(/\r?\n/);
+      const lines = buf.toString("utf8").split("\n");
       let fileMatches = 0;
       let byteOffset = 0;
 
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i]!;
-        const lineByteLen = Buffer.byteLength(line, "utf8") + 1;
-        if (fileMatches >= maxPerFile || items.length >= pageSize) break;
-
-        const ranges: [number, number][] = [];
-        if (regex !== null) {
-          regex.lastIndex = 0;
-          let m: RegExpExecArray | null;
-          while ((m = regex.exec(line)) !== null) {
-            if (m[0].length === 0) {
-              regex.lastIndex += 1;
-              continue;
-            }
-            const startByte = Buffer.byteLength(line.slice(0, m.index), "utf8");
-            const endByte = startByte + Buffer.byteLength(m[0], "utf8");
-            ranges.push([startByte, endByte]);
-          }
-        } else if (needle.length > 0) {
-          const hay = caseSensitive ? line : line.toLowerCase();
-          let pos = 0;
-          while ((pos = hay.indexOf(needle, pos)) !== -1) {
-            const startByte = Buffer.byteLength(line.slice(0, pos), "utf8");
-            const endByte =
-              startByte + Buffer.byteLength(line.slice(pos, pos + needle.length), "utf8");
-            ranges.push([startByte, endByte]);
-            pos += needle.length;
-          }
+      for (const [i, raw] of lines.entries()) {
+        if (expired()) {
+          incomplete = true;
+          break files;
         }
-
+        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        const ranges: [number, number][] = [];
+        for (const match of line.matchAll(regex)) {
+          if (expired()) {
+            incomplete = true;
+            break files;
+          }
+          const start = match.index;
+          const end = start + match[0].length;
+          if (start === end || (options?.wholeWord && !options.wholeWord(line, { start, end })))
+            continue;
+          // Only a further eligible hit proves that an exact-size page is incomplete.
+          if (items.length >= pageSize || fileMatches >= maxPerFile) {
+            incomplete = true;
+            if (items.length >= pageSize) break files;
+            continue files;
+          }
+          const startByte = Buffer.byteLength(line.slice(0, start), "utf8");
+          ranges.push([startByte, startByte + Buffer.byteLength(match[0], "utf8")]);
+          // Hits beyond the preview qualify the line but do not require extra ranges.
+          if (end >= 512) break;
+        }
         if (ranges.length > 0) {
           fileMatches += 1;
           items.push({
-            relativePath: file.relativePath,
-            fileName: file.fileName,
-            gitStatus: file.gitStatus,
-            size: file.size,
-            modified: file.modified,
+            ...file,
+            size: buf.length,
             isBinary: false,
-            totalFrecencyScore: 0,
-            accessFrecencyScore: 0,
-            modificationFrecencyScore: 0,
             lineNumber: i + 1,
             col: ranges[0]![0],
             byteOffset,
@@ -379,12 +388,13 @@ class FallbackFileFinder {
             matchRanges: ranges,
           });
         }
-        byteOffset += lineByteLen;
+        byteOffset += Buffer.byteLength(raw, "utf8") + 1;
       }
     }
 
     return okResult({
       items,
+      incomplete,
       totalMatched: items.length,
       totalFilesSearched,
       totalFiles: this.files.length,
@@ -404,6 +414,6 @@ class FallbackFileFinder {
 export function createFallbackFileFinder(
   basePath: string,
   excluded?: (canonicalPath: string) => boolean,
-): Result<FileFinderType> {
-  return okResult(new FallbackFileFinder(basePath, excluded) as unknown as FileFinderType);
+): Result<FallbackFileFinder> {
+  return okResult(new FallbackFileFinder(basePath, excluded));
 }

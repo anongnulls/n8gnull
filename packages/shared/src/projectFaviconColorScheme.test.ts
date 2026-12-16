@@ -62,6 +62,28 @@ describe("resolveSvgColorScheme", () => {
     );
   });
 
+  it("reads a quoted greater-than sign on both the root and a style", () => {
+    const root = '<svg data-info="a>b">';
+    const style =
+      "<style data-note='c>d' media=\"(prefers-color-scheme: dark)\">svg{color:white}</style>";
+    expect(resolveSvgColorScheme(root + style + "</svg>", "light")).toBe(root + "</svg>");
+    expect(resolveSvgColorScheme(root + style + "</svg>", "dark")).toBe(
+      '<svg color="white" data-info="a>b"><style data-note=\'c>d\'>svg{color:white}</style></svg>',
+    );
+  });
+
+  it("resolves styles in complete CDATA sections mixed with CSS", () => {
+    const css = "/* <![CDATA[ */ svg{color:red} /* ]]> */";
+    expect(resolveSvgColorScheme("<svg><style>" + css + "</style></svg>", "light")).toBe(
+      '<svg color="red"><style> svg{color:red} </style></svg>',
+    );
+    const broken = "<svg><style>" + css + "<![CDATA[</style></svg>";
+    expect(resolveSvgColorScheme(broken, "dark")).toBe(broken);
+    const exposed =
+      "<svg><style>/* <![CDATA[ */ <style>svg{color:red}</style> /* ]]> */</style></svg>";
+    expect(resolveSvgColorScheme(exposed, "dark")).toBe(exposed);
+  });
+
   it("does not partially rewrite nested or incomplete markup", () => {
     const prefix = "<svg><style>svg{color:blue}</style>";
     const incomplete = prefix + "<!--".repeat(20_000);

@@ -265,6 +265,13 @@ export function resolvePastedPath(previous: string, next: string): string {
     : previous.startsWith(next);
   if (isTyping) return next;
 
+  // Keep the pasted opening quote separate from shell escapes in the existing prefix.
+  const appended = previous && next.startsWith(previous) ? next.slice(previous.length) : "";
+  if (appended.startsWith("'") || appended.startsWith('"')) {
+    const suffix = quotedPathAtEnd(appended);
+    if (suffix?.index === 0 && isPastedFolderPath(suffix.path)) return suffix.path;
+  }
+
   const match = quotedPathAtEnd(next);
   // Text before the quote that wasn't in the box is a search, not a folder to paste after.
   if (match && previous.startsWith(next.slice(0, match.index).trimEnd())) {

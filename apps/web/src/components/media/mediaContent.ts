@@ -1,3 +1,4 @@
+import { parseUrl } from "@t3tools/shared/url";
 import { msg } from "gt-react";
 
 import { m } from "~/i18n/messages";
@@ -16,12 +17,12 @@ export function resolveProtocolRelativeMediaUrl(src: string): string {
 export function videoSourceUrl(src: string | null): string | null {
   if (!src) return null;
   const value = resolveProtocolRelativeMediaUrl(src);
-  const url = URL.parse(value);
+  const url = parseUrl(value);
   if (!url) {
     // Relative references cannot contain a scheme or an authority.
     if (/^[\s\\]|^\/[/\\]|[\r\n\t]/.test(value)) return null;
     const base = "https://media.invalid";
-    return URL.parse(value, base)?.origin === base ? value : null;
+    return parseUrl(value, base)?.origin === base ? value : null;
   }
   if (["http:", "https:", "blob:"].includes(url.protocol)) return url.href;
   return /^data:video\//i.test(url.href) ? url.href : null;

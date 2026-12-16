@@ -1057,7 +1057,9 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
               return deletedProject(input.projectId);
             }),
         }),
-        Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ discard: () => Effect.void }),
+        Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({
+          discardAfter: (_, deletion) => deletion,
+        }),
       ),
     );
     const toolkit = yield* ProjectToolkit.pipe(

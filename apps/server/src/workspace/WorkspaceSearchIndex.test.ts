@@ -7,9 +7,11 @@ import { ChildProcessSpawner } from "effect/process";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { FallbackFileFinder } from "./FallbackFileFinder.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
 const testLayer = VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer));
@@ -655,4 +657,101 @@ it.live(
       yield* runChecks();
       expect(grep).toHaveBeenCalled();
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("filters images before the fallback result cap and preserves regex and word options", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const hidden = path.join(cwd, "aaa.png");
+    yield* fs.writeFileString(hidden, "cat private");
+    yield* fs.writeFileString(path.join(cwd, "a.txt"), "scat dogmatic\nCAT\nDog\ncat\n");
+    yield* fs.writeFileString(path.join(cwd, "z.PNG"), "");
+    const policy = { needsFiltering: () => true, isInternal: (file: string) => file === hidden };
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", policy);
+    expect(yield* index.search("", 1, "file", true)).toEqual({
+      entries: [{ path: "z.PNG", kind: "file" }],
+      truncated: false,
+    });
+    const grep = (limit: number, caseSensitive = false) =>
+      index.searchContents({
+        query: "cat|dog",
+        limit,
+        caseSensitive,
+        useRegex: true,
+        wholeWord: true,
+      });
+    const partial = yield* grep(2);
+    expect(partial.matches.map((match) => match.lineContent)).toEqual(["CAT", "Dog"]);
+    expect(partial.truncated).toBe(true);
+    expect(partial.regexFallbackError).toBeUndefined();
+    const plain = yield* index.searchContents({
+      query: "cat",
+      limit: 3,
+      caseSensitive: false,
+      useRegex: false,
+      wholeWord: true,
+    });
+    expect(plain.matches.map((match) => match.lineContent)).toEqual(["CAT", "cat"]);
+    const complete = yield* grep(3);
+    expect(complete.matches.map((match) => match.lineContent)).toEqual(["CAT", "Dog", "cat"]);
+    expect(complete.truncated).toBe(false);
+    expect((yield* grep(3, true)).matches.map((match) => match.lineContent)).toEqual(["cat"]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.effect("rechecks empty files immediately and refreshes the unwatched fallback index", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const old = path.join(cwd, "old.txt");
+    yield* fs.writeFileString(old, "");
+    const policy = { needsFiltering: () => true, isInternal: () => false };
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", policy);
+    const search = () =>
+      index.searchContents({
+        query: "needle",
+        limit: 3,
+        wholeWord: false,
+        useRegex: false,
+        caseSensitive: true,
+      });
+    expect((yield* search()).matches).toEqual([]);
+    yield* fs.writeFileString(old, "needle");
+    expect((yield* search()).matches.map((match) => match.path)).toEqual(["old.txt"]);
+    yield* fs.remove(old);
+    yield* fs.writeFileString(path.join(cwd, "new.txt"), "needle");
+    yield* TestClock.adjust("2100 millis");
+    expect((yield* search()).matches.map((match) => match.path)).toEqual(["new.txt"]);
+    expect((yield* index.list()).entries).toEqual([{ path: "new.txt", kind: "file" }]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("reports an incomplete fallback search if its deadline expires without a match", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "a.txt"), "no match\n".repeat(10));
+    yield* fs.writeFileString(path.join(cwd, "b.txt"), "no match");
+    const finder = new FallbackFileFinder(cwd);
+    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    yield* Effect.promise(async () => {
+      await finder.waitForIndexReady();
+      expect((await finder.watchAsync(() => {})).ok).toBe(false);
+      let tick = 0;
+      const timer = vi.spyOn(performance, "now").mockImplementation(() => tick++);
+      try {
+        const response = await finder.grepAsync("absent", { timeBudgetMs: 6 });
+        expect(response).toMatchObject({
+          ok: true,
+          value: { items: [], incomplete: true, totalFilesSearched: 1 },
+        });
+      } finally {
+        timer.mockRestore();
+      }
+    });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

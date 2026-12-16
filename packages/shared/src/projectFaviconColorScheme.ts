@@ -3,13 +3,13 @@ import * as Result from "effect/Result";
 
 const SVG_DATA_URL_PREFIX = "data:image/svg+xml;base64,";
 const MARKUP_START = /<!--|<!\[CDATA\[|<\?|<(svg|style)(?=[\s/>])/gi;
-const STYLE_END = /<\/style\s*>/gi;
+const STYLE_END = /<\/style\s*>/iy;
 const COLOR_SCHEME_MEDIA_RE = /@media\s*\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)\s*\{/gi;
 const AT_RULE_BLOCK_RE = /@[^@{};]*\{/g;
 const RULE_RE = /(?:^|(?<=[{}]))([^{}]*)\{([^{}]*)\}/g;
 const IMPORTANT_RE = /!\s*important$/i;
 const PLAIN_COLOR_RE = /^(?:#[\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?)\([\d\s.,%/]+\))$/i;
-const ATTRIBUTE = /\s+([^\s"'=<>/]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/y;
+const ATTRIBUTE = /\s+([^\s"'=<>/]+)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/y;
 const COLOR_SCHEME_CONDITION_RE = /^\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)$/i;
 
 export type FaviconColorScheme = "light" | "dark";
@@ -42,24 +42,23 @@ export function resolveSvgColorScheme(svg: string, scheme: FaviconColorScheme) {
       continue;
     }
     const start = tag.index;
-    const end = svg.indexOf(">", tags.lastIndex);
-    if (end < 0) return svg;
-    tags.lastIndex = end + 1;
-    let open = svg.slice(start, end + 1);
     const isRoot = tag[1].toLowerCase() === "svg";
-    const attribute = readAttribute(open, tag[0].length, isRoot ? "color" : "media");
+    const attribute = readOpeningTag(svg, start, tags.lastIndex, isRoot ? "color" : "media");
     if (!attribute) return svg;
+    tags.lastIndex = attribute.end;
+    let open = svg.slice(start, attribute.end);
     if (isRoot) {
       root ??= { index: start, tag: open, updated: attribute.without };
       continue;
     }
     if (!root || open.endsWith("/>")) continue;
-    closeStyle.lastIndex = end + 1;
+    const closeIndex = nextStyleMarkup(svg, attribute.end);
+    if (closeIndex < 0) return svg;
+    closeStyle.lastIndex = closeIndex;
     const close = closeStyle.exec(svg);
     if (!close) return svg;
     tags.lastIndex = closeStyle.lastIndex;
-    const css = svg.slice(end + 1, close.index);
-    if (css.includes("<") && !/^\s*<!\[CDATA\[[^<]*\]\]>\s*$/.test(css)) return svg;
+    const css = svg.slice(attribute.end, close.index);
     const media = attribute.value?.trim();
     if (media) {
       const condition = media.match(COLOR_SCHEME_CONDITION_RE);
@@ -74,6 +73,8 @@ export function resolveSvgColorScheme(svg: string, scheme: FaviconColorScheme) {
     const resolvedCss = replaceBlocks(stripCssComments(css), COLOR_SCHEME_MEDIA_RE, (match, body) =>
       match[1]?.toLowerCase() === scheme ? body : "",
     );
+    // A CSS rewrite must never expose markup from a removed CDATA wrapper.
+    if (nextStyleMarkup(resolvedCss, 0) !== resolvedCss.length) return svg;
     stylesheet += resolvedCss + "\n";
     result += svg.slice(cursor, start) + open + resolvedCss + close[0];
     cursor = tags.lastIndex;
@@ -85,19 +86,41 @@ export function resolveSvgColorScheme(svg: string, scheme: FaviconColorScheme) {
   return styled.slice(0, root.index) + updated + styled.slice(root.index + root.tag.length);
 }
 
-// Consume attributes in order so text inside one value cannot match another attribute.
-function readAttribute(tag: string, offset: number, name: string) {
+// CDATA can appear between ordinary CSS fragments. Only the closing style tag
+// is valid markup outside those sections.
+function nextStyleMarkup(svg: string, offset: number) {
+  while (offset < svg.length) {
+    const start = svg.indexOf("<", offset);
+    if (start < 0) return svg.length;
+    if (!svg.startsWith("<![CDATA[", start)) return start;
+    const end = svg.indexOf("]]>", start + 9);
+    if (end < 0) return -1;
+    offset = end + 3;
+  }
+  return svg.length;
+}
+
+// Consume whole quoted attributes before looking for the tag terminator.
+function readOpeningTag(svg: string, start: number, offset: number, name: string) {
   const pattern = new RegExp(ATTRIBUTE);
   let value: string | undefined;
-  let without = tag;
-  while (offset < tag.length) {
+  let from = start;
+  let to = start;
+  while (offset < svg.length) {
     pattern.lastIndex = offset;
-    const match = pattern.exec(tag);
-    if (!match) return /^\s*\/?>$/.test(tag.slice(offset)) ? { value, without } : undefined;
+    const match = pattern.exec(svg);
+    if (!match) {
+      const terminator = /\s*\/?>/y;
+      terminator.lastIndex = offset;
+      if (!terminator.test(svg)) return;
+      const end = terminator.lastIndex;
+      return { value, end, without: svg.slice(start, from) + svg.slice(to, end) };
+    }
     if (match[1]?.toLowerCase() === name) {
       if (value !== undefined) return;
       value = match[2] ?? match[3];
-      without = tag.slice(0, offset) + tag.slice(pattern.lastIndex);
+      from = offset;
+      to = pattern.lastIndex;
     }
     offset = pattern.lastIndex;
   }

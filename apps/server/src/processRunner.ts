@@ -26,6 +26,8 @@ export interface ProcessRunInput {
   readonly stdin?: string | undefined;
   /** Receives every stdout chunk, including bytes beyond the buffered output limit. */
   readonly onStdoutChunk?: ((chunk: Uint8Array) => void) | undefined;
+  /** Apply backpressure while a consumer checks each chunk before the next arrives. */
+  readonly consumeStdoutChunk?: ((chunk: Uint8Array) => Effect.Effect<void>) | undefined;
   /** Runs after successful spawn, before cancellation can interrupt acquisition. */
   readonly onSpawn?: (() => void) | undefined;
   readonly maxOutputBytes?: number | undefined;
@@ -320,6 +322,9 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
 
   const stdin = input.stdin;
   const onStdoutChunk = input.onStdoutChunk;
+  const stdoutStream = onStdoutChunk
+    ? child.stdout.pipe(Stream.tap((chunk) => Effect.sync(() => onStdoutChunk(chunk))))
+    : child.stdout;
   const writeStdin =
     stdin === undefined
       ? Effect.void
@@ -345,9 +350,9 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         cwd: input.cwd,
         spawnCwd: input.spawnCwd,
         streamName: "stdout",
-        stream: onStdoutChunk
-          ? child.stdout.pipe(Stream.tap((chunk) => Effect.sync(() => onStdoutChunk(chunk))))
-          : child.stdout,
+        stream: input.consumeStdoutChunk
+          ? stdoutStream.pipe(Stream.tap(input.consumeStdoutChunk))
+          : stdoutStream,
         maxOutputBytes,
         outputMode,
         truncatedMarker,

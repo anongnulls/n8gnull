@@ -77,7 +77,8 @@ const allowedCloneUrl = (remote: string) => {
     }
   }
   // Git's scp-style SSH syntax. Exclude helper::, drive letters and local paths.
-  return /^(?:[a-zA-Z0-9_][\w.-]*@)?(?:[a-zA-Z0-9][a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\]):(?!:|\/\/).+$/u.test(
+  if (/^[a-zA-Z0-9]:/.test(remote)) return false;
+  return /^(?:[a-zA-Z0-9_][\w.-]*@)?(?:[a-zA-Z0-9][a-zA-Z0-9.-]*|\[[a-fA-F0-9:]+\]):(?!:|\/\/).+$/u.test(
     remote,
   );
 };
@@ -99,6 +100,10 @@ export class SourceControlRepositoryService extends Context.Service<
       input: SourceControlCloneRepositoryInput,
       options?: SourceControlCloneOptions,
     ) => Effect.Effect<SourceControlCloneRepositoryResult, SourceControlRepositoryError>;
+    readonly verifyCloneDestination: (
+      destinationPath: string,
+      destinationIdentity: string,
+    ) => Effect.Effect<void, SourceControlRepositoryError>;
     readonly discardClone: (
       destinationPath: string,
       destinationIdentity: string,
@@ -349,6 +354,24 @@ export const make = Effect.gen(function* () {
     Effect.provideService(SourceControlRateLimit.Interactive, true),
   );
 
+  // Resolve only the standard Darwin aliases, never an arbitrary user-owned
+  // symlink below them. The verified directory open still checks every component.
+  const physicalClonePath = Effect.fnUntraced(function* (value: string) {
+    const absolute = path.resolve(value);
+    const alias =
+      platform === "darwin" ? /^\/(?:tmp|var|etc)(?=\/|$)/u.exec(absolute)?.[0] : undefined;
+    if (!alias) return absolute;
+    const target = yield* fileSystem.realPath(alias).pipe(Effect.orElseSucceed(() => null));
+    if (target !== "/private" + alias) {
+      return yield* new SourceControlRepositoryError({
+        operation: "cloneRepository",
+        provider: SourceControlProviderKind.make("unknown"),
+        detail: "The clone destination uses an unverified system alias.",
+      });
+    }
+    return "/private" + absolute;
+  });
+
   const normalizeDestinationPath = Effect.fn("SourceControlRepositoryService.normalizeDestination")(
     function* (destinationPath: string) {
       const trimmed = destinationPath.trim();
@@ -361,20 +384,24 @@ export const make = Effect.gen(function* () {
       }
 
       const expanded = expandHomePath(trimmed, yield* HostProcess.HomeDirectory);
-      const normalized = path.resolve(expanded);
-      const managed = path.resolve(config.baseDir, "projects");
+      const normalized = yield* physicalClonePath(expanded);
+      const base = yield* physicalClonePath(config.baseDir);
       const access = yield* CloneFilesystemAccess;
       const grant = yield* access;
-      const permitted =
-        path.dirname(normalized) === managed ||
-        (!isWithinRoot(path, normalized, path.resolve(config.baseDir)) &&
-          (grant === "full" ||
-            grant.some(
-              (root) =>
-                path.isAbsolute(root) &&
-                path.dirname(path.resolve(root)) !== path.resolve(root) &&
-                isWithinRoot(path, normalized, path.resolve(root)),
-            )));
+      let permitted = path.dirname(normalized) === path.join(base, "projects");
+      if (!permitted && !isWithinRoot(path, normalized, base)) {
+        if (grant === "full") permitted = true;
+        else {
+          for (const root of grant) {
+            if (!path.isAbsolute(root)) continue;
+            const physical = yield* physicalClonePath(root);
+            if (path.dirname(physical) !== physical && isWithinRoot(path, normalized, physical)) {
+              permitted = true;
+              break;
+            }
+          }
+        }
+      }
       const parts = expanded.split(path.sep);
       if (
         !path.isAbsolute(expanded) ||
@@ -442,6 +469,13 @@ export const make = Effect.gen(function* () {
       (handle) => Effect.promise(() => handle.close()),
     );
   };
+
+  const verifyCloneDestination = Effect.fn("SourceControlRepositoryService.verifyCloneDestination")(
+    function* (destinationPath: string, destinationIdentity: string) {
+      const normalized = yield* normalizeDestinationPath(destinationPath);
+      yield* withDestination(normalized, "cloneRepository", destinationIdentity, () => Effect.void);
+    },
+  );
 
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
@@ -662,6 +696,7 @@ export const make = Effect.gen(function* () {
 
     // A ref list read while the clone ran saw an unborn HEAD and no refs.
     yield* git.invalidateRefs(prepared.destinationPath);
+    yield* verifyCloneDestination(prepared.destinationPath, prepared.destinationIdentity);
     return {
       cwd: prepared.destinationPath,
       remoteUrl,
@@ -692,26 +727,32 @@ export const make = Effect.gen(function* () {
           }
           if (entries.length === 0) return;
           if (platform === "darwin") {
-            // Darwin cannot traverse /dev/fd/N. Check the child's cwd after chdir
-            // and remove only the partial checkout's entries relative to that cwd.
-            const cleanup = checkedCwdCommand(platform, cwdIdentity, "/bin/rm", [
-              "-rf",
-              ...entries.map((name) => "./" + name),
-            ]);
-            const code = yield* spawner.exitCode(
-              ChildProcess.make(cleanup.command, cleanup.args, {
-                cwd: directory,
-                stdin: "ignore",
-                stdout: "ignore",
-                stderr: "ignore",
-              }),
-            );
-            if (code !== 0)
-              return yield* new SourceControlRepositoryError({
-                operation: "discardClone",
-                provider: SourceControlProviderKind.make("unknown"),
-                detail: "The partial clone could not be removed.",
-              });
+            // Darwin cannot traverse /dev/fd/N. Recheck cwd in each child,
+            // batch below ARG_MAX, and keep .git until the last batch for retries.
+            const ordered = entries.filter((entry) => entry !== ".git");
+            ordered.push(".git");
+            const batchSize = 128;
+            for (let i = 0; i < ordered.length; i += batchSize) {
+              const cleanup = checkedCwdCommand(platform, cwdIdentity, "/bin/rm", [
+                "-rf",
+                ...ordered.slice(i, i + batchSize).map((name) => "./" + name),
+              ]);
+              const code = yield* spawner.exitCode(
+                ChildProcess.make(cleanup.command, cleanup.args, {
+                  cwd: directory,
+                  env: {},
+                  stdin: "ignore",
+                  stdout: "ignore",
+                  stderr: "ignore",
+                }),
+              );
+              if (code !== 0)
+                return yield* new SourceControlRepositoryError({
+                  operation: "discardClone",
+                  provider: SourceControlProviderKind.make("unknown"),
+                  detail: "The partial clone could not be removed.",
+                });
+            }
             return;
           }
           // Never unlink the checked directory and recreate it through an unchecked parent.
@@ -840,6 +881,7 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
+    verifyCloneDestination,
     discardClone: Effect.fnUntraced(function* (destinationPath, destinationIdentity) {
       return yield* discardClone(destinationPath, destinationIdentity).pipe(
         mapRepositoryError("discardClone", SourceControlProviderKind.make("unknown")),

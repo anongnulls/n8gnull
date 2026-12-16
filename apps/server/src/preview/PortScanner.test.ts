@@ -8,6 +8,8 @@ import {
 import * as ProcessGroup from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -149,7 +151,7 @@ effectIt.effect(
       yield* scanner.retain;
       const watch = (configuredUrls: Effect.Effect<ReadonlyArray<string>>) =>
         Effect.gen(function* () {
-          const initialSnapshot = yield* scanner.scan(yield* configuredUrls);
+          const initialSnapshot = yield* scanner.scan(configuredUrls);
           yield* scanner.subscribe({ configuredUrls, initialSnapshot }, () => Effect.void);
         });
       yield* watch(
@@ -165,7 +167,7 @@ effectIt.effect(
           projects,
         );
         yield* watch(urls);
-        yield* scanner.scan(yield* urls);
+        yield* scanner.scan(urls);
         yield* TestClock.adjust(Duration.seconds(12));
         expect(requests).toEqual([approved]);
         expect(redirects).toEqual(["manual"]);
@@ -181,6 +183,41 @@ effectIt.effect(
     }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
   },
 );
+
+effectIt.effect("rechecks saved scripts when a queued scan finally acquires its permit", () => {
+  const url = "http://localhost:5173/removed";
+  const requests: string[] = [];
+  const fetchFn = ((input: Parameters<typeof globalThis.fetch>[0]) => {
+    requests.push(String(input));
+    return Promise.resolve(new Response(null, { status: 204 }));
+  }) as typeof globalThis.fetch;
+  return Effect.gen(function* () {
+    const scanner = yield* PortScanner.PortDiscovery;
+    const acquired = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<ReadonlyArray<string>>();
+    const first = yield* scanner
+      .scan(Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(release))))
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(acquired);
+    let saved = true;
+    const permissions = PortScanner.authorizedProbeUrls(
+      [AuthPreviewOperateScope],
+      [url],
+      Effect.sync(() => [{ scripts: saved ? [{ previewUrl: url }] : [] }]),
+    );
+    const waiting = yield* scanner
+      .scan(permissions)
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    saved = false;
+    yield* Deferred.succeed(release, []);
+    yield* Fiber.join(first);
+    expect(yield* Fiber.join(waiting)).toEqual([]);
+    expect(requests).toEqual([]);
+    saved = true;
+    yield* scanner.scan(permissions);
+    expect(requests).toEqual([url]);
+  }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
+});
 
 effectIt.effect("matches normalized client URLs to saved origins without adding other paths", () =>
   Effect.gen(function* () {
@@ -212,6 +249,10 @@ effectIt.effect("projects configured paths independently for simultaneous subscr
     const scanner = yield* ownedScanner();
     const docsSnapshots: ReadonlyArray<DiscoveredLocalServer>[] = [];
     const adminSnapshots: ReadonlyArray<DiscoveredLocalServer>[] = [];
+    const passiveSnapshots: ReadonlyArray<DiscoveredLocalServer>[] = [];
+    yield* scanner.subscribe({ configuredUrls: [], initialSnapshot: [] }, (servers) =>
+      Effect.sync(() => passiveSnapshots.push(servers)),
+    );
     yield* scanner.subscribe({ configuredUrls: [docsUrl], initialSnapshot: [] }, (servers) =>
       Effect.sync(() => docsSnapshots.push(servers)),
     );
@@ -223,8 +264,15 @@ effectIt.effect("projects configured paths independently for simultaneous subscr
     expect(docsSnapshots.at(-1)?.[0]?.url).toBe(docsUrl);
     expect(adminSnapshots.at(-1)?.[0]?.url).toBe(adminUrl);
 
+    expect(docsSnapshots.at(-1)?.[0]?.probeStatus).toBe("succeeded");
+    expect(passiveSnapshots.at(-1)?.[0]).toMatchObject({
+      url: `http://localhost:${LSOF_TEST_PORT}`,
+      probeStatus: "not-probed",
+    });
     ready = false;
     yield* TestClock.adjust(Duration.seconds(15));
+    expect(docsSnapshots.at(-1)?.[0]?.probeStatus).toBe("failed");
+    expect(passiveSnapshots).toHaveLength(1);
     expect(docsSnapshots.at(-1)?.[0]?.url).toBe(docsUrl);
     expect(adminSnapshots.at(-1)?.[0]?.url).toBe(adminUrl);
   }).pipe(Effect.scoped, Effect.provide(layer));
