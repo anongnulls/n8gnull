@@ -4,7 +4,11 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
-import { openPinnedWindowsDirectory, withWindowsWriteParent } from "./windowsWrite.ts";
+import {
+  openPinnedWindowsDirectory,
+  isUnsupportedWindowsDirectory,
+  withWindowsWriteParent,
+} from "./windowsWrite.ts";
 
 const platform = HostProcess.Platform.defaultValue();
 
@@ -102,6 +106,14 @@ export async function openVerifiedDirectory(
     await parent.close();
     throw error;
   }
+}
+
+/** A missing or no-follow-rejected folder may be skipped. Operational
+ * failures (including permission and descriptor limits) must propagate. */
+export function isMissingOrDisallowedDirectory(cause: unknown): boolean {
+  if (isUnsupportedWindowsDirectory(cause)) return true;
+  if (!(cause instanceof Error) || !("code" in cause)) return false;
+  return cause.code === "ENOENT" || cause.code === "ENOTDIR" || cause.code === "ELOOP";
 }
 
 /** Retain this pin until the last identity comparison. An open directory

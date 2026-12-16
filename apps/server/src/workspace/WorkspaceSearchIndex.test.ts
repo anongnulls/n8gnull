@@ -733,11 +733,11 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
     const scan = FallbackFileFinder.prototype.scanFilesAsync;
     const spy = vi
       .spyOn(FallbackFileFinder.prototype, "scanFilesAsync")
-      .mockImplementation(async function (this: FallbackFileFinder) {
+      .mockImplementation(async function (this: FallbackFileFinder, ...args) {
         started.resolve();
         await release.promise;
         try {
-          return await scan.call(this);
+          return await scan.apply(this, args);
         } finally {
           completed.resolve();
         }
@@ -1070,4 +1070,188 @@ it.live.each([true, false])(
         "src/nested.txt",
       ]);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+const filteredPolicy = { needsFiltering: () => true, isInternal: () => false };
+
+it.live("retries regex alternatives at Unicode whole-word edges in filtered searches", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(
+      path.join(cwd, "example.txt"),
+      "foobar! foo\nfooé!\néfoo\na)|(b\nfoo-bar\nfoo-baré!",
+    );
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content", filteredPolicy);
+    const search = (query: string) =>
+      index.searchContents({
+        query,
+        limit: 6,
+        useRegex: true,
+        caseSensitive: true,
+        wholeWord: true,
+      });
+    const result = yield* search("foo|foobar!|fooé!");
+    expect(result.matches.map((item) => item.matchRanges)).toEqual([
+      [
+        { start: 0, end: 7 },
+        { start: 8, end: 11 },
+      ],
+      [{ start: 0, end: 5 }],
+      [{ start: 0, end: 3 }],
+      [{ start: 0, end: 3 }],
+    ]);
+    const invalid = yield* search("a)|(b");
+    expect(invalid.regexFallbackError).toBeDefined();
+    expect(invalid.matches.map((item) => item.lineContent)).toEqual(["a)|(b"]);
+    expect(
+      (yield* search("foo\\-bar|foo\\-baré!")).matches.map((item) => item.lineContent),
+    ).toEqual(["foo-bar", "foo-baré!"]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("preserves fallback rules if the verified ignore handle fails to close", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const file = path.join(cwd, ".ignore");
+    yield* fs.writeFileString(file, "hidden.txt");
+    yield* fs.writeFileString(path.join(cwd, "hidden.txt"), "needle");
+    const handle = yield* Effect.promise(() => verifiedFiles.openVerifiedFile(file));
+    const close = handle.close.bind(handle);
+    vi.spyOn(handle, "close").mockImplementationOnce(async () => {
+      await close();
+      throw new Error("close failed");
+    });
+    vi.spyOn(verifiedFiles, "openVerifiedFile").mockResolvedValueOnce(handle);
+    const finder = new FallbackFileFinder(cwd);
+    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    expect(yield* Effect.promise(() => finder.waitForIndexReady())).toEqual({
+      ok: true,
+      value: true,
+    });
+    expect(yield* Effect.promise(() => finder.fileSearchAsync("hidden"))).toMatchObject({
+      ok: true,
+      value: { items: [] },
+    });
+    expect(yield* Effect.promise(() => finder.getScanProgressAsync())).toMatchObject({
+      ok: true,
+      value: { isScanning: false },
+    });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("caps .ignore reads even when the verified file grows after stat", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const file = path.join(cwd, ".ignore");
+    yield* fs.writeFileString(file, "#comment");
+    const handle = yield* Effect.promise(() => verifiedFiles.openVerifiedFile(file));
+    const stat = yield* Effect.promise(() => handle.stat());
+    vi.spyOn(handle, "stat").mockResolvedValueOnce(stat);
+    vi.spyOn(verifiedFiles, "openVerifiedFile").mockResolvedValueOnce(handle);
+    const read = vi.spyOn(handle, "read");
+    const readFile = vi.spyOn(handle, "readFile");
+    yield* fs.writeFileString(file, "x".repeat(70_000), { flag: "a" });
+    yield* fs.writeFileString(path.join(cwd, "secret.txt"), "needle");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+    expect(readFile).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledWith(expect.any(Buffer), 0, 65537, 0);
+    expect(yield* index.search("secret", 1)).toEqual({ entries: [], truncated: true });
+    expect(yield* index.list()).toEqual({ entries: [], truncated: true });
+    expect(
+      yield* index.searchContents({
+        query: "needle",
+        limit: 1,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      }),
+    ).toEqual({ matches: [], truncated: true });
+    yield* index.refresh();
+    expect(yield* index.search("secret", 1)).toEqual({ entries: [], truncated: true });
+    yield* fs.writeFileString(file, "#" + "x".repeat(65535));
+    yield* index.refresh();
+    expect(yield* index.search("secret", 1)).toEqual({
+      entries: [{ path: "secret.txt", kind: "file" }],
+      truncated: false,
+    });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("marks filtered paths and content incomplete when cumulative rule matching runs out", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, ".ignore"), "secret*\n" + "/nope\n".repeat(10000));
+    for (let n = 0; n < 12; n++)
+      yield* fs.writeFileString(path.join(cwd, "secret" + n + "x".repeat(200)), "needle");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+    expect(yield* index.search("secret", 1)).toEqual({ entries: [], truncated: true });
+    expect((yield* index.list()).truncated).toBe(true);
+    expect(
+      yield* index.searchContents({
+        query: "needle",
+        limit: 1,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      }),
+    ).toEqual({ matches: [], truncated: true });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("keeps a file hidden while a fallback refresh transfers its rule to Git", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const vcs = yield* VcsProcess.VcsProcess;
+    yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+    const write = (name: string, contents: string) =>
+      fs.writeFileString(path.join(cwd, name), contents);
+    yield* write(".ignore", "notes.txt");
+    yield* write("notes.txt", "needle");
+    let hold = false;
+    const blocked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy).pipe(
+      Effect.provideService(
+        VcsProcess.VcsProcess,
+        VcsProcess.VcsProcess.of({
+          run: (input) =>
+            hold && input.args.includes("ls-files")
+              ? Effect.promise(() => {
+                  blocked.resolve();
+                  return release.promise;
+                }).pipe(Effect.andThen(vcs.run(input)))
+              : vcs.run(input),
+        }),
+      ),
+    );
+    expect((yield* index.search("notes", 1)).entries).toEqual([]);
+    yield* write(".gitignore", "notes.txt");
+    yield* write(".ignore", "");
+    hold = true;
+    const refresh = yield* Effect.forkChild(index.refresh());
+    yield* Effect.promise(() => blocked.promise);
+    const during = yield* index.search("notes", 1);
+    const content = yield* index.searchContents({
+      query: "needle",
+      limit: 1,
+      wholeWord: false,
+      caseSensitive: true,
+      useRegex: false,
+    });
+    release.resolve();
+    yield* Fiber.join(refresh);
+    expect(during.entries).toEqual([]);
+    expect(content.matches).toEqual([]);
+    expect((yield* index.search("notes", 1)).entries).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

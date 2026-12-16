@@ -5,7 +5,7 @@ import * as NodeWorkerThreads from "node:worker_threads";
 // never interpolated into the program. The worker receives only verified text.
 const source = String.raw`
 const { parentPort, workerData } = require("node:worker_threads");
-const { query, caseSensitive } = workerData;
+const { query, caseSensitive, wholeWord } = workerData;
 let regex;
 let error;
 try {
@@ -45,8 +45,31 @@ try {
       pattern += char;
     }
   }
-  // Non-Unicode expressions permit escaped punctuation such as foo\-bar.
-  regex = new RegExp(pattern, caseSensitive ? "g" : "gi");
+  // Validate before wrapping: a misplaced parenthesis can become valid
+  // inside a group. Keep the original diagnostic and literal fallback.
+  const flags = caseSensitive ? "g" : "gi";
+  const original = new RegExp(pattern, flags);
+  if (!wholeWord) {
+    regex = original;
+  } else {
+    // At either edge reject only a position between two word characters.
+    // Zero-width assertions let the engine retry alternatives at that position.
+    const wrap = (word, body) => {
+      const edge = "(?!(?<=" + word + ")(?=" + word + "))";
+      return edge + "(?:" + body + ")" + edge;
+    };
+    try {
+      // ASCII punctuation escapes such as foo\-bar are valid in the
+      // legacy syntax. Spell them as hex escapes in a Unicode expression.
+      const unicode = pattern.replace(/\\([\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/g,
+        (_, char) => "\\x" + char.charCodeAt(0).toString(16));
+      regex = new RegExp(wrap("[\\p{Letter}\\p{Mark}\\p{Number}_]", unicode), flags + "u");
+    } catch {
+      // Preserve other legacy syntax. The caller also checks
+      // Unicode boundaries on every returned range.
+      regex = new RegExp(wrap("[a-zA-Z0-9_]", pattern), flags);
+    }
+  }
 } catch (cause) {
   error = cause.message;
 }
@@ -82,19 +105,19 @@ export class FallbackRegex {
 
   private static running = 0;
 
-  static create(query: string, caseSensitive: boolean) {
+  static create(query: string, caseSensitive: boolean, wholeWord: boolean) {
     // Limit concurrent engine instances across all workspaces. Busy searches
     // are incomplete and may be retried, never evaluated on the host thread.
     if (FallbackRegex.running >= 4) return undefined;
-    return new FallbackRegex(query, caseSensitive);
+    return new FallbackRegex(query, caseSensitive, wholeWord);
   }
 
-  private constructor(query: string, caseSensitive: boolean) {
+  private constructor(query: string, caseSensitive: boolean, wholeWord: boolean) {
     this.worker = new NodeWorkerThreads.Worker(source, {
       eval: true,
       execArgv: [],
       env: {},
-      workerData: { query, caseSensitive },
+      workerData: { query, caseSensitive, wholeWord },
     });
     this.worker.on("message", (response: Response) => this.pending?.(response));
     this.worker.on("error", () => this.close());

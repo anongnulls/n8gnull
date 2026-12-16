@@ -11,12 +11,19 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import { ProjectConflictError } from "./ProjectService.ts";
+
+// Give the expiry race test a configurable close export without replacing the real scope.
+vi.mock("effect/Scope", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("effect/Scope")>()),
+}));
 
 const projectId = ProjectId.make("project-1");
 const deleteId = CommandId.make("delete-project");
@@ -363,6 +370,83 @@ describe("ProjectCloneTracker", () => {
       });
     },
   );
+
+  it.effect(
+    "rollback preserves the original completion only until its retention timer expires",
+    () => {
+      const harness = makeHarness();
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* TestClock.adjust("20 seconds");
+        const previous = yield* tracker.get(projectId);
+        expect(previous?.phase).toBe("done");
+        yield* Effect.flip(
+          tracker.start(startInput, {
+            ...harness.hooks,
+            createProject: () =>
+              Effect.fail(new OrchestrationDispatchCommandError({ message: "Rejected" })),
+          }),
+        );
+        expect(yield* tracker.get(projectId)).toEqual(previous);
+        yield* TestClock.adjust("11 seconds");
+        expect(yield* tracker.get(projectId)).toBeNull();
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect("registration rollback cannot resurrect an expired completion", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      const registering = yield* Deferred.make<void>();
+      const refuse = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const close = Scope.close;
+      let pauseExpiry = false;
+      let paused = false;
+      // Suspend after the timer's map update, before the removal fiber settles.
+      yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          vi.spyOn(Scope, "close").mockImplementation((scope, exit) =>
+            close(scope, exit).pipe(
+              Effect.andThen(() => {
+                if (!pauseExpiry) return Effect.void;
+                pauseExpiry = false;
+                paused = true;
+                return Deferred.await(release);
+              }),
+            ),
+          ),
+        ),
+        (spy) => Effect.sync(() => spy.mockRestore()),
+      );
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      expect((yield* tracker.get(projectId))?.phase).toBe("done");
+      const replacement = yield* tracker
+        .start(startInput, {
+          ...harness.hooks,
+          createProject: () =>
+            Deferred.succeed(registering, undefined).pipe(
+              Effect.andThen(Deferred.await(refuse)),
+              Effect.andThen(
+                Effect.fail(new OrchestrationDispatchCommandError({ message: "Rejected" })),
+              ),
+            ),
+        })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Deferred.await(registering);
+      pauseExpiry = true;
+      yield* TestClock.adjust("31 seconds");
+      yield* Deferred.succeed(refuse, undefined);
+      yield* Fiber.join(replacement);
+      yield* Deferred.succeed(release, undefined);
+      yield* Effect.yieldNow;
+      expect(paused).toBe(true);
+      expect(yield* tracker.get(projectId)).toBeNull();
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   it.effect("retains the original failed clone and pin when replacement registration fails", () => {
     let releases = 0;

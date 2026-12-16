@@ -3890,7 +3890,7 @@ export const layerWsRpc = (
                             cause,
                           }),
                     ),
-                    Effect.flatMap((project) => refreshGitStatus(project.workspaceRoot)),
+                    Effect.flatMap(refreshGitStatus),
                   ),
             })
             .pipe(withCloneAccess),
@@ -4400,14 +4400,18 @@ export const layerWsRpc = (
               const configuredUrls = PortScanner.authorizedProbeUrls(
                 currentSession.scopes,
                 input.configuredUrls ?? [],
-                Effect.gen(function* () {
-                  const projects = yield* projectStore.listShells();
-                  const settings = yield* serverSettings.getSettings;
-                  return projects.map((project) => ({
-                    archivedAt: project.archivedAt,
-                    scripts: resolveProjectScripts(settings, project),
-                  }));
-                }),
+                // Hold settings stable for the archive-state query only. The
+                // scanner releases this snapshot before doing any network I/O.
+                serverSettings.withSettingsSnapshot((settings) =>
+                  projectStore.listShells().pipe(
+                    Effect.map((projects) =>
+                      projects.map((project) => ({
+                        archivedAt: project.archivedAt,
+                        scripts: resolveProjectScripts(settings, project),
+                      })),
+                    ),
+                  ),
+                ),
               );
               yield* portDiscovery.retain;
               const initial = yield* portDiscovery.scan(configuredUrls);

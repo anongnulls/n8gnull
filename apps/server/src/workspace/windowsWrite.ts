@@ -1,6 +1,15 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
+import * as Schema from "effect/Schema";
+
+/** An unsupported path or reparse point, distinct from an I/O failure. */
+class UnsupportedWindowsDirectoryError extends Schema.TaggedError<UnsupportedWindowsDirectoryError>()(
+  "UnsupportedWindowsDirectoryError",
+  { message: Schema.String },
+) {}
+
+export const isUnsupportedWindowsDirectory = Schema.is(UnsupportedWindowsDirectoryError);
 
 const FILE_TRAVERSE = 0x20;
 const FILE_READ_ATTRIBUTES = 0x80;
@@ -93,7 +102,9 @@ function pin(directory: string, kernel: KernelFunctions, handles: bigint[]) {
   }
   const attrs = info.readUInt32LE();
   if (!(attrs & FILE_ATTRIBUTE_DIRECTORY) || attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
-    throw new Error("Destination parent is not an ordinary directory");
+    throw new UnsupportedWindowsDirectoryError({
+      message: "Destination parent is not an ordinary directory",
+    });
   }
   return handle;
 }
@@ -114,7 +125,7 @@ async function openWindowsDirectory(
         /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part),
     )
   )
-    throw new Error("Unsupported Windows destination");
+    throw new UnsupportedWindowsDirectoryError({ message: "Unsupported Windows destination" });
 
   const { functions, lib } = bindKernel();
   const handles: bigint[] = [];

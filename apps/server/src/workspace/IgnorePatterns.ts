@@ -14,6 +14,7 @@ type Token =
   | { readonly type: "folders" };
 
 interface Pattern {
+  readonly byteLength: number;
   readonly tokens: ReadonlyArray<Token>;
   readonly negated: boolean;
   readonly folderOnly: boolean;
@@ -102,7 +103,7 @@ function parseLine(rawLine: string): Pattern | undefined {
       tokens.push({ type: "char", char: chars[++index]! });
     } else tokens.push({ type: "char", char });
   }
-  return { tokens, negated, folderOnly };
+  return { tokens, negated, folderOnly, byteLength: chars.length };
 }
 
 /**
@@ -159,19 +160,42 @@ function matches(tokens: ReadonlyArray<Token>, path: ReadonlyArray<string>): boo
   return states.has(tokens.length);
 }
 
+// Each NFA match considers at most the pattern size times the path size,
+// including character-class ranges. Charge before matching so one long rule
+// cannot stall the server before the next budget check.
+export class IgnoreBudget {
+  private remaining = 16 * 1024 * 1024;
+  incomplete = false;
+
+  spend(units: number) {
+    this.remaining -= units;
+    if (this.remaining < 0) this.incomplete = true;
+    return this.remaining >= 0;
+  }
+}
+
 export interface IgnoreFile {
+  readonly unavailable?: boolean;
   /** The last pattern that matches decides; `undefined` when none does. */
-  readonly decide: (relativePath: string, isFolder: boolean) => IgnoreDecision | undefined;
+  readonly decide: (
+    relativePath: string,
+    isFolder: boolean,
+    budget?: IgnoreBudget,
+  ) => IgnoreDecision | undefined;
 }
 
 export function parseIgnoreFile(contents: string): IgnoreFile {
   const patterns = contents.split("\n").flatMap((line) => parseLine(line) ?? []);
   return {
-    decide: (relativePath, isFolder) => {
+    decide: (relativePath, isFolder, budget) => {
       const path = globBytes(relativePath);
       for (let index = patterns.length - 1; index >= 0; index -= 1) {
         const pattern = patterns[index]!;
-        if (pattern.folderOnly && !isFolder) continue;
+        const skip = pattern.folderOnly && !isFolder;
+        if (budget && !budget.spend(skip ? 1 : (pattern.byteLength + 1) * (path.length + 1))) {
+          return "ignored";
+        }
+        if (skip) continue;
         if (matches(pattern.tokens, path)) return pattern.negated ? "included" : "ignored";
       }
       return undefined;

@@ -47,7 +47,7 @@ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
-import { openPinnedDirectory } from "../workspace/verifiedFiles.ts";
+import { isMissingOrDisallowedDirectory, openPinnedDirectory } from "../workspace/verifiedFiles.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
   discoverFolders,
@@ -161,7 +161,7 @@ export class ProjectService extends Context.Service<
     readonly update: (input: ProjectUpdateInput) => Effect.Effect<Project, ProjectServiceError>;
     /**
      * Settles a freshly cloned project on its folder: `subdirectory` when the checkout has it,
-     * the checkout itself otherwise.
+     * the checkout itself otherwise. Returns the root accepted by the new commit.
      */
     readonly finishClone: (
       input: {
@@ -171,7 +171,7 @@ export class ProjectService extends Context.Service<
         readonly subdirectory: string | null;
       },
       verifyDestination: Effect.Effect<void, SourceControlRepositoryError>,
-    ) => Effect.Effect<Project, ProjectServiceError | SourceControlRepositoryError>;
+    ) => Effect.Effect<string, ProjectServiceError | SourceControlRepositoryError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
     /** Only a newly committed deletion may cancel a live clone. */
     readonly deleteWithStatus: (input: ProjectDeleteInput) => Effect.Effect<
@@ -697,9 +697,9 @@ export const make = Effect.gen(function* () {
       readonly verifyDestination: Effect.Effect<void, SourceControlRepositoryError>;
       readonly verifyWorkspaceRoot: Effect.Effect<void, ProjectServiceError>;
     },
-  ) => Effect.Effect<Project, ProjectServiceError>;
+  ) => Effect.Effect<string, ProjectServiceError>;
 
-  const update: UpdateWithCloneChecks = Effect.fn("ProjectService.update")(
+  const commitUpdate: UpdateWithCloneChecks = Effect.fn("ProjectService.commitUpdate")(
     function* (input, clone) {
       const existing = yield* readRow(input.projectId);
       if (Option.isNone(existing)) {
@@ -740,19 +740,22 @@ export const make = Effect.gen(function* () {
       } as const;
       // Checked against the row under the lock: an update that ran meanwhile may have moved the
       // project's folder or changed what it tracks.
-      yield* commit(
+      const committed = yield* commit(
         command,
         Effect.fnUntraced(function* (current) {
-          if (current === undefined || current.deletedAt !== null) return command;
           if (
             clone &&
-            (current.workspaceRoot !== clone.checkout || workspaceRoot !== input.workspaceRoot)
+            (current?.deletedAt !== null ||
+              previousRoot !== clone.checkout ||
+              current.workspaceRoot !== clone.checkout ||
+              workspaceRoot !== input.workspaceRoot)
           ) {
             return yield* new ProjectInvalidError({
               projectId: input.projectId,
               detail: "The project's folder changed during cloning.",
             });
           }
+          if (current === undefined || current.deletedAt !== null) return command;
           if (input.expectedMissingWorkspaceRoot !== undefined) {
             const root = yield* fileSystem.stat(current.workspaceRoot).pipe(
               Effect.map((stat) => (stat.type === "Directory" ? "present" : "missing")),
@@ -811,9 +814,24 @@ export const make = Effect.gen(function* () {
         clone?.verifyDestination ?? saveProjectSettings(input.projectId, input),
         clone?.verifyWorkspaceRoot,
       );
+      // Replaying an accepted command skips both clone checks and may refer
+      // to a different root. Only a fresh write accepts this checkout.
+      if (clone && !committed) {
+        return yield* new ProjectInvalidError({
+          projectId: input.projectId,
+          detail: "The clone finalization command was already used.",
+        });
+      }
       if (workspaceRoot !== previousRoot || input.faviconPath !== undefined) {
         yield* projectEnrichment.invalidate([previousRoot, workspaceRoot]);
       }
+      return workspaceRoot;
+    },
+  );
+
+  const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
+    function* (input) {
+      yield* commitUpdate(input);
       return yield* readCommitted(input.projectId);
     },
   );
@@ -829,7 +847,16 @@ export const make = Effect.gen(function* () {
       });
     const pin = (directory: string) =>
       Effect.acquireRelease(
-        Effect.tryPromise({ try: () => openPinnedDirectory(directory), catch: changed }),
+        Effect.tryPromise({
+          try: () => openPinnedDirectory(directory),
+          catch: (cause) =>
+            new ProjectOperationError({
+              operation: "normalize-workspace",
+              projectId,
+              workspaceRoot: directory,
+              cause,
+            }),
+        }),
         (handle) => Effect.promise(() => handle.close()),
       );
     const verify = (directory: string, identity: string) =>
@@ -853,7 +880,10 @@ export const make = Effect.gen(function* () {
       nested !== null && isWithinRoot(path, nested, checkout)
         ? yield* pin(nested).pipe(
             Effect.map((handle) => ({ workspaceRoot: nested, identity: handle.identity })),
-            Effect.orElseSucceed(() => null),
+            Effect.catchIf(
+              (error) => isMissingOrDisallowedDirectory(error.cause),
+              () => Effect.succeed(null),
+            ),
           )
         : null;
     const workspaceRoot = selected?.workspaceRoot ?? checkout;
@@ -866,7 +896,9 @@ export const make = Effect.gen(function* () {
     });
     yield* verifyWorkspaceRoot;
     yield* projectEnrichment.refreshRepositoryIdentity(workspaceRoot);
-    const project = yield* update(
+    // A response read can fail after commit. The clone worker needs only
+    // the root it verified and committed, never a rehydrated project.
+    const committedRoot = yield* commitUpdate(
       {
         commandId: CommandId.make(`project-clone-done:${projectId}`),
         projectId,
@@ -878,7 +910,7 @@ export const make = Effect.gen(function* () {
     // enrichment says "no repository" and clients cannot group it yet.
     yield* projectEnrichment.invalidate([workspaceRoot]);
     yield* projectEnrichment.request(workspaceRoot);
-    return project;
+    return committedRoot;
   }, Effect.scoped);
 
   const bootstrap: ProjectService["Service"]["bootstrap"] = Effect.fn("ProjectService.bootstrap")(

@@ -4,6 +4,7 @@ import * as Context from "effect/Context";
 import * as Queue from "effect/Queue";
 import * as Tracer from "effect/Tracer";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
@@ -41,7 +42,7 @@ import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { openPinnedDirectory } from "../workspace/verifiedFiles.ts";
+import * as verifiedFiles from "../workspace/verifiedFiles.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
@@ -51,7 +52,7 @@ import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
 const pinCheckout = (directory: string) =>
   Effect.acquireRelease(
-    Effect.promise(() => openPinnedDirectory(directory)),
+    Effect.promise(() => verifiedFiles.openPinnedDirectory(directory)),
     (pin) => Effect.promise(() => pin.close()),
   );
 
@@ -561,7 +562,7 @@ it.layer(layerTest)("ProjectService", (it) => {
             title: "Clone",
             workspaceRoot: checkout,
           });
-          const project = yield* service.finishClone(
+          const committedRoot = yield* service.finishClone(
             {
               projectId,
               workspaceRoot: checkout,
@@ -574,11 +575,13 @@ it.layer(layerTest)("ProjectService", (it) => {
             commandId: CommandId.make(`command:clone:delete:${key}`),
             projectId,
           });
-          return project.workspaceRoot;
+          return committedRoot;
         });
 
       assert.equal(yield* finish("nested", "apps/web"), path.join(checkout, "apps/web"));
       assert.equal(yield* finish("missing", "apps/gone"), checkout);
+      yield* fileSystem.writeFileString(path.join(checkout, "README"), "ordinary file");
+      assert.equal(yield* finish("file", "README"), checkout);
       assert.equal(yield* finish("escape", "../"), checkout);
       yield* fileSystem.makeDirectory(path.join(checkout, ".git"));
       assert.equal(yield* finish("metadata", ".git"), checkout);
@@ -969,6 +972,104 @@ it.effect("keeps project snapshots available when optional metadata enrichment f
   }),
 );
 
+const registeredClone = Effect.fnUntraced(function* (
+  service: ProjectService.ProjectService["Service"],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const workspaceRoot = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "clone-publish-" }),
+  );
+  const projectId = ProjectId.make("project:clone-publish");
+  yield* service.create({
+    commandId: CommandId.make("command:clone-publish:create"),
+    projectId,
+    title: "Clone",
+    workspaceRoot,
+  });
+  const app = path.join(workspaceRoot, "app");
+  yield* fs.makeDirectory(app);
+  const clone = {
+    projectId,
+    workspaceRoot,
+    destinationIdentity: (yield* pinCheckout(workspaceRoot)).identity,
+    subdirectory: "app",
+  };
+  return { app, clone, finish: service.finishClone(clone, Effect.void) };
+});
+
+it.effect("preserves an operational subdirectory open failure without committing the parent", () =>
+  Effect.gen(function* () {
+    const service = yield* ProjectService.make;
+    const { app, clone, finish } = yield* registeredClone(service);
+    const cause = Object.assign(new Error("Too many open files"), { code: "EMFILE" });
+    const open = vi.spyOn(verifiedFiles, "openPinnedDirectory").mockRejectedValueOnce(cause);
+    const error = yield* Effect.flip(finish).pipe(
+      Effect.ensuring(Effect.sync(() => open.mockRestore())),
+    );
+    assert.strictEqual(error._tag, "ProjectOperationError");
+    if (error._tag === "ProjectOperationError") {
+      assert.strictEqual(error.cause, cause);
+      assert.strictEqual(error.workspaceRoot, app);
+    }
+    assert.equal(
+      Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+      clone.workspaceRoot,
+    );
+    assert.equal(yield* finish, app);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("accepts the verified clone root independently of a transient read after commit", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectStore.ProjectStoreV2;
+    let failRoot: string | undefined;
+    const service = yield* ProjectService.make.pipe(
+      Effect.provideService(ProjectStore.ProjectStoreV2, {
+        ...store,
+        get: (id, options) =>
+          store.get(id, options).pipe(
+            Effect.flatMap((row) => {
+              if (Option.isSome(row) && row.value.workspaceRoot === failRoot) {
+                failRoot = undefined;
+                return Effect.fail(
+                  new ProjectStore.ProjectStoreV2Error({
+                    operation: "get",
+                    cause: new Error("Transient project read failure"),
+                  }),
+                );
+              }
+              return Effect.succeed(row);
+            }),
+          ),
+      }),
+    );
+    const { clone, app, finish } = yield* registeredClone(service);
+    failRoot = app;
+    assert.equal(yield* finish, app);
+    const read = service.getById(clone.projectId);
+    assert.isTrue(yield* Effect.isFailure(read));
+    assert.equal(Option.getOrThrow(yield* read).workspaceRoot, app);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("refuses a replayed receipt for a different project update during finalization", () =>
+  Effect.gen(function* () {
+    const service = yield* ProjectService.make;
+    const { clone, finish } = yield* registeredClone(service);
+    yield* service.update({
+      projectId: clone.projectId,
+      commandId: CommandId.make(`project-clone-done:${clone.projectId}`),
+      title: "Previous operation",
+    });
+    assert.isTrue(yield* Effect.isFailure(finish));
+    assert.equal(
+      Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+      clone.workspaceRoot,
+    );
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect.each(["checkout", "subdirectory"])(
   "rolls back the project update and receipt when the %s changes at commit",
   (replacement) =>
@@ -1027,7 +1128,7 @@ it.effect.each(["checkout", "subdirectory"])(
       assert.equal(Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot, checkout);
       yield* fs.remove(target, { recursive: true });
       yield* fs.rename(moved, target);
-      assert.equal((yield* finish).workspaceRoot, app);
+      assert.equal(yield* finish, app);
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 

@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
+import { isMissingOrDisallowedDirectory } from "./verifiedFiles.ts";
 import {
   assertWindowsWriteSupport,
   openPinnedWindowsDirectory,
@@ -160,7 +161,9 @@ it("never creates a missing directory on a Windows clone recheck", async () => {
 it("refuses a reparse point at the Windows clone destination itself", async () => {
   const target = "C:\\work\\checkout";
   const { handles, close } = simulateWindows(target);
-  await expect(openPinnedWindowsDirectory(target, false)).rejects.toThrow("ordinary");
+  await expect(openPinnedWindowsDirectory(target, false)).rejects.toSatisfy(
+    isMissingOrDisallowedDirectory,
+  );
   expect(handles.size).toBe(0);
   expect(close).toHaveBeenCalledOnce();
 });
@@ -171,7 +174,9 @@ it("closes every handle if Windows cannot report a file ID", async () => {
   functions.GetFileInformationByHandleEx.mockImplementation((h, type, output) =>
     type === 18 ? 0 : native(h, type, output),
   );
-  await expect(openPinnedWindowsDirectory("C:\\work", false)).rejects.toThrow("identify");
+  const attempt = openPinnedWindowsDirectory("C:\\work", false);
+  await expect(attempt).rejects.toThrow("identify");
+  await expect(attempt).rejects.not.toSatisfy(isMissingOrDisallowedDirectory);
   expect(handles.size).toBe(0);
   expect(close).toHaveBeenCalledOnce();
 });

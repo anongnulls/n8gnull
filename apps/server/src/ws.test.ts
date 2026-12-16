@@ -7050,36 +7050,49 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
     const workspaceRoot = "/workspace";
     const browser = yield* ServerBrowser.ServerBrowser;
     const settings = yield* ServerSettings.ServerSettingsService;
-    const exercise = Effect.fnUntraced(function* (scopes: AuthEnvironmentScope[]) {
+    const exercise = Effect.fnUntraced(function* (
+      scopes: AuthEnvironmentScope[],
+      archiveDuring?: "initial" | "refresh",
+    ) {
       const observed: unknown[] = [];
       const clone = yield* partialClone(workspaceRoot);
+      let phase: "initial" | "refresh" | null = null;
+      let archived = false;
+      const snapshot = settings.getSettings.pipe(
+        Effect.map((saved) => {
+          // Simulate an archive followed by a settings save at the moment the
+          // policy reads settings. The new URL never belonged to an active project.
+          if (phase === archiveDuring) archived = true;
+          return {
+            ...saved,
+            projectSettingsFolded: true,
+            defaultProjectScripts: [
+              {
+                id: "dev",
+                name: "dev",
+                command: "start",
+                icon: "play" as const,
+                runOnWorktreeCreate: false,
+                previewUrl: archived ? "http://localhost:4321/after-archive" : previewUrl,
+              },
+            ],
+          };
+        }),
+      );
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
         clone.services,
         Layer.succeed(ServerSettings.ServerSettingsService, {
           ...settings,
-          getSettings: settings.getSettings.pipe(
-            Effect.map((saved) => ({
-              ...saved,
-              projectSettingsFolded: true,
-              defaultProjectScripts: [
-                {
-                  id: "dev",
-                  name: "dev",
-                  command: "start",
-                  icon: "play" as const,
-                  runOnWorktreeCreate: false,
-                  previewUrl,
-                },
-              ],
-            })),
-          ),
+          getSettings: snapshot,
+          withSettingsSnapshot: (use) => snapshot.pipe(Effect.flatMap(use)),
         }),
         Layer.mock(ProjectStore.ProjectStoreV2)({
           listShells: () =>
-            Effect.succeed([
+            Effect.sync(() => [
               {
                 id: ProjectId.make("preview"),
+                archivedAt: archived ? "2026-01-06T00:00:00.000Z" : null,
                 title: "Preview",
                 workspaceRoot,
                 defaultModelSelection: null,
@@ -7111,12 +7124,14 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
           retain: Effect.void,
           scan: (urls) =>
             Effect.gen(function* () {
+              phase = "initial";
               assert.isTrue(Effect.isEffect(urls));
               observed.push(Effect.isEffect(urls) ? yield* urls : urls);
               return [];
             }),
           subscribe: (input) =>
             Effect.gen(function* () {
+              phase = "refresh";
               observed.push(
                 Effect.isEffect(input.configuredUrls)
                   ? yield* input.configuredUrls
@@ -7156,7 +7171,11 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
         remoteUrl: "https://example.com/demo.git",
       });
       yield* client[WS_METHODS.subscribeDiscoveredLocalServers]({
-        configuredUrls: [previewUrl, "http://localhost:4321/private"],
+        configuredUrls: [
+          previewUrl,
+          "http://localhost:4321/private",
+          "http://localhost:4321/after-archive",
+        ],
       }).pipe(Stream.runHead);
       yield* clone.start;
       const deleted = yield* client[WS_METHODS.projectsMutate]({
@@ -7176,9 +7195,9 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
       AuthSourceControlWriteScope,
     ];
     assert.deepEqual(yield* exercise(limited), [[], [], []]);
-    assert.deepEqual(
-      yield* exercise([...limited, AuthFilesystemWriteScope, AuthPreviewOperateScope]),
-      [[workspaceRoot], [previewUrl], [previewUrl]],
-    );
+    const permitted = [...limited, AuthFilesystemWriteScope, AuthPreviewOperateScope];
+    assert.deepEqual(yield* exercise(permitted), [[workspaceRoot], [previewUrl], [previewUrl]]);
+    assert.deepEqual(yield* exercise(permitted, "initial"), [[workspaceRoot], [], []]);
+    assert.deepEqual(yield* exercise(permitted, "refresh"), [[workspaceRoot], [previewUrl], []]);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

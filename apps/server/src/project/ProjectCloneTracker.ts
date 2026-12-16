@@ -124,7 +124,7 @@ export const make = Effect.gen(function* () {
   const repositories = yield* SourceControlRepositoryService.SourceControlRepositoryService;
   const clones = yield* Ref.make(new Map<ProjectId, TrackedClone>());
   const changes = yield* PubSub.unbounded<ReadonlyArray<ProjectCloneSnapshot>>();
-  const retentionFibers = new Map<ProjectId, Fiber.Fiber<unknown, never>>();
+  const retentionFibers = new Map<Scope.Closeable, Fiber.Fiber<unknown, never>>();
   let sequence = 0;
   const cloneScope = yield* Scope.make("parallel");
   // Stop clone workers before releasing any pins they may still be using.
@@ -155,14 +155,17 @@ export const make = Effect.gen(function* () {
       return [nextSnapshot, next] as const;
     }).pipe(Effect.tap((snapshot) => (snapshot ? publish : Effect.void)));
 
-  const clearRetention = (projectId: ProjectId) => {
-    const fiber = retentionFibers.get(projectId);
-    retentionFibers.delete(projectId);
+  const clearRetention = (destinationScope: Scope.Closeable) => {
+    const fiber = retentionFibers.get(destinationScope);
+    retentionFibers.delete(destinationScope);
     return fiber ? Fiber.interrupt(fiber).pipe(Effect.ignore) : Effect.void;
   };
 
   const remove = (projectId: ProjectId, destinationScope: Scope.Closeable) =>
     Ref.update(clones, (current) => {
+      // Expiry and the removal decision are one synchronous step. Even if a
+      // provisional replacement hides the entry, rollback must not revive it.
+      retentionFibers.delete(destinationScope);
       if (current.get(projectId)?.destinationScope !== destinationScope) return current;
       const next = new Map(current);
       next.delete(projectId);
@@ -173,17 +176,11 @@ export const make = Effect.gen(function* () {
     projectId: ProjectId,
     destinationScope: Scope.Closeable,
   ) {
-    yield* clearRetention(projectId);
     const fiber = yield* remove(projectId, destinationScope).pipe(
       Effect.delay(DONE_RETENTION),
-      Effect.ensuring(
-        Effect.sync(() => {
-          if (retentionFibers.get(projectId) === fiber) retentionFibers.delete(projectId);
-        }),
-      ),
       Effect.forkIn(cloneScope),
     );
-    retentionFibers.set(projectId, fiber);
+    retentionFibers.set(destinationScope, fiber);
   });
 
   const progress = (
@@ -234,6 +231,8 @@ export const make = Effect.gen(function* () {
     if (!current) return;
     if (checkoutComplete) yield* Scope.close(current.destinationScope, Exit.void);
     const endedAt = yield* nowIso;
+    // A replacement may begin as soon as the done snapshot becomes visible.
+    if (phase === "done") yield* scheduleRemoval(projectId, current.destinationScope);
     yield* modify(projectId, (tracked) => ({
       ...tracked,
       fiber: null,
@@ -247,7 +246,6 @@ export const make = Effect.gen(function* () {
         error: error === null ? null : clampText(error, PROJECT_CLONE_ERROR_MAX_LENGTH),
       },
     }));
-    if (phase === "done") yield* scheduleRemoval(projectId, current.destinationScope);
   });
 
   const cloneWatchingForStall = Effect.fn("ProjectCloneTracker.cloneWatchingForStall")(function* (
@@ -415,7 +413,8 @@ export const make = Effect.gen(function* () {
       next.delete(input.projectId);
       for (const previous of claim) {
         const id = previous.snapshot.projectId;
-        if (previous.snapshot.phase !== "done" || retentionFibers.has(id)) next.set(id, previous);
+        if (previous.snapshot.phase !== "done" || retentionFibers.has(previous.destinationScope))
+          next.set(id, previous);
       }
       return next;
     }).pipe(Effect.andThen(publish));
@@ -441,7 +440,7 @@ export const make = Effect.gen(function* () {
         Effect.onExit((exit) => (Exit.isFailure(exit) ? rollback : Effect.void)),
       );
     for (const stale of claim) {
-      yield* clearRetention(stale.snapshot.projectId);
+      yield* clearRetention(stale.destinationScope);
       yield* Scope.close(stale.destinationScope, Exit.void);
     }
     yield* publish;
@@ -677,7 +676,7 @@ export const make = Effect.gen(function* () {
             );
           }
         }
-        yield* clearRetention(projectId);
+        yield* clearRetention(tracked.destinationScope);
         yield* remove(projectId, tracked.destinationScope);
         return withReport(receipt.readProject, report);
       }).pipe(Effect.uninterruptible),

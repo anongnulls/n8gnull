@@ -33,6 +33,7 @@ import {
   readWorkspaceIgnore,
 } from "./WorkspaceIgnore.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
+import { IgnoreBudget } from "./IgnorePatterns.ts";
 import { FallbackRegex } from "./FallbackRegex.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 
@@ -89,6 +90,9 @@ export class FallbackFileFinder {
   private files: FileItem[] = [];
   private dirs: DirItem[] = [];
   private scanning = false;
+  private partial = false;
+  private gitIgnored?: (relativePath: string) => boolean;
+
   private scanned = false;
   private scanPromise: Promise<void> | null = null;
   private destroyed = false;
@@ -101,16 +105,26 @@ export class FallbackFileFinder {
     this.scanPromise = this.runScan();
   }
 
-  private async runScan(): Promise<void> {
+  get scanIncomplete() {
+    return this.partial;
+  }
+
+  setGitIgnored(ignored: (relativePath: string) => boolean) {
+    this.gitIgnored = ignored;
+  }
+
+  private async runScan(onPublish?: () => void): Promise<void> {
     if (this.destroyed) return;
     this.scanning = true;
+    const budget = new IgnoreBudget();
+    let incomplete = false;
     const files: FileItem[] = [];
     const dirs: DirItem[] = [];
     const stack: Array<{ directory: string; inherited: ReadonlyArray<DirectoryIgnore> }> = [
       { directory: "", inherited: [] },
     ];
 
-    while (stack.length > 0 && files.length < MAX_SCAN_FILES && !this.destroyed) {
+    scan: while (stack.length > 0 && files.length < MAX_SCAN_FILES && !this.destroyed) {
       const { directory: relDir, inherited } = stack.pop()!;
       const absDir = relDir === "" ? this.basePath : NodePath.join(this.basePath, relDir);
       let entries: NodeFS.Dirent[];
@@ -130,13 +144,22 @@ export class FallbackFileFinder {
             (file) => !this.excluded?.(file),
           )
         : undefined;
+      if (local?.unavailable) {
+        incomplete = true;
+        continue;
+      }
       const ignoreFiles = local ? [{ directory: relDir, file: local }, ...inherited] : inherited;
       for (const entry of entries) {
-        if (files.length >= MAX_SCAN_FILES) break;
+        if (files.length >= MAX_SCAN_FILES) {
+          incomplete = true;
+          break scan;
+        }
         const name = entry.name;
         if (this.excluded?.(NodePath.join(absDir, name))) continue;
         const rel = relDir === "" ? name : `${relDir}/${name}`;
-        if (decideByIgnoreFiles(rel, entry.isDirectory(), ignoreFiles) === "ignored") continue;
+        const decision = decideByIgnoreFiles(rel, entry.isDirectory(), ignoreFiles, budget);
+        if (budget.incomplete) break scan;
+        if (decision === "ignored") continue;
         if (entry.isDirectory()) {
           if (SKIP_DIRS.has(name)) continue;
           const dirRel = `${rel}/`;
@@ -168,6 +191,8 @@ export class FallbackFileFinder {
     }
 
     if (!this.destroyed) {
+      onPublish?.();
+      this.partial = incomplete || budget.incomplete || stack.length > 0;
       this.files = files;
       this.dirs = dirs;
       this.scanned = true;
@@ -197,8 +222,8 @@ export class FallbackFileFinder {
     });
   }
 
-  async scanFilesAsync(): Promise<Result<void>> {
-    this.scanPromise = this.runScan();
+  async scanFilesAsync(onPublish?: () => void): Promise<Result<void>> {
+    this.scanPromise = this.runScan(onPublish);
     await this.scanPromise;
     return okResult(undefined);
   }
@@ -220,6 +245,7 @@ export class FallbackFileFinder {
     const scored: Array<{ item: FileItem; score: number }> = [];
 
     for (const item of this.files) {
+      if (this.gitIgnored?.(item.relativePath)) continue;
       if (options?.imageOnly && !isProjectFaviconPath(item.relativePath)) continue;
       if (!matches(item.relativePath)) continue;
       if (q === "") {
@@ -253,6 +279,7 @@ export class FallbackFileFinder {
     const scored: Array<{ item: DirItem; score: number }> = [];
 
     for (const item of this.dirs) {
+      if (this.gitIgnored?.(item.relativePath)) continue;
       if (!matches(item.relativePath.slice(0, -1))) continue;
       if (q === "") {
         scored.push({ item, score: 1 });
@@ -286,6 +313,7 @@ export class FallbackFileFinder {
     const scored: Array<{ entry: MixedItem; score: number; path: string }> = [];
 
     for (const item of this.files) {
+      if (this.gitIgnored?.(item.relativePath)) continue;
       if (!matches(item.relativePath)) continue;
       if (q === "") {
         scored.push({ entry: { type: "file", item }, score: 1, path: item.relativePath });
@@ -297,6 +325,7 @@ export class FallbackFileFinder {
       }
     }
     for (const item of this.dirs) {
+      if (this.gitIgnored?.(item.relativePath)) continue;
       if (!matches(item.relativePath.slice(0, -1))) continue;
       if (q === "") {
         scored.push({ entry: { type: "directory", item }, score: 1, path: item.relativePath });
@@ -325,7 +354,6 @@ export class FallbackFileFinder {
     options?: GrepOptions & {
       readonly caseSensitive?: boolean;
       readonly wholeWord?: (line: string, range: { start: number; end: number }) => boolean;
-      readonly ignored?: (relativePath: string) => boolean;
     },
   ): Promise<Result<GrepResult & { incomplete: boolean }>> {
     const budget = options?.timeBudgetMs ?? 0;
@@ -340,19 +368,25 @@ export class FallbackFileFinder {
       options?.caseSensitive ?? (options?.smartCase === false || /[A-Z]/.test(query));
     const literal = new RegExp(RegExp.escape(query), caseSensitive ? "gu" : "giu");
     const worker =
-      options?.mode === "regex" ? FallbackRegex.create(query, caseSensitive) : undefined;
+      options?.mode === "regex"
+        ? FallbackRegex.create(query, caseSensitive, !!options.wholeWord)
+        : undefined;
     let regexFallbackError: string | undefined;
     try {
       const items: GrepMatch[] = [];
       let totalFilesSearched = 0;
-      let incomplete = options?.mode === "regex" && !worker;
+      const unavailable = options?.mode === "regex" && !worker;
+      let incomplete = unavailable || this.partial;
+      // Keep this search on one snapshot even if a refresh finishes during an await.
+      const ignored = this.gitIgnored;
+      const files = this.files;
 
-      files: for (const file of incomplete ? [] : this.files) {
+      files: for (const file of unavailable ? [] : files) {
         if (expired()) {
           incomplete = true;
           break;
         }
-        if (options?.ignored?.(file.relativePath)) continue;
+        if (ignored?.(file.relativePath)) continue;
         let buf: Buffer;
         try {
           const name = NodePath.join(this.basePath, file.relativePath);
@@ -472,7 +506,7 @@ export class FallbackFileFinder {
         incomplete,
         totalMatched: items.length,
         totalFilesSearched,
-        totalFiles: this.files.length,
+        totalFiles: files.length,
         filteredFileCount: totalFilesSearched,
         nextCursor: null,
         ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
