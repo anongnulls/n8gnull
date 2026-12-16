@@ -21,6 +21,7 @@ import {
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
+  CommandId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -160,6 +161,7 @@ import * as PreviewManager from "./preview/Manager.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
+import { partialClone } from "./project/testkit/partialClone.ts";
 import * as ProjectSetupScriptRunner from "./project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
@@ -7033,9 +7035,11 @@ const discoveryAndCloneRpcs = WsRpcGroup.omit(
     ): tag is Exclude<
       keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
       | typeof WS_METHODS.subscribeDiscoveredLocalServers
+      | typeof WS_METHODS.projectsMutate
       | typeof WS_METHODS.sourceControlCloneRepository
     > =>
       tag !== WS_METHODS.subscribeDiscoveredLocalServers &&
+      tag !== WS_METHODS.projectsMutate &&
       tag !== WS_METHODS.sourceControlCloneRepository,
   ),
 );
@@ -7048,8 +7052,10 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
     const settings = yield* ServerSettings.ServerSettingsService;
     const exercise = Effect.fnUntraced(function* (scopes: AuthEnvironmentScope[]) {
       const observed: unknown[] = [];
+      const clone = yield* partialClone(workspaceRoot);
       const services = Layer.mergeAll(
         layerUnusedConfigRpcServices,
+        clone.services,
         Layer.succeed(ServerSettings.ServerSettingsService, {
           ...settings,
           getSettings: settings.getSettings.pipe(
@@ -7152,9 +7158,23 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
       yield* client[WS_METHODS.subscribeDiscoveredLocalServers]({
         configuredUrls: [previewUrl, "http://localhost:4321/private"],
       }).pipe(Stream.runHead);
+      yield* clone.start;
+      const deleted = yield* client[WS_METHODS.projectsMutate]({
+        type: "project.delete",
+        commandId: CommandId.make("delete-project"),
+        projectId: clone.project.id,
+      });
+      assert.deepEqual(deleted.cloneCleanup, {
+        status: scopes.includes(AuthFilesystemWriteScope) ? "removed" : "refused",
+        destinationPath: workspaceRoot,
+      });
       return observed;
     }, Effect.scoped);
-    const limited = [AuthOrchestrationReadScope, AuthSourceControlWriteScope];
+    const limited = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthSourceControlWriteScope,
+    ];
     assert.deepEqual(yield* exercise(limited), [[], [], []]);
     assert.deepEqual(
       yield* exercise([...limited, AuthFilesystemWriteScope, AuthPreviewOperateScope]),

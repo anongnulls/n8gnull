@@ -203,7 +203,12 @@ it.effect("settles the original clone before a failed deletion read and ignores 
       assert.isNull(yield* tracker.get(projectId));
       assert.deepEqual(events, ["discard", "release"]);
       yield* start;
-      assert.equal((yield* deletion).id, projectId);
+      const replay = yield* deletion;
+      assert.equal(replay.id, projectId);
+      assert.deepEqual(replay.cloneCleanup, {
+        status: "removed",
+        destinationPath: `/work/${projectId}`,
+      });
       assert.equal((yield* tracker.get(projectId))?.phase, "running");
       assert.deepEqual(events, ["discard", "release"]);
     }).pipe(Effect.provide(layerServices));

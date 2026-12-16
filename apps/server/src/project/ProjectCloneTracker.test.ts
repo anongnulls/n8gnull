@@ -1,6 +1,7 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  CommandId,
   OrchestrationDispatchCommandError,
   ProjectId,
   type SourceControlCloneProtocol,
@@ -18,9 +19,10 @@ import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import { ProjectConflictError } from "./ProjectService.ts";
 
 const projectId = ProjectId.make("project-1");
+const deleteId = CommandId.make("delete-project");
 const receipt = (id = projectId, committed = true) => ({
   projectId: id,
-  readProject: Effect.succeed({ id }),
+  readProject: Effect.succeed({ id, workspaceRoot: startInput.destinationPath }),
   committed,
 });
 const startInput = {
@@ -277,7 +279,7 @@ describe("ProjectCloneTracker", () => {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
       expect(yield* tracker.get(projectId)).toBeNull();
       expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
@@ -290,10 +292,10 @@ describe("ProjectCloneTracker", () => {
       const deletion = (committed: boolean) => Effect.succeed(receipt(projectId, committed));
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, deletion(true));
+      yield* tracker.discardAfter(projectId, deletion(true), deleteId);
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, deletion(false));
+      yield* tracker.discardAfter(projectId, deletion(false), deleteId);
       expect((yield* tracker.get(projectId))?.phase).toBe("running");
       expect(harness.discarded).toEqual([startInput.destinationPath]);
     }).pipe(Effect.provide(harness.layer));
@@ -317,7 +319,7 @@ describe("ProjectCloneTracker", () => {
       yield* tracker.retry(projectId);
       expect(releases).toBe(2);
       expect(harness.discarded).toEqual([startInput.destinationPath]);
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
       expect(releases).toBe(3);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -439,7 +441,7 @@ describe("ProjectCloneTracker", () => {
           ),
         );
       yield* tracker.cancel(projectId);
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
       expect(seen).toEqual(["original", "fresh"]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -461,7 +463,7 @@ describe("ProjectCloneTracker", () => {
         phase: "failed",
         error: destinationError.detail,
       });
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
       expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -499,7 +501,7 @@ describe("ProjectCloneTracker", () => {
       });
       const refused = yield* Effect.flip(tracker.retry(projectId));
       expect(refused.detail).toContain("clone completed");
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
       expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -530,7 +532,7 @@ describe("ProjectCloneTracker", () => {
         expect((yield* tracker.get(projectId))?.phase).toBe(outcome);
         expect(harness.cloned).toEqual([]);
         expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain("clone completed");
-        yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+        yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
         expect(harness.discarded).toEqual([]);
       }).pipe(Effect.provide(harness.layer));
     },
@@ -584,8 +586,13 @@ describe("ProjectCloneTracker", () => {
           deleted = true;
           return receipt();
         }),
+        deleteId,
       );
       expect(project.id).toBe(projectId);
+      expect(project.cloneCleanup).toEqual({
+        status: "removed",
+        destinationPath: startInput.destinationPath,
+      });
       expect(grants).toEqual([["/workspace", "/other"], [startInput.destinationPath]]);
       expect(yield* tracker.get(projectId)).toBeNull();
     }).pipe(
@@ -604,9 +611,15 @@ describe("ProjectCloneTracker", () => {
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
       expect(
-        yield* Effect.flip(tracker.discardAfter<never, string>(projectId, Effect.fail("failed"))),
+        yield* Effect.flip(
+          tracker.discardAfter<never, string>(projectId, Effect.fail("failed"), deleteId),
+        ),
       ).toBe("failed");
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt(ProjectId.make("other"))));
+      yield* tracker.discardAfter(
+        projectId,
+        Effect.succeed(receipt(ProjectId.make("other"))),
+        deleteId,
+      );
       expect(harness.discarded).toEqual([]);
       expect((yield* tracker.get(projectId))?.phase).toBe("running");
     }).pipe(Effect.provide(harness.layer));
@@ -635,15 +648,28 @@ describe("ProjectCloneTracker", () => {
         const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
         yield* tracker.start(startInput, harness.hooks);
         yield* Effect.yieldNow;
-        const deletion = Effect.succeed(receipt());
-        yield* tracker.discardAfter(projectId, deletion);
+        const expected = {
+          status: refusal === "verify" ? "refused" : "failed",
+          destinationPath: startInput.destinationPath,
+        };
+        const original = yield* tracker.discardAfter(
+          projectId,
+          Effect.succeed(receipt()),
+          deleteId,
+        );
+        expect(original.cloneCleanup).toEqual(expected);
         expect(yield* tracker.get(projectId)).toBeNull();
         expect(yield* tracker.retry(projectId)).toBe(false);
         // Ordinary project registration reuses the same directory and identity,
         // without acquiring a new clone claim. The replay has full permission.
         adopted = true;
         files.add("uncommitted");
-        yield* tracker.discardAfter(projectId, deletion);
+        const replay = yield* tracker.discardAfter(
+          projectId,
+          Effect.succeed(receipt(projectId, false)),
+          deleteId,
+        );
+        expect(replay.cloneCleanup).toEqual(expected);
         expect([...files]).toEqual([".git", "uncommitted"]);
         expect(checks).toBe(1);
       }).pipe(Effect.provide(harness.layer));

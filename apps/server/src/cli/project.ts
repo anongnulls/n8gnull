@@ -4,6 +4,7 @@ import {
   EnvironmentHttpCommonError,
   EnvironmentRequestInvalidError,
   PROJECT_TRACKED_FOLDERS_MAX,
+  type Project,
   type ProjectMutation,
   type ProjectSnapshot,
   ProjectId,
@@ -49,8 +50,14 @@ type ProjectMutationTarget = {
   readonly workspaceRoot: string;
 };
 
-type ProjectCliDispatchCommand = ProjectMutation;
+type ProjectMutationContext = {
+  readonly snapshot: ProjectSnapshot;
+  readonly dispatch: (
+    command: ProjectMutation,
+  ) => Effect.Effect<Project, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
+};
 
+const quoteCheckout = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 const isProjectServiceNotEmptyError = Schema.is(ProjectService.ProjectNotEmptyError);
@@ -394,12 +401,9 @@ const findActiveProjectTarget = Effect.fn("findActiveProjectTarget")(function* (
 
 const runProjectMutation = Effect.fn("runProjectMutation")(function* (
   flags: CliAuthLocationFlags,
-  run: (input: {
-    readonly snapshot: ProjectSnapshot;
-    readonly dispatch: (
-      command: ProjectCliDispatchCommand,
-    ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-  }) => Effect.Effect<
+  run: (
+    input: ProjectMutationContext,
+  ) => Effect.Effect<
     string,
     Error,
     | SecureRandom.SecureRandom
@@ -419,10 +423,7 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
       viaServer: Effect.fn("project.viaServer")(function* (client) {
         return yield* run({
           snapshot: yield* client.projects.snapshot({ headers: {} }),
-          dispatch: (command) =>
-            client.projects.mutate({ headers: {}, payload: command } as Parameters<
-              typeof client.projects.mutate
-            >[0]),
+          dispatch: (command) => client.projects.mutate({ headers: {}, payload: command }),
         });
       }, Effect.mapError(projectCommandErrorFromServerAnswer)),
       locally: Effect.promise(() => import("../orchestration-v2/runtimeLayer.ts")).pipe(
@@ -431,8 +432,7 @@ const runProjectMutation = Effect.fn("runProjectMutation")(function* (
             const projects = yield* ProjectService.ProjectService;
             return yield* run({
               snapshot: yield* projects.snapshot,
-              dispatch: (command) =>
-                projectMutationOperation(projects, command).pipe(Effect.asVoid),
+              dispatch: (command) => projectMutationOperation(projects, command),
             });
           }).pipe(
             Effect.provide(
@@ -482,15 +482,7 @@ const projectAddCommand = Command.make("add", {
     }
     return runProjectMutation(
       flags,
-      Effect.fn("projectAddMutation")(function* ({
-        snapshot,
-        dispatch,
-      }: {
-        readonly snapshot: ProjectSnapshot;
-        readonly dispatch: (
-          command: ProjectCliDispatchCommand,
-        ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-      }) {
+      Effect.fn("projectAddMutation")(function* ({ snapshot, dispatch }: ProjectMutationContext) {
         const workspaceRoot = yield* normalizeWorkspaceRootForProjectCommand(flags.workspaceRoot);
         const existingProject = findByWorkspaceRoot(
           snapshot.projects.filter((project) => project.deletedAt === null),
@@ -597,17 +589,12 @@ const projectRemoveCommand = Command.make("remove", {
       Effect.fn("projectRemoveMutation")(function* ({
         snapshot,
         dispatch,
-      }: {
-        readonly snapshot: ProjectSnapshot;
-        readonly dispatch: (
-          command: ProjectCliDispatchCommand,
-        ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-      }) {
+      }: ProjectMutationContext) {
         const project = yield* findActiveProjectTarget({
           snapshot,
           identifier: flags.project,
         });
-        yield* dispatch({
+        const removed = yield* dispatch({
           type: "project.delete",
           commandId: CommandId.make(yield* projectCommandUuid),
           projectId: project.id,
@@ -628,7 +615,16 @@ const projectRemoveCommand = Command.make("remove", {
               ),
           ),
         );
-        return `Removed project ${project.id} (${project.title}).`;
+        const message = `Removed project ${project.id} (${project.title}).`;
+        const cleanup = removed.cloneCleanup;
+        if (!cleanup || cleanup.status === "removed") return message;
+        const outcome = cleanup.status === "refused" ? "was refused" : "failed";
+        const checkout = cleanup.destinationPath
+          ? yield* quoteCheckout(cleanup.destinationPath).pipe(
+              Effect.orElseSucceed(() => "the original checkout"),
+            )
+          : "the original checkout";
+        return `${message} Partial clone cleanup ${outcome}. Inspect ${checkout} manually.`;
       }),
     ),
   ),
@@ -648,12 +644,7 @@ const projectRenameCommand = Command.make("rename", {
       Effect.fn("projectRenameMutation")(function* ({
         snapshot,
         dispatch,
-      }: {
-        readonly snapshot: ProjectSnapshot;
-        readonly dispatch: (
-          command: ProjectCliDispatchCommand,
-        ) => Effect.Effect<void, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
-      }) {
+      }: ProjectMutationContext) {
         const project = yield* findActiveProjectTarget({
           snapshot,
           identifier: flags.project,

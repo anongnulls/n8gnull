@@ -178,6 +178,13 @@ export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "k
   ),
 );
 
+export const ProjectCloneCleanup = Schema.Struct({
+  status: Schema.Literals(["removed", "refused", "failed"]),
+  // Only disclose the original checkout when it is also this project's visible root.
+  destinationPath: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProjectCloneCleanup = typeof ProjectCloneCleanup.Type;
+
 export const Project = Schema.Struct({
   id: ProjectId,
   title: TrimmedNonEmptyString,
@@ -197,6 +204,8 @@ export const Project = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   deletedAt: Schema.NullOr(IsoDateTime),
+  // Only returned by deletion when an incomplete checkout needed cleanup.
+  cloneCleanup: Schema.optional(ProjectCloneCleanup),
 });
 export type Project = typeof Project.Type;
 

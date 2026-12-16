@@ -1,5 +1,7 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import type {
+  CommandId,
+  ProjectCloneCleanup,
   ProjectCloneSnapshot,
   ProjectCloneStage,
   ProjectCloneStartInput,
@@ -49,7 +51,7 @@ export class ProjectCloneTracker extends Context.Service<
     readonly cancel: (projectId: ProjectId) => Effect.Effect<boolean>;
     readonly retry: (projectId: ProjectId) => Effect.Effect<boolean, SourceControlRepositoryError>;
     /** Check cleanup authority before deletion, then discard only the committed project's clone. */
-    readonly discardAfter: <A, E>(
+    readonly discardAfter: <A extends { readonly workspaceRoot: string }, E>(
       projectId: ProjectId,
       deletion: Effect.Effect<
         {
@@ -59,7 +61,8 @@ export class ProjectCloneTracker extends Context.Service<
         },
         E
       >,
-    ) => Effect.Effect<A, E>;
+      commandId: CommandId,
+    ) => Effect.Effect<A & { readonly cloneCleanup?: ProjectCloneCleanup }, E>;
     readonly get: (projectId: ProjectId) => Effect.Effect<ProjectCloneSnapshot | null>;
     readonly stream: Stream.Stream<ReadonlyArray<ProjectCloneSnapshot>>;
   }
@@ -82,6 +85,7 @@ export interface ProjectCloneHooks {
 }
 
 const DONE_RETENTION = "30 seconds";
+const MAX_CLEANUP_REPORTS = 256;
 // Git prints nothing while a transfer waits on the network, and the kernel can
 // take 15+ minutes to give up on a dead connection. Without this the banner
 // keeps showing the last transfer speed as if data were still arriving.
@@ -573,12 +577,53 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const discardAfter: ProjectCloneTracker["Service"]["discardAfter"] = (projectId, deletion) =>
+  // A retry after a lost response may read a recent outcome, never resume a
+  // discard. Keep only the report, without handles, clone URLs or grants.
+  type CleanupReport = {
+    readonly projectId: ProjectId;
+    readonly status: ProjectCloneCleanup["status"];
+    readonly destinationPath: string;
+  };
+  const cleanupReports = new Map<CommandId, CleanupReport>();
+  const withReport = <A extends { readonly workspaceRoot: string }, E>(
+    readProject: Effect.Effect<A, E>,
+    report: CleanupReport | undefined,
+  ) =>
+    report === undefined
+      ? readProject
+      : readProject.pipe(
+          Effect.map((project) => ({
+            ...project,
+            cloneCleanup: {
+              status: report.status,
+              ...(project.workspaceRoot === report.destinationPath
+                ? { destinationPath: project.workspaceRoot }
+                : {}),
+            },
+          })),
+        );
+
+  const discardAfter: ProjectCloneTracker["Service"]["discardAfter"] = (
+    projectId,
+    deletion,
+    commandId,
+  ) =>
     locked(
       Effect.gen(function* () {
         const current = yield* Ref.get(clones);
         const tracked = current.get(projectId);
-        if (!tracked) return (yield* deletion).readProject;
+        const previous = cleanupReports.get(commandId);
+        if (!tracked || previous?.projectId === projectId) {
+          const receipt = yield* deletion;
+          return withReport(
+            receipt.readProject,
+            !receipt.committed &&
+              receipt.projectId === projectId &&
+              previous?.projectId === projectId
+              ? previous
+              : undefined,
+          );
+        }
         const { destinationPath, destinationIdentity } = tracked.input;
 
         // The session grant may be derived from the very project being removed.
@@ -597,6 +642,7 @@ export const make = Effect.gen(function* () {
 
         if (tracked.fiber) yield* Fiber.interrupt(tracked.fiber);
         const after = (yield* Ref.get(clones)).get(projectId);
+        let report: CleanupReport | undefined;
         // A completed checkout's retention timer can also expire during deletion.
         if (after && !after.cleaned && !after.checkoutComplete) {
           // discardClone reopens and checks the identity again before removal.
@@ -612,18 +658,28 @@ export const make = Effect.gen(function* () {
                   ),
                 ),
             ));
+          report = {
+            projectId,
+            destinationPath,
+            status: !authorized ? "refused" : removed ? "removed" : "failed",
+          };
+          cleanupReports.set(commandId, report);
+          if (cleanupReports.size > MAX_CLEANUP_REPORTS) {
+            const oldest = cleanupReports.keys().next();
+            if (!oldest.done) cleanupReports.delete(oldest.value);
+          }
           if (!removed) {
             // A later registration can adopt this same directory and identity.
             // Replaying the deletion receipt must never retry filesystem work.
             yield* Effect.logWarning(
               "Project deleted, but partial clone cleanup failed. Inspect the checkout manually.",
-              { projectId },
+              { projectId, status: report.status },
             );
           }
         }
         yield* clearRetention(projectId);
         yield* remove(projectId, tracked.destinationScope);
-        return receipt.readProject;
+        return withReport(receipt.readProject, report);
       }).pipe(Effect.uninterruptible),
     ).pipe(Effect.flatten);
 

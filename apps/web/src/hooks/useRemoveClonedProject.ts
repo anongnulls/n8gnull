@@ -10,6 +10,7 @@ import { releaseProjectDraftUploads } from "../lib/composerDraftUploads";
 import { waitForProjectRemoval } from "../state/entities";
 import { projectEnvironment } from "../state/projects";
 import { useAtomCommand } from "../state/use-atom-command";
+import { reportCloneCleanup } from "../components/projectRemovalToast";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { m } from "../i18n/messages";
 
@@ -35,6 +36,7 @@ export function useRemoveClonedProject() {
       );
       return false;
     }
+    reportCloneCleanup(result.value.cloneCleanup);
     await waitForProjectRemoval(projectRef);
     // Re-read the route after deletion; the user may have left this project.
     const routeParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};

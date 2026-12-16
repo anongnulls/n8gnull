@@ -24,6 +24,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Stream from "effect/Stream";
+import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
@@ -136,8 +137,12 @@ it.effect(
       yield* runCli(["project", "remove", added?.id ?? "", "--base-dir", baseDir]);
       assert.deepEqual((yield* readProjects(baseDir)).projects, []);
 
-      const shared = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "n8gnull-v2-project-shared-"));
-      const liveBaseDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "n8gnull-v2-project-live-"));
+      const shared = NodeFS.mkdtempSync(
+        NodePath.join(NodeOS.tmpdir(), "n8gnull-v2-project-shared-"),
+      );
+      const liveBaseDir = NodeFS.mkdtempSync(
+        NodePath.join(NodeOS.tmpdir(), "n8gnull-v2-project-live-"),
+      );
       yield* persistServerRuntimeState({
         path: NodePath.join(liveBaseDir, "userdata", "server-runtime.json"),
         state: yield* makePersistedServerRuntimeState({
@@ -187,7 +192,9 @@ it.effect(
       assert.equal(liveRequests, 0);
 
       // Repositories inside the folder are found; `--track` adds one from outside it.
-      const homeShared = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "n8gnull-v2-project-home-"));
+      const homeShared = NodeFS.mkdtempSync(
+        NodePath.join(NodeOS.tmpdir(), "n8gnull-v2-project-home-"),
+      );
       NodeFS.mkdirSync(NodePath.join(workspaceRoot, "api", ".git"), { recursive: true });
       NodeFS.mkdirSync(NodePath.join(workspaceRoot, "notes"));
       // Names are cut to 128 UTF-16 units, never between the halves of an emoji.
@@ -285,6 +292,46 @@ it.effect("does not send a token to whatever took over a dead server's port", ()
     assert.equal(requests, 0);
     assert.equal((yield* readProjects(baseDir)).projects[0]?.workspaceRoot, workspaceRoot);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["refused", "failed"] as const)(
+  "warns after removal when clone cleanup was %s",
+  (status) =>
+    Effect.gen(function* () {
+      const { baseDir, project } = yield* makeProjectLookupFixture();
+      const snapshot = yield* readProjects(baseDir);
+      yield* persistServerRuntimeState({
+        path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3_773,
+        }),
+      });
+      const fetch: typeof globalThis.fetch = async (_input, init) =>
+        init?.method === "POST"
+          ? Response.json({
+              ...project,
+              deletedAt: project.updatedAt,
+              cloneCleanup: {
+                status,
+                ...(status === "refused" ? { destinationPath: project.workspaceRoot } : {}),
+              },
+            })
+          : Response.json(snapshot);
+      const output = yield* runCli(["project", "remove", project.id, "--base-dir", baseDir]).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+        Effect.andThen(TestConsole.logLines),
+        Effect.provide(Layer.fresh(TestConsole.layer)),
+      );
+      const message = String(output.at(-1));
+      assert.include(message, "Removed project");
+      assert.include(message, status);
+      assert.include(
+        message,
+        status === "refused" ? project.workspaceRoot : "the original checkout",
+      );
+      if (status === "failed") assert.notInclude(message, project.workspaceRoot);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect("tells the user to pass --force when a live server refuses a nonempty project", () =>

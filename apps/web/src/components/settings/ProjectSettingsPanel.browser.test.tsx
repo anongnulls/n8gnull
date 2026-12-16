@@ -9,6 +9,7 @@ import {
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
+  type Project as DeletedProject,
   ProviderInstanceId,
   type AuthEnvironmentScope,
   type AuthSessionState,
@@ -46,7 +47,7 @@ const state = vi.hoisted(() => ({
       (request: {
         environmentId: EnvironmentId;
         input: DeleteProjectInput;
-      }) => Promise<AsyncResult.Success<void>>
+      }) => Promise<AsyncResult.Success<Pick<DeletedProject, "cloneCleanup">>>
     >(),
   confirm: vi.fn<() => Promise<boolean>>(),
   releaseUploads: vi.fn(),
@@ -211,7 +212,7 @@ function setup() {
     );
     return AsyncResult.success(undefined);
   });
-  state.delete.mockResolvedValue(AsyncResult.success(undefined));
+  state.delete.mockResolvedValue(AsyncResult.success({}));
   state.confirm.mockResolvedValue(true);
   useComposerDraftStore.setState({ clearProjectDraftThreadId: state.clearDraft });
 }
@@ -415,6 +416,30 @@ describe("project settings permissions", () => {
     await vi.waitFor(() => expect(state.releaseUploads).toHaveBeenCalledOnce());
     expect(state.clearDraft).toHaveBeenCalledOnce();
     expect(screen.router.state.location.href).toBe(initialHref);
+    expect(state.toast).not.toHaveBeenCalled();
+  });
+
+  it("warns about refused cleanup and completes removal of each checkout only once", async () => {
+    setup();
+    state.delete
+      .mockResolvedValueOnce(
+        AsyncResult.success({
+          cloneCleanup: { status: "refused", destinationPath: "/original/clone" },
+        }),
+      )
+      .mockResolvedValueOnce(AsyncResult.success({ cloneCleanup: { status: "removed" } }));
+    await using screen = await mountPanel();
+    await userEvent.click(removeAll(screen));
+    await vi.waitFor(() => expect(state.clearDraft).toHaveBeenCalledTimes(2));
+    expect(state.delete).toHaveBeenCalledTimes(2);
+    expect(state.toast).toHaveBeenCalledOnce();
+    expect(state.toast).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "warning",
+        title: "Project removed. Clone cleanup was refused.",
+        description: "Check the original checkout at /original/clone for leftover files.",
+      }),
+    );
   });
 
   it("moves a draft on the removed checkout to a remaining checkout of the group", async () => {

@@ -231,6 +231,33 @@ effectIt.effect("matches normalized client URLs to saved origins without adding 
   }),
 );
 
+effectIt.effect(
+  "never probes a withheld fallback when the approved path on its listener fails",
+  () => {
+    const first = `http://localhost:${LSOF_TEST_PORT}/docs?mode=test`;
+    const approved = `http://localhost:${LSOF_TEST_PORT}/docs?mode=other`;
+    const requests: string[] = [];
+    const fetchFn = ((input: Parameters<typeof globalThis.fetch>[0]) => {
+      requests.push(String(input));
+      return Promise.resolve(new Response("not found", { status: 404 }));
+    }) as typeof globalThis.fetch;
+    return Effect.gen(function* () {
+      const scanner = yield* ownedScanner();
+      const urls = PortScanner.authorizedProbeUrls(
+        [AuthPreviewOperateScope],
+        [first, approved],
+        Effect.succeed([{ scripts: [{ previewUrl: approved }] }]),
+      );
+      const initialSnapshot = yield* scanner.scan(urls);
+      expect(initialSnapshot[0]).toMatchObject({ url: approved, probeStatus: "failed" });
+      yield* scanner.subscribe({ configuredUrls: urls, initialSnapshot }, () => Effect.void);
+      yield* scanner.retain;
+      yield* TestClock.adjust(Duration.seconds(15));
+      expect(requests).toEqual([approved, approved]);
+    }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
+  },
+);
+
 effectIt.effect("projects configured paths independently for simultaneous subscribers", () => {
   const docsUrl = `http://localhost:${LSOF_TEST_PORT}/docs`;
   const adminUrl = `http://localhost:${LSOF_TEST_PORT}/admin`;

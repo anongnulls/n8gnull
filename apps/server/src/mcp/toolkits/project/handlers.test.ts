@@ -1170,9 +1170,20 @@ it.effect(
             ),
           ),
         );
-        yield* toolkit
+        const responses = yield* toolkit
           .handle("t3_project_delete", { projectId, force: true })
           .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        if (mode === "full-access") {
+          const result = responses.at(-1)?.result;
+          expect(result).toMatchObject({
+            cloneCleanup:
+              registered === destinationPath
+                ? { status: "removed", destinationPath }
+                : { status: "refused" },
+          });
+          if (registered !== destinationPath)
+            expect(result).not.toHaveProperty("cloneCleanup.destinationPath");
+        }
         return calls;
       });
       expect(yield* run("full-access", destinationPath)).toEqual([

@@ -26,7 +26,7 @@ export function useDiscoveredLocalServers(
       ...server,
       requestedUrl: server.url,
     })),
-    configuredUrls: input.configuredUrls ?? [],
+    configuredUrls: scannerState.configuredUrls,
     configuredUrlProbing: scannerState.configuredUrlProbing,
   }).map((server) => ({
     ...server,
@@ -52,14 +52,15 @@ export function mergeServers(input: {
   for (const server of input.scanner) {
     const key = canonicalKey(server.host, server.port);
     const configured = configuredByServer.get(key);
-    // Passive discovery supplies a listener, not a navigation target. Only
-    // use its configured path for an explicit click, never for a probe.
-    const passive =
+    // Only a successful probe can override the first requested path. Approval
+    // for a later URL must not change the click target when that probe failed.
+    const useConfiguredFallback =
+      server.probeStatus === "failed" ||
       server.probeStatus === "not-probed" ||
       (server.probeStatus === undefined && input.configuredUrlProbing === false);
     live.push({
       ...server,
-      requestedUrl: configured && passive ? configured.url : server.requestedUrl,
+      requestedUrl: configured && useConfiguredFallback ? configured.url : server.requestedUrl,
       source: configured ? "configured" : "scanner",
     });
   }

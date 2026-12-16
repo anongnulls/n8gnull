@@ -9,7 +9,6 @@ import {
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
-  ProjectId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -20,63 +19,22 @@ import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
-import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
-import { CloneFilesystemAccess } from "../sourceControl/SourceControlRepositoryService.ts";
 import * as ProjectHttp from "./http.ts";
-import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
-import * as ProjectService from "./ProjectService.ts";
+import { partialClone } from "./testkit/partialClone.ts";
 
 class ProjectTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.projects) {}
 
 it.effect("passes each HTTP session's cleanup grant to project deletion", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const project = {
-        id: ProjectId.make("project-1"),
-        title: "repo",
-        workspaceRoot: "/external/repo",
-        repositoryIdentity: null,
-        defaultModelSelection: null,
-        defaultThreadEnvMode: null,
-        autoPull: false,
-        faviconPath: null,
-        projectIcon: null,
-        scripts: [],
-        createdAt: "2026-01-01T00:00:00.000Z",
-        updatedAt: "2026-01-01T00:00:00.000Z",
-        deletedAt: "2026-01-01T00:00:00.000Z",
-      };
+      const { project, start, services, grants } = yield* partialClone("/external/repo");
       const scopes = new Set<AuthEnvironmentScope>([AuthOrchestrationOperateScope]);
-      const grants: unknown[] = [];
       const routes = HttpApiBuilder.layer(ProjectTestApi).pipe(
         Layer.provide(ProjectHttp.layer),
-        Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({
-            deleteWithStatus: () =>
-              Effect.succeed({
-                projectId: project.id,
-                readProject: Effect.succeed(project),
-                committed: true,
-              }),
-          }),
-        ),
-        Layer.provide(
-          Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({
-            enqueueCommand: (operation) => operation,
-          }),
-        ),
+        Layer.provide(services),
         Layer.provide(
           Layer.mock(ProjectStore.ProjectStoreV2)({
             listShells: () => Effect.succeed([project]),
-          }),
-        ),
-        Layer.provide(
-          Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({
-            discardAfter: (_, deletion) =>
-              Effect.gen(function* () {
-                grants.push(yield* Effect.flatten(CloneFilesystemAccess));
-                return yield* (yield* deletion).readProject;
-              }),
           }),
         ),
         Layer.provide(
@@ -97,24 +55,31 @@ it.effect("passes each HTTP session's cleanup grant to project deletion", () =>
       );
       const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
       yield* Effect.addFinalizer(() => Effect.promise(dispose));
-      const remove = Effect.promise(() =>
-        handler(
-          new Request("http://localhost/api/projects/mutate", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({
-              type: "project.delete",
-              commandId: "delete-1",
-              projectId: project.id,
+      const remove = Effect.gen(function* () {
+        yield* start;
+        const response = yield* Effect.promise(() =>
+          handler(
+            new Request("http://localhost/api/projects/mutate", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                type: "project.delete",
+                commandId: `delete-${scopes.size}`,
+                projectId: project.id,
+              }),
             }),
-          }),
-        ),
-      );
-      expect((yield* remove).status).toBe(200);
+          ),
+        );
+        expect(response.status).toBe(200);
+        return yield* Effect.promise(() => response.json());
+      });
+      expect(yield* remove).toMatchObject({
+        cloneCleanup: { status: "refused", destinationPath: project.workspaceRoot },
+      });
       scopes.add(AuthFilesystemWriteScope);
-      expect((yield* remove).status).toBe(200);
+      expect(yield* remove).toMatchObject({ cloneCleanup: { status: "removed" } });
       scopes.add(AuthTerminalOperateScope);
-      expect((yield* remove).status).toBe(200);
+      expect(yield* remove).toMatchObject({ cloneCleanup: { status: "removed" } });
       expect(grants).toEqual([[], [project.workspaceRoot], "full"]);
     }),
   ),

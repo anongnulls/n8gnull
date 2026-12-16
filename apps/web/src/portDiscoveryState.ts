@@ -13,6 +13,8 @@ import { useEnvironmentQuery } from "./state/query";
 const EMPTY_PORTS: ReadonlyArray<DiscoveredLocalServer> = Object.freeze([]);
 
 interface DiscoveredPortsState {
+  /** Requested navigation order, independent of which URLs the server can probe. */
+  readonly configuredUrls: ReadonlyArray<string>;
   readonly servers: ReadonlyArray<DiscoveredLocalServer>;
   readonly configuredUrlProbing: boolean;
 }
@@ -61,6 +63,7 @@ export function useDiscoveredPortsState(
         }),
   );
   return {
+    configuredUrls: boundedConfiguredUrls,
     servers: query.data?.servers ?? EMPTY_PORTS,
     configuredUrlProbing: query.data?.configuredUrlProbing === true,
   };

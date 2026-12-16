@@ -62,15 +62,20 @@ it("keeps a configured navigation target when active probing was withheld", () =
 });
 
 it.each(["failed", "succeeded"] as const)(
-  "keeps the scanner's %s probe target on a shared port",
+  "uses the first requested path unless a later approved probe succeeded (%s)",
   (probeStatus) => {
-    const requestedUrl = "http://localhost:5173/docs";
+    const first = "http://127.0.0.1:5173/docs?mode=test#intro";
+    const approved = "http://localhost:5173/docs?mode=other";
     const result = mergeServers({
-      scanner: [scannerServer({ requestedUrl, probeStatus })],
-      configuredUrls: ["http://localhost:5173/other", requestedUrl],
+      scanner: [scannerServer({ url: approved, probeStatus })],
+      configuredUrls: ["http://localhost:3001/unrelated", first, approved],
       configuredUrlProbing: true,
     });
-    expect(result[0]).toMatchObject({ source: "configured", requestedUrl, probeStatus });
+    expect(result[0]).toMatchObject({
+      source: "configured",
+      requestedUrl: probeStatus === "succeeded" ? approved : first,
+      probeStatus,
+    });
   },
 );
 
