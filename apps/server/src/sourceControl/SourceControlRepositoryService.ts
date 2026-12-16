@@ -147,6 +147,8 @@ export interface SourceControlCloneOptions {
   readonly destinationIdentity?: string;
   /** Protect a completed checkout even when publishing its pathname later fails. */
   readonly onCheckoutComplete?: Effect.Effect<void>;
+  /** The command never started and the original checkout is still empty. */
+  readonly onCheckoutNotStarted?: Effect.Effect<void>;
   /** Preparation or the process outcome failed to establish a partial clone. */
   readonly onCheckoutUnconfirmed?: Effect.Effect<void>;
   readonly onProgress?: (line: GitCloneProgressLine) => Effect.Effect<void>;
@@ -617,6 +619,8 @@ export const make = Effect.gen(function* () {
       });
     }
     let observedExit = false;
+    let notStarted = false;
+    const unconfirmed = options?.onCheckoutUnconfirmed ?? Effect.void;
     const complete = options?.onCheckoutComplete ?? Effect.void;
     const clone = withDestination(
       destinationPath,
@@ -627,7 +631,7 @@ export const make = Effect.gen(function* () {
           .execute({
             operation: "SourceControlRepositoryService.cloneRepository",
             cwd,
-            ...(platform === "darwin" ? { cwdIdentity } : {}),
+            ...(platform === "darwin" || platform === "linux" ? { cwdIdentity } : {}),
             args: ["clone", "--progress", "--", normalizedCloneUrl, "."],
             // The deadline is applied below so a timeout is reported as one, not as git's last line.
             timeoutMs: null,
@@ -637,6 +641,9 @@ export const make = Effect.gen(function* () {
             keepLineCallbacksAfterTruncation: true,
             env,
             progress: { onStderrLine },
+            onProcessNotStarted: Effect.sync(() => {
+              notStarted = true;
+            }),
             onProcessExit: (code) =>
               Effect.suspend(() => {
                 observedExit = true;
@@ -644,13 +651,6 @@ export const make = Effect.gen(function* () {
               }),
           })
           .pipe(
-            // The process may exit while its output is still draining. Without
-            // an observed exit even an interrupted clone could be complete.
-            Effect.onExit((exit) => {
-              if (observedExit) return Effect.void;
-              if (Exit.isSuccess(exit)) return complete;
-              return options?.onCheckoutUnconfirmed ?? Effect.void;
-            }),
             Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
             Effect.mapError(
               (cause) =>
@@ -665,6 +665,26 @@ export const make = Effect.gen(function* () {
                 }),
             ),
           ),
+    ).pipe(
+      // A process may have exited even if its output hasn't drained. Keep
+      // uncertain outcomes blocked, including failure to acquire the pin.
+      Effect.onExit((exit) => {
+        if (observedExit) return Effect.void;
+        if (Exit.isSuccess(exit)) return complete;
+        if (!notStarted) return unconfirmed;
+        // The preparation pin is still held. Read only the original directory
+        // and recheck its public name before allowing fresh preparation.
+        return withDestination(destinationPath, "cloneRepository", destinationIdentity, (cwd) =>
+          fileSystem.readDirectory(cwd, { recursive: false }),
+        ).pipe(
+          Effect.tap(() => verifyCloneDestination(destinationPath, destinationIdentity)),
+          Effect.matchEffect({
+            onFailure: () => unconfirmed,
+            onSuccess: (entries) =>
+              entries.length === 0 ? (options?.onCheckoutNotStarted ?? Effect.void) : unconfirmed,
+          }),
+        );
+      }),
     );
     const watchedClone = onProgress
       ? clone.pipe(

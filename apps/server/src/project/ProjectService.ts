@@ -115,7 +115,11 @@ export class ProjectNotEmptyError extends Schema.TaggedError<ProjectNotEmptyErro
 /** A change the project's rules refuse, such as an invalid script ID: the caller's input is wrong, nothing failed. */
 export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>()(
   "ProjectInvalidError",
-  { projectId: ProjectId, detail: Schema.String },
+  {
+    projectId: ProjectId,
+    detail: Schema.String,
+    reason: Schema.optionalKey(Schema.Literal("clone-attempt-changed")),
+  },
 ) {
   override get message(): string {
     return this.detail;
@@ -174,6 +178,10 @@ export class ProjectService extends Context.Service<
       },
       verifyDestination: Effect.Effect<void, SourceControlRepositoryError>,
     ) => Effect.Effect<string, ProjectServiceError | SourceControlRepositoryError>;
+    /** Return a previous deletion result without planning or committing a command. */
+    readonly readDeletionReceipt: (
+      input: ProjectDeleteInput,
+    ) => Effect.Effect<Option.Option<Project>, ProjectServiceError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
     readonly getCleanupStatus: (
       projectId: ProjectId,
@@ -1091,6 +1099,38 @@ export const make = Effect.gen(function* () {
         ),
       );
 
+  const deletionResult = Effect.fn("ProjectService.deletionResult")(function* (
+    input: ProjectDeleteInput,
+  ) {
+    const project = yield* readCommitted(input.projectId);
+    const { cloneCleanup } = yield* getCleanupStatus(input.projectId, input.commandId);
+    return cloneCleanup === null ? project : { ...project, cloneCleanup };
+  });
+
+  const readDeletionReceipt: ProjectService["Service"]["readDeletionReceipt"] = Effect.fn(
+    "ProjectService.readDeletionReceipt",
+  )(function* (input) {
+    const receipt = yield* eventSink.readProjectReceipt(input.commandId).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProjectOperationError({
+            operation: "read-project",
+            projectId: input.projectId,
+            cause,
+          }),
+      ),
+    );
+    if (
+      Option.isNone(receipt) ||
+      receipt.value.status !== "accepted" ||
+      receipt.value.commandType !== "project.delete" ||
+      receipt.value.projectId !== input.projectId
+    )
+      return Option.none();
+    const project = yield* deletionResult(input);
+    return project.deletedAt === null ? Option.none() : Option.some(project);
+  });
+
   const deleteWithStatus: ProjectService["Service"]["deleteWithStatus"] = Effect.fn(
     "ProjectService.deleteWithStatus",
   )(function* (input, cloneCleanupDestination) {
@@ -1109,12 +1149,7 @@ export const make = Effect.gen(function* () {
     yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
     // Deliver the receipt before the fallible response read. A committed deletion
     // must release the original clone even when the caller has to retry the read.
-    const readProject = Effect.gen(function* () {
-      const project = yield* readCommitted(projectId);
-      if (committed) return project;
-      const { cloneCleanup: cleanup } = yield* getCleanupStatus(projectId, input.commandId);
-      return cleanup === null ? project : { ...project, cloneCleanup: cleanup };
-    });
+    const readProject = committed ? readCommitted(projectId) : deletionResult(input);
     if (!committed || cloneCleanupDestination === undefined)
       return { projectId, readProject, committed };
     return {
@@ -1213,6 +1248,7 @@ export const make = Effect.gen(function* () {
       return yield* (yield* deleteWithStatus(input)).readProject;
     }),
     deleteWithStatus,
+    readDeletionReceipt,
     getCleanupStatus,
     getById,
     getByWorkspaceRoot,

@@ -7178,6 +7178,17 @@ it.effect("uses authenticated grants and stored projects for clone and preview r
         ],
       }).pipe(Stream.runHead);
       yield* clone.start;
+      const stale = yield* Effect.flip(
+        client[WS_METHODS.projectsMutate]({
+          type: "project.delete",
+          commandId: CommandId.make("stale-project"),
+          projectId: clone.project.id,
+          expectedCloneAttemptId: "stale",
+        }),
+      );
+      assert.equal(stale._tag, "ProjectMutationError");
+      assert.equal(stale._tag === "ProjectMutationError" && stale.reason, "clone-attempt-changed");
+      assert.deepEqual(clone.grants, []);
       const deleted = yield* client[WS_METHODS.projectsMutate]({
         type: "project.delete",
         commandId: CommandId.make("delete-project"),

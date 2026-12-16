@@ -70,6 +70,8 @@ export interface ExecuteGitInput {
   readonly keepLineCallbacksAfterTruncation?: boolean;
   /** With appendTruncationMarker, ends Git at the cap instead of reading the rest; exits 0. */
   readonly stopAtOutputLimit?: boolean;
+  /** The requested command never started, including failures during hook inspection. */
+  readonly onProcessNotStarted?: Effect.Effect<void>;
   /** Observes a known raw exit code without waiting for stdout or stderr to close. */
   readonly onProcessExit?: (code: number) => Effect.Effect<void>;
   readonly progress?: ExecuteGitProgress;

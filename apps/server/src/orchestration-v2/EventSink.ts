@@ -261,6 +261,7 @@ export interface EventSinkV2Shape {
     readonly rejectedAt: DateTime.Utc;
     readonly error: string;
   }) => Effect.Effect<CommandReceiptStore.CommandReceiptV2, EventSinkV2Error>;
+  readonly readProjectReceipt: CommandReceiptStore.CommandReceiptStoreV2Shape["getProjectByCommandId"];
   readonly commitProjectCommand: (input: {
     readonly commandId: CommandId;
     readonly projectId: ProjectId;
@@ -1305,6 +1306,7 @@ const layerBase: Layer.Layer<
     );
 
     return EventSinkV2.of({
+      readProjectReceipt: commandReceipts.getProjectByCommandId,
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
       write: (input) =>

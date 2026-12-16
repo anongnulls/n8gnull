@@ -141,10 +141,12 @@ function nativeThreadCreated(projectId: ProjectId, threadId: ThreadId) {
   };
 }
 
-it.effect.each(["removed", "refused", "failed"] as const)(
+it.effect.each(["removed", "refused", "failed", "verified empty checkout"] as const)(
   "recovers %s cleanup after a lost response and restart without repeating removal",
-  (status) =>
+  (scenario) =>
     Effect.gen(function* () {
+      const verifiedEmpty = scenario === "verified empty checkout";
+      const status = verifiedEmpty ? "removed" : scenario;
       const projectId = ProjectId.make("project:delete-readback");
       yield* seedProject(projectId);
       yield* Effect.gen(function* () {
@@ -187,12 +189,13 @@ it.effect.each(["removed", "refused", "failed"] as const)(
                 repository: null,
               };
             }),
-          cloneRepository: () => Effect.never,
+          cloneRepository: () => (verifiedEmpty ? Effect.fail(denied) : Effect.never),
           verifyCloneDestination: () => (status === "refused" ? Effect.fail(denied) : Effect.void),
           discardClone: () =>
             Effect.gen(function* () {
               events.push("discard");
               if (status === "failed") return yield* denied;
+              if (verifiedEmpty) return yield* Object.assign(denied, { destinationEmpty: true });
             }),
         });
         const tracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
@@ -207,7 +210,10 @@ it.effect.each(["removed", "refused", "failed"] as const)(
           { createProject: () => Effect.void, onCloned: () => Effect.void },
         );
         yield* start;
+        yield* Effect.yieldNow;
+        const attemptId = (yield* tracker.get(projectId))?.attemptId;
         const command = {
+          ...(verifiedEmpty ? { expectedCloneAttemptId: attemptId! } : {}),
           type: "project.delete" as const,
           commandId: CommandId.make("delete-readback"),
           projectId,
@@ -220,13 +226,17 @@ it.effect.each(["removed", "refused", "failed"] as const)(
         assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
         assert.isNull(yield* tracker.get(projectId));
         const expectedEvents = status === "refused" ? ["release"] : ["discard", "release"];
-        const expected = { status, destinationPath: `/work/${projectId}` };
+        const expected = {
+          status,
+          destinationPath: `/work/${projectId}`,
+        };
         assert.deepEqual(events, expectedEvents);
         yield* start;
         const replay = yield* deletion;
         assert.equal(replay.id, projectId);
         assert.deepEqual(replay.cloneCleanup, expected);
-        assert.equal((yield* tracker.get(projectId))?.phase, "running");
+        yield* Effect.yieldNow;
+        assert.equal((yield* tracker.get(projectId))?.phase, verifiedEmpty ? "failed" : "running");
         const restarted = yield* ProjectService.make;
         const emptyTracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
         assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
@@ -237,6 +247,19 @@ it.effect.each(["removed", "refused", "failed"] as const)(
           (yield* mutateProjectWithClone(restarted, emptyTracker, command)).cloneCleanup,
           expected,
         );
+        if (verifiedEmpty) {
+          const stale = yield* Effect.flip(
+            mutateProjectWithClone(restarted, emptyTracker, {
+              ...command,
+              commandId: CommandId.make("different"),
+            }),
+          );
+          assert.equal(stale._tag, "ProjectInvalidError");
+          assert.equal(
+            stale._tag === "ProjectInvalidError" && stale.reason,
+            "clone-attempt-changed",
+          );
+        }
         assert.deepEqual(yield* store.getCleanupStatus(projectId, CommandId.make("different")), {
           projectState: "deleted",
           cloneCleanup: null,

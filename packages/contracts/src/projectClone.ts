@@ -23,6 +23,8 @@ export const ProjectClonePhase = Schema.Literals(["running", "done", "failed", "
 export type ProjectClonePhase = typeof ProjectClonePhase.Type;
 
 export const ProjectCloneSnapshot = Schema.Struct({
+  /** Regenerated on every attempt. Older servers cannot guard clone-specific removal. */
+  attemptId: Schema.optionalKey(TrimmedNonEmptyString),
   projectId: ProjectId,
   remoteUrl: TrimmedNonEmptyString,
   destinationPath: TrimmedNonEmptyString,

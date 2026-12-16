@@ -68,6 +68,7 @@ export const partialClone = Effect.fn("testkit.partialClone")(function* (workspa
   const services = Layer.mergeAll(
     Layer.succeed(ProjectCloneTracker.ProjectCloneTracker, tracker),
     Layer.mock(ProjectService.ProjectService)({
+      readDeletionReceipt: () => Effect.succeedNone,
       deleteWithStatus: () =>
         Effect.succeed({
           projectId: project.id,

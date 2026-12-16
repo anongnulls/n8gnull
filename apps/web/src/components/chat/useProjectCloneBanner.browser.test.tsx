@@ -22,7 +22,13 @@ import { ToastProvider } from "../ui/toast";
 import { ComposerBannerStack } from "./ComposerBannerStack";
 import { useProjectCloneBanner } from "./useProjectCloneBanner";
 
+const cloneState = vi.hoisted(() => ({
+  read: vi.fn<() => ProjectCloneSnapshot | null>(() => cancelled),
+  refresh: vi.fn(),
+}));
 vi.mock("../../state/projectClones", () => ({
+  readProjectClone: cloneState.read,
+  refreshProjectClones: cloneState.refresh,
   useProjectClone: () => use(CloneContext),
   useEnvironmentProjectClones: () => [use(CloneContext)],
   useProjectCloneToastHolds: () => new Set(),
@@ -34,15 +40,23 @@ vi.mock("../../state/environments", () => ({
 }));
 vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => () => {} }));
 
-const cancelled = {
+const legacyClone = {
   projectId: ProjectId.make("demo"),
   destinationPath: "/workspace/demo",
+  remoteUrl: "https://example.test/demo.git",
+  repository: null,
+  endedAt: "2026-01-01T10:01:00.000Z",
   startedAt: "2026-01-01T10:00:00.000Z",
   sequence: 1,
+  stage: "checkout",
+  percent: null,
+  detail: null,
   phase: "cancelled",
   error: "Cleanup could not remove the partial checkout.",
-} as const;
-const CloneContext = createContext<Partial<ProjectCloneSnapshot>>(cancelled);
+} as const satisfies ProjectCloneSnapshot;
+const cancelled = { ...legacyClone, attemptId: "dc6d2190-fa0e-4af6-8091-386be189c50c" };
+const replacement = { ...cancelled, attemptId: "0ecb91f1-46cf-4bb7-abd0-41cfca243174" };
+const CloneContext = createContext<ProjectCloneSnapshot>(cancelled);
 
 const removal = vi.hoisted(() => ({ command: vi.fn(), release: vi.fn(), status: vi.fn() }));
 vi.mock("../../state/entities", () => ({ waitForProjectRemoval: async () => true }));
@@ -107,6 +121,38 @@ describe.each([
     },
   );
 
+  it.each(["running", "done", "failed"] as const)(
+    "rejects a stale confirmation when the current checkout is %s",
+    async (phase) => {
+      vi.clearAllMocks();
+      const draftId = seedDraft();
+      const current = { ...(phase === "done" ? cancelled : replacement), phase };
+      const view = (value: ProjectCloneSnapshot) => (
+        <CloneContext value={value}>
+          {View === Banner ? (
+            <ToastProvider>
+              <Banner />
+            </ToastProvider>
+          ) : (
+            <Toast />
+          )}
+        </CloneContext>
+      );
+      await using screen = await render(view(cancelled));
+      await page.getByRole("button", { name: "Remove project" }).click();
+      await expect.element(page.getByRole("alertdialog")).toBeVisible();
+      cloneState.read.mockReturnValueOnce(current);
+      await screen.rerender(view(current));
+      await page.getByRole("button", { name: "Confirm" }).click();
+      await expect.element(page.getByText("Clone attempt changed")).toBeVisible();
+      expect(removal.command).not.toHaveBeenCalled();
+      expect(removal.release).not.toHaveBeenCalled();
+      expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
+        "keep unless removed",
+      );
+    },
+  );
+
   it("clears an existing Retry when only the cleanup outcome changes", async () => {
     const failed = { ...cancelled, phase: "failed" } as const;
     await using screen = await render(
@@ -150,6 +196,75 @@ describe.each([
     );
     await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
   });
+});
+
+it("keeps drafts and refreshes the clone when the server rejects an outdated attempt", async () => {
+  vi.clearAllMocks();
+  const draftId = seedDraft();
+  removal.command.mockResolvedValue(
+    AsyncResult.failure(
+      Cause.fail(
+        new ProjectMutationError({
+          commandId: CommandId.make("remove"),
+          message: "The clone attempt changed.",
+          reason: "clone-attempt-changed",
+        }),
+      ),
+    ),
+  );
+  removal.status.mockResolvedValue(
+    AsyncResult.success({ projectState: "deleted", cloneCleanup: null }),
+  );
+  await using _screen = await render(<Toast />);
+  await page.getByRole("button", { name: "Remove project" }).click();
+  await page.getByRole("button", { name: "Confirm" }).click();
+  await expect.element(page.getByText("Clone attempt changed")).toBeVisible();
+  expect(removal.command).toHaveBeenCalledExactlyOnceWith({
+    environmentId: "test",
+    input: { projectId: "demo", expectedCloneAttemptId: cancelled.attemptId },
+  });
+  expect(cloneState.refresh).toHaveBeenCalledExactlyOnceWith("test");
+  expect(removal.status).not.toHaveBeenCalled();
+  expect(removal.release).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
+    "keep unless removed",
+  );
+});
+
+it("updates the toast action when a retry shares the previous start time and error", async () => {
+  vi.clearAllMocks();
+  removal.command.mockResolvedValue(AsyncResult.success({}));
+  const toast = (value: ProjectCloneSnapshot) => (
+    <CloneContext value={value}>
+      <Toast />
+    </CloneContext>
+  );
+  await using screen = await render(toast(cancelled));
+  const remove = page.getByRole("button", { name: "Remove project" });
+  await expect.element(remove).toBeVisible();
+  await screen.rerender(toast(replacement));
+  cloneState.read.mockReturnValueOnce(replacement);
+  await remove.click();
+  await page.getByRole("button", { name: "Confirm" }).click();
+  await vi.waitFor(() =>
+    expect(removal.command).toHaveBeenCalledExactlyOnceWith({
+      environmentId: "test",
+      input: { projectId: "demo", expectedCloneAttemptId: replacement.attemptId },
+    }),
+  );
+});
+
+it("does not offer an unguarded confirmation on an older server", async () => {
+  vi.clearAllMocks();
+  await using _screen = await render(
+    <CloneContext value={legacyClone}>
+      <Toast />
+    </CloneContext>,
+  );
+  await page.getByRole("button", { name: "Remove project" }).click();
+  await expect.element(page.getByText("Cannot verify this clone attempt")).toBeVisible();
+  await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+  expect(removal.command).not.toHaveBeenCalled();
 });
 
 it("shows new recovery guidance after a retryable toast was dismissed", async () => {
@@ -242,7 +357,7 @@ it.each([
     expect(removal.command).toHaveBeenCalledOnce();
     expect(removal.command).toHaveBeenCalledWith({
       environmentId: "test",
-      input: { projectId: "demo" },
+      input: { projectId: "demo", expectedCloneAttemptId: cancelled.attemptId },
     });
   },
 );

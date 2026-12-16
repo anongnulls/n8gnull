@@ -118,6 +118,41 @@ it.effect("requires operate access to read only the cleanup report by project ID
   ),
 );
 
+it.effect("rejects HTTP removal of an attempt that changed without acquiring a cleanup grant", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { project, start, services, grants } = yield* partialClone("/external/repo");
+      const handler = yield* projectHandler(
+        new Set<AuthEnvironmentScope>([AuthOrchestrationOperateScope]),
+        Layer.merge(
+          services,
+          Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([project]) }),
+        ),
+      );
+      yield* start;
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/projects/mutate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              type: "project.delete",
+              commandId: "stale",
+              projectId: project.id,
+              expectedCloneAttemptId: "stale",
+            }),
+          }),
+        ),
+      );
+      expect(response.status).toBe(400);
+      expect(yield* Effect.promise(() => response.json())).toMatchObject({
+        reason: "invalid_command",
+      });
+      expect(grants).toEqual([]);
+    }),
+  ),
+);
+
 it.effect("passes each HTTP session's cleanup grant to project deletion", () =>
   Effect.scoped(
     Effect.gen(function* () {

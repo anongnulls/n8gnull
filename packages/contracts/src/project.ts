@@ -272,6 +272,8 @@ export const ProjectMutation = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("project.delete"),
+    /** Only delete the failed or cancelled attempt the operator confirmed. */
+    expectedCloneAttemptId: Schema.optionalKey(TrimmedNonEmptyString),
     commandId: CommandId,
     projectId: ProjectId,
     force: Schema.optional(Schema.Boolean),
@@ -283,6 +285,7 @@ export class ProjectMutationError extends Schema.TaggedError<ProjectMutationErro
   "ProjectMutationError",
   {
     commandId: CommandId,
+    reason: Schema.optionalKey(Schema.Literal("clone-attempt-changed")),
     message: Schema.String,
     cause: Schema.optional(Schema.Defect()),
   },

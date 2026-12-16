@@ -138,7 +138,9 @@ export async function openPinnedDirectory(canonicalPath: string, create = false)
     const { dev, ino } = await handle.stat({ bigint: true });
     const identity = `${dev}:${ino}`;
     return {
-      directory: platform === "linux" ? `/proc/self/fd/${handle.fd}` : canonicalPath,
+      // Linux launchers can enter this directory in a separate process. /proc/self
+      // would address the launcher's descriptor table instead of the pin owner's.
+      directory: platform === "linux" ? `/proc/${process.pid}/fd/${handle.fd}` : canonicalPath,
       identity,
       cwdIdentity: identity,
       revision: async () => directoryRevision(await handle.stat({ bigint: true })),

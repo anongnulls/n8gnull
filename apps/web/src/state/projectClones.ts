@@ -4,6 +4,7 @@ import type { EnvironmentId, ProjectCloneSnapshot, ScopedProjectRef } from "@t3t
 import { AsyncResult, Atom } from "effect/reactivity";
 import { create } from "zustand";
 
+import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "./server";
 import { sourceControlEnvironment } from "./sourceControl";
 
@@ -28,6 +29,14 @@ const projectCloneAtom = Atom.family((key: string) => {
     return clones.find((clone) => clone.projectId === ref.projectId) ?? null;
   }).pipe(Atom.withLabel(`web-project-clone:${key}`));
 });
+
+export function readProjectClone(ref: ScopedProjectRef): ProjectCloneSnapshot | null {
+  return appAtomRegistry.get(projectCloneAtom(scopedProjectKey(ref)));
+}
+
+export function refreshProjectClones(environmentId: EnvironmentId) {
+  appAtomRegistry.refresh(sourceControlEnvironment.projectClones({ environmentId, input: {} }));
+}
 
 export function useProjectClone(ref: ScopedProjectRef | null): ProjectCloneSnapshot | null {
   return useAtomValue(ref === null ? EMPTY_CLONE_ATOM : projectCloneAtom(scopedProjectKey(ref)));

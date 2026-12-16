@@ -48,6 +48,7 @@ interface TrackedToast {
   readonly renderedKey: string;
   readonly retryBlocked: boolean;
   readonly phase: ProjectCloneSnapshot["phase"];
+  readonly attemptId: ProjectCloneSnapshot["attemptId"];
   readonly startedAt: ProjectCloneSnapshot["startedAt"];
   readonly closed?: true;
 }
@@ -105,7 +106,10 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
       const key = renderKey(clone);
       const retryBlocked = clone.retryBlocked !== undefined;
       const tracked = toasts.current.get(clone.projectId);
-      const sameAttempt = tracked?.startedAt === clone.startedAt;
+      const sameAttempt =
+        tracked !== undefined &&
+        tracked.startedAt === clone.startedAt &&
+        tracked.attemptId === clone.attemptId;
       const name = projectCloneDisplayName(clone);
       const closeToast = () => {
         const current = toasts.current.get(clone.projectId);
@@ -139,6 +143,7 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
           renderedKey: key,
           retryBlocked,
           phase: clone.phase,
+          attemptId: clone.attemptId,
           startedAt: clone.startedAt,
         };
         if (tracked && !tracked.closed) {
@@ -231,10 +236,7 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
           secondaryActionProps: {
             children: m(msg("Remove project")),
             onClick: () => {
-              void removeClonedProject(
-                { environmentId, projectId: clone.projectId },
-                clone.destinationPath,
-              );
+              void removeClonedProject(environmentId, clone);
             },
           },
         },

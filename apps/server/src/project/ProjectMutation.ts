@@ -8,7 +8,7 @@ import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 
 import { type ProjectCloneHooks, type ProjectCloneTracker } from "./ProjectCloneTracker.ts";
-import { type ProjectService } from "./ProjectService.ts";
+import { ProjectInvalidError, type ProjectService } from "./ProjectService.ts";
 
 type ProjectMutations = Pick<ProjectService["Service"], "create" | "delete" | "update">;
 
@@ -17,6 +17,13 @@ const deleteInput = (mutation: Extract<ProjectMutation, { type: "project.delete"
   projectId: mutation.projectId,
   ...(mutation.force === undefined ? {} : { force: mutation.force }),
 });
+
+const attemptChanged = (mutation: Extract<ProjectMutation, { type: "project.delete" }>) =>
+  new ProjectInvalidError({
+    projectId: mutation.projectId,
+    reason: "clone-attempt-changed",
+    detail: "The clone attempt changed. Review the current checkout before removing the project.",
+  });
 
 export const projectMutationOperation = Effect.fn("projectMutationOperation")(function* (
   projects: ProjectMutations,
@@ -69,6 +76,8 @@ export const projectMutationOperation = Effect.fn("projectMutationOperation")(fu
       });
 
     case "project.delete":
+      // Standalone execution has no live tracker to prove the attempt.
+      if (mutation.expectedCloneAttemptId !== undefined) return yield* attemptChanged(mutation);
       return yield* projects.delete(deleteInput(mutation));
   }
 });
@@ -119,7 +128,8 @@ export const registerCloneProject = Effect.fn("registerCloneProject")(function* 
 
 // A disconnect after deletion commits must not leave the in-memory clone record behind.
 export const mutateProjectWithClone = Effect.fn("mutateProjectWithClone")(function* (
-  projects: ProjectMutations & Pick<ProjectService["Service"], "deleteWithStatus">,
+  projects: ProjectMutations &
+    Pick<ProjectService["Service"], "deleteWithStatus" | "readDeletionReceipt">,
   clones: Pick<ProjectCloneTracker["Service"], "discardAfter">,
   mutation: ProjectMutation,
 ) {
@@ -129,5 +139,15 @@ export const mutateProjectWithClone = Effect.fn("mutateProjectWithClone")(functi
     mutation.projectId,
     (destinationPath) => projects.deleteWithStatus(deleteInput(mutation), destinationPath),
     mutation.commandId,
+    mutation.expectedCloneAttemptId === undefined
+      ? undefined
+      : {
+          attemptId: mutation.expectedCloneAttemptId,
+          ifChanged: Effect.suspend(() => projects.readDeletionReceipt(deleteInput(mutation))).pipe(
+            Effect.flatMap((previous) =>
+              Effect.fromOption(previous, () => attemptChanged(mutation)),
+            ),
+          ),
+        },
   );
 });

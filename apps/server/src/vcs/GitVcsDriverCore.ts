@@ -1585,6 +1585,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       const appendTruncationMarker = input.appendTruncationMarker ?? false;
 
+      // Preparation (including a separate git config process) cannot have started
+      // this command. Once dispatched, a lost launcher reply is inconclusive.
+      let mayHaveStarted = false;
       const runGitCommand = Effect.fn("runGitCommand")(function* () {
         const trace2Monitor = yield* createTrace2Monitor(commandInput, input.progress).pipe(
           Effect.provideService(Path.Path, path),
@@ -1633,6 +1636,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           commandInput.cwdIdentity === undefined
             ? { command: executable, args: spawnArgs }
             : checkedCwdCommand(hostPlatform, commandInput.cwdIdentity, executable, spawnArgs);
+        mayHaveStarted = true;
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(invocation.command, invocation.args, {
@@ -1646,7 +1650,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             }),
           )
           .pipe(
-            Effect.mapError(spawnError),
+            Effect.mapError((cause) => {
+              const reason = cause.reason;
+              if (
+                reason.module === "ChildProcess" &&
+                reason.method === "spawn" &&
+                (reason._tag === "NotFound" ||
+                  reason._tag === "PermissionDenied" ||
+                  reason._tag === "BadArgument" ||
+                  reason._tag === "BadResource")
+              ) {
+                mayHaveStarted = false;
+              }
+              return spawnError(cause);
+            }),
             // Synchronous spawn throws (such as E2BIG) arrive as defects.
             Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
           );
@@ -1768,7 +1785,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         } satisfies GitVcsDriver.ExecuteGitResult;
       });
 
-      const execution = runGitCommand().pipe(Effect.scoped);
+      const execution = runGitCommand().pipe(
+        Effect.scoped,
+        Effect.onExit((exit) =>
+          !mayHaveStarted && Exit.isFailure(exit)
+            ? (commandInput.onProcessNotStarted ?? Effect.void)
+            : Effect.void,
+        ),
+      );
       if (timeoutMs === null) {
         return yield* execution;
       }

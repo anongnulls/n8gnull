@@ -152,6 +152,7 @@ describe("isNonRepositoryGitStderr", () => {
 it.effect("runs background Git in its own lane so user commands never queue behind it", () =>
   Effect.gen(function* () {
     const gate = yield* Deferred.make<void>();
+    const submitted = yield* Queue.unbounded<void>();
     const starts = yield* Queue.unbounded<string>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
@@ -170,7 +171,11 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       Effect.provide(layerServerConfig),
     );
     const run = (args: ReadonlyArray<string>) =>
-      driver.execute({ operation: "test.gitLane", cwd: "/repo", args: [...args] });
+      Queue.offer(submitted, undefined).pipe(
+        Effect.andThen(
+          driver.execute({ operation: "test.gitLane", cwd: "/repo", args: [...args] }),
+        ),
+      );
     const background = yield* Effect.forEach(
       Array.from({ length: 12 }),
       () => run(["background"]),
@@ -182,8 +187,11 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);
 
-    // Wait for both lanes to fill before checking which commands started.
-    const started = yield* Queue.takeBetween(starts, 6, 16);
+    // Let every job compete for a permit while the exit gate is closed.
+    yield* Queue.takeN(submitted, 16);
+    const started = yield* Queue.takeN(starts, 6);
+    yield* TestClock.adjust("2 seconds");
+    assert.equal(yield* Queue.size(starts), 0, "unexpected extra Git process before release");
     assert.deepStrictEqual([...started].toSorted(), [
       "background",
       "background",

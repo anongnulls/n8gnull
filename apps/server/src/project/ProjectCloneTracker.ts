@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -65,6 +66,8 @@ export class ProjectCloneTracker extends Context.Service<
         E
       >,
       commandId: CommandId,
+      /** A stale confirmation may read an accepted receipt, never initiate deletion. */
+      confirmation?: { readonly attemptId: string; readonly ifChanged: Effect.Effect<A, E> },
     ) => Effect.Effect<A & { readonly cloneCleanup?: ProjectCloneCleanup }, E>;
     readonly get: (projectId: ProjectId) => Effect.Effect<ProjectCloneSnapshot | null>;
     readonly stream: Stream.Stream<ReadonlyArray<ProjectCloneSnapshot>>;
@@ -110,7 +113,7 @@ const recovery = {
     "The clone completed. Check the original checkout before starting a new clone.",
 } satisfies Record<NonNullable<ProjectCloneSnapshot["retryBlocked"]>, string>;
 
-type CheckoutOutcome = "partial" | "complete" | "unknown";
+type CheckoutOutcome = "partial" | "complete" | "unknown" | "not-started";
 
 interface TrackedClone {
   /** Pins the claimed directory until the last identity-sensitive action. */
@@ -260,7 +263,12 @@ export const make = Effect.gen(function* () {
       ...tracked,
       fiber: null,
       checkoutComplete: outcome === "complete",
-      cleanup: outcome === "unknown" ? "unknown" : (tracked.cleanup ?? null),
+      cleanup:
+        outcome === "not-started"
+          ? "removed"
+          : outcome === "unknown"
+            ? "unknown"
+            : (tracked.cleanup ?? null),
       snapshot: {
         ...tracked.snapshot,
         ...(retryBlocked ? { retryBlocked } : {}),
@@ -278,6 +286,7 @@ export const make = Effect.gen(function* () {
     tracked: TrackedClone,
     onCheckoutComplete: Effect.Effect<void>,
     onCheckoutUnconfirmed: Effect.Effect<void>,
+    onCheckoutNotStarted: Effect.Effect<void>,
   ) {
     const pulses = yield* Queue.sliding<void>(1);
     yield* watchForStall(projectId, pulses).pipe(Effect.forkScoped);
@@ -291,6 +300,7 @@ export const make = Effect.gen(function* () {
         destinationIdentity: tracked.input.destinationIdentity,
         onCheckoutComplete,
         onCheckoutUnconfirmed,
+        onCheckoutNotStarted,
         onProgress: (update) =>
           Queue.offer(pulses, undefined).pipe(Effect.andThen(progress(projectId, update))),
         timeoutMs: null,
@@ -314,8 +324,13 @@ export const make = Effect.gen(function* () {
     const onUnconfirmed = Effect.sync(() => {
       outcome = "unknown";
     });
+    const onNotStarted = Effect.sync(() => {
+      outcome = "not-started";
+    });
     return Effect.uninterruptibleMask((restore) =>
-      restore(cloneWatchingForStall(projectId, tracked, onComplete, onUnconfirmed)).pipe(
+      restore(
+        cloneWatchingForStall(projectId, tracked, onComplete, onUnconfirmed, onNotStarted),
+      ).pipe(
         Effect.onExit((exit) =>
           Exit.isSuccess(exit)
             ? Effect.void
@@ -388,6 +403,7 @@ export const make = Effect.gen(function* () {
   ) {
     const startedAt = yield* nowIso;
     const snapshot: ProjectCloneSnapshot = {
+      attemptId: SecureRandom.uuidV4Unsafe(),
       projectId: input.projectId,
       remoteUrl: prepared.remoteUrl,
       destinationPath: prepared.destinationPath,
@@ -557,7 +573,7 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* Fiber.interrupt(tracked.fiber!);
           const after = (yield* Ref.get(clones)).get(projectId);
-          if (!after || after.checkoutComplete || after.cleanup === "unknown") return;
+          if (!after || after.checkoutComplete || after.cleanup) return;
           if (after.snapshot.phase === "running") yield* finish(projectId, "cancelled", null);
           yield* discardPartial(tracked).pipe(
             Effect.catch((error) =>
@@ -607,6 +623,7 @@ export const make = Effect.gen(function* () {
           input: { ...entry.input, destinationIdentity: identity },
           snapshot: {
             ...entry.snapshot,
+            attemptId: SecureRandom.uuidV4Unsafe(),
             phase: "running",
             stage: "connecting",
             percent: null,
@@ -660,12 +677,24 @@ export const make = Effect.gen(function* () {
     projectId,
     deletion,
     commandId,
+    confirmation,
   ) =>
     locked(
       Effect.gen(function* () {
         const current = yield* Ref.get(clones);
         const tracked = current.get(projectId);
         const previous = cleanupReports.get(commandId);
+        // Retry and replacement take this same lock. Check the exact failed
+        // attempt before acquiring grants, cancelling work, or committing.
+        if (
+          confirmation &&
+          (tracked?.snapshot.attemptId !== confirmation.attemptId ||
+            (tracked.snapshot.phase !== "failed" && tracked.snapshot.phase !== "cancelled"))
+        )
+          return withReport(
+            confirmation.ifChanged,
+            previous?.projectId === projectId ? previous : undefined,
+          );
         if (!tracked || previous?.projectId === projectId) {
           const receipt = yield* deletion();
           return withReport(
@@ -719,7 +748,9 @@ export const make = Effect.gen(function* () {
                   Effect.match({
                     onSuccess: () => "removed" as const,
                     onFailure: (error) =>
-                      SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+                      SourceControlRepositoryService.cleanupVerifiedEmpty(error)
+                        ? ("removed" as const)
+                        : SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
                   }),
                 )));
           report = { projectId, destinationPath, status };

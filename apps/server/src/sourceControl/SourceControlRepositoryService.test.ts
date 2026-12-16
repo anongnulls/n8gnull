@@ -28,6 +28,8 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
+import * as ProcessLauncher from "../process/ProcessLauncher.ts";
+import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
@@ -423,6 +425,172 @@ const cloneInTemporaryDirectory = (
       );
     }).pipe(Effect.provide(layer({ git }).pipe(Layer.orDie)));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "retries a missing Git installation and clones via the production launcher in the pinned directory",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "launcher-" }));
+      const driver = yield* makeGitVcsDriverCore();
+      const launcher = yield* ProcessLauncher.ProcessLauncher;
+      assert.isDefined(yield* launcher.currentPid);
+      const destinationPath = path.join(parent, "checkout");
+      const source = path.join(parent, "source.git");
+      const moved = path.join(parent, "moved");
+      let rename = false;
+      const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+        execute: (input) =>
+          Effect.gen(function* () {
+            if (rename) {
+              yield* fs.rename(destinationPath, moved).pipe(Effect.orDie);
+              yield* fs.makeDirectory(destinationPath).pipe(Effect.orDie);
+            }
+            return yield* driver.execute(input);
+          }),
+      };
+      const events: string[] = [];
+      const clone = Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service.cloneRepository(
+          { destinationPath, remoteUrl: "git@fixture.invalid:source.git" },
+          {
+            onCheckoutComplete: Effect.sync(() => void events.push("complete")),
+            onCheckoutNotStarted: Effect.sync(() => void events.push("not started")),
+            onCheckoutUnconfirmed: Effect.sync(() => void events.push("unknown")),
+          },
+        );
+      }).pipe(Effect.provide(layer({ git })));
+      const env = {
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        PATH: (yield* HostProcess.Environment).PATH,
+      };
+      yield* driver.execute({
+        operation: "test.init",
+        cwd: parent,
+        args: ["init", "--bare", source],
+        env,
+      });
+      const missing = yield* Effect.isFailure(
+        clone.pipe(Effect.provideService(HostProcess.Environment, { ...env, PATH: parent })),
+      );
+      assert.isTrue(missing);
+      assert.deepEqual(events, ["not started"]);
+      assert.deepEqual(yield* fs.readDirectory(destinationPath), []);
+
+      // Use Git's real SSH transport with a local upload-pack in place of a network connection.
+      const transport = path.join(parent, "transport");
+      yield* fs.writeFileString(transport, '#!/bin/sh\nexec git-upload-pack "$CLONE_FIXTURE"\n');
+      yield* fs.chmod(transport, 0o700);
+      const installed = clone.pipe(
+        Effect.provideService(HostProcess.Environment, {
+          ...env,
+          GIT_SSH_VARIANT: "ssh",
+          GIT_SSH_COMMAND: '"$CLONE_TRANSPORT"',
+          CLONE_TRANSPORT: transport,
+          CLONE_FIXTURE: source,
+        }),
+      );
+      yield* installed;
+      assert.deepEqual(events, ["not started", "complete"]);
+      assert.isTrue(yield* fs.exists(path.join(destinationPath, ".git", "HEAD")));
+
+      // Swapping the pathname immediately before launch cannot redirect Git.
+      yield* fs.rename(destinationPath, path.join(parent, "first"));
+      rename = true;
+      assert.isTrue(yield* Effect.isFailure(installed));
+      assert.deepEqual(events, ["not started", "complete", "complete"]);
+      assert.isTrue(yield* fs.exists(path.join(moved, ".git", "HEAD")));
+      assert.deepEqual(yield* fs.readDirectory(destinationPath), []);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.merge(
+          ServerConfig.layerTest(process.cwd(), { prefix: "launcher-config-" }),
+          ProcessLauncher.layerServer,
+        ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+      ),
+    ),
+);
+
+it.effect("only reports definite spawn failures when the process launcher rejects a command", () =>
+  Effect.gen(function* () {
+    for (const tag of ["NotFound", "PermissionDenied", "TimedOut", "Unknown"] as const) {
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.fail(
+          PlatformError.systemError({ _tag: tag, module: "ChildProcess", method: "spawn" }),
+        ),
+      );
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      const events: string[] = [];
+      const failed = yield* Effect.isFailure(
+        driver.execute({
+          operation: "test.spawn",
+          cwd: process.cwd(),
+          args: ["clone"],
+          onProcessNotStarted: Effect.sync(() => void events.push("not started")),
+          onProcessExit: () => Effect.sync(() => void events.push("exit")),
+        }),
+      );
+      assert.isTrue(failed);
+      assert.deepEqual(
+        events,
+        tag === "NotFound" || tag === "PermissionDenied" ? ["not started"] : [],
+      );
+    }
+  }).pipe(
+    Effect.provide(
+      ServerConfig.layerTest(process.cwd(), { prefix: "spawn-config-" }).pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect.each(["occupied", "replaced", "indeterminate spawn"] as const)(
+  "does not grant a retry on pre-launch rejection with an unsafe outcome (%s)",
+  (outcome) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const events: string[] = [];
+      const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+        execute: (input) =>
+          Effect.gen(function* () {
+            const cwd = yield* fs.realPath(input.cwd).pipe(Effect.orDie);
+            if (outcome === "replaced" && (yield* HostProcess.Platform) !== "win32") {
+              yield* fs.rename(cwd, path.join(path.dirname(cwd), "previous")).pipe(Effect.orDie);
+              yield* fs.makeDirectory(cwd).pipe(Effect.orDie);
+            } else if (outcome !== "indeterminate spawn") {
+              yield* fs.writeFileString(path.join(cwd, "user-data"), "mine").pipe(Effect.orDie);
+            }
+            if (outcome !== "indeterminate spawn") yield* input.onProcessNotStarted ?? Effect.void;
+            return yield* new GitCommandError({
+              operation: input.operation,
+              command: "git",
+              cwd,
+              detail: "Failed to spawn Git process.",
+            });
+          }),
+      };
+      const failed = yield* Effect.isFailure(
+        cloneInTemporaryDirectory(
+          git,
+          { remoteUrl: CLONE_URLS.url },
+          {
+            onCheckoutNotStarted: Effect.sync(() => void events.push("not started")),
+            onCheckoutUnconfirmed: Effect.sync(() => void events.push("unknown")),
+          },
+        ),
+      );
+      assert.isTrue(failed);
+      assert.deepEqual(events, ["unknown"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.effect("allows a single-letter SSH host alias with an explicit user", () =>
   Effect.gen(function* () {

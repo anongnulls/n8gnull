@@ -47,6 +47,7 @@ import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
+  deleteProject,
   forkSideChat,
   interruptThreadTurn,
   promoteQueuedRun,
@@ -155,6 +156,30 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect("binds a clone removal to its attempt without forcing a project deletion", () =>
+    Effect.gen(function* () {
+      const projects: ProjectMutation[] = [];
+      const supervisor = yield* makeSupervisor({ commands: [], projects });
+      const projectId = ProjectId.make("demo");
+      const expectedCloneAttemptId = "dc6d2190-fa0e-4af6-8091-386be189c50c";
+      yield* deleteProject({
+        commandId: CommandId.make("remove-clone"),
+        projectId,
+        expectedCloneAttemptId,
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      yield* deleteProject({
+        commandId: CommandId.make("remove-settings"),
+        projectId,
+        force: true,
+      }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+      expect(projects).toEqual([
+        { type: "project.delete", commandId: "remove-clone", projectId, expectedCloneAttemptId },
+        { type: "project.delete", commandId: "remove-settings", projectId, force: true },
+      ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];
