@@ -132,6 +132,21 @@ export async function namedDirectoryRevision(canonicalPath: string) {
   return directoryRevision(stat);
 }
 
+/** The caller retains the original directory pin. POSIX pins prevent inode
+ * reuse but not renames, so the final operation must inspect the public name. */
+export async function namedDirectoryMatches(canonicalPath: string, identity: string) {
+  checkCanonical(canonicalPath);
+  if (platform === "win32") {
+    // The original Windows handle locks the entire path against renames.
+    const pin = await openPinnedWindowsDirectory(canonicalPath, false);
+    await pin.close();
+    return pin.identity === identity;
+  }
+  if ((await NodeFSP.realpath(canonicalPath)) !== canonicalPath) return false;
+  const stat = await NodeFSP.lstat(canonicalPath, { bigint: true });
+  return stat.isDirectory() && `${stat.dev}:${stat.ino}` === identity;
+}
+
 /** Retain this pin until the last identity comparison. An open directory
  * prevents inode reuse even when libuv substitutes ctime for birthtime. */
 export async function openPinnedDirectory(canonicalPath: string, create = false) {

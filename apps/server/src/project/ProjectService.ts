@@ -49,7 +49,11 @@ import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
-import { isMissingOrDisallowedDirectory, openPinnedDirectory } from "../workspace/verifiedFiles.ts";
+import {
+  isMissingOrDisallowedDirectory,
+  namedDirectoryMatches,
+  openPinnedDirectory,
+} from "../workspace/verifiedFiles.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
   discoverFolders,
@@ -878,27 +882,23 @@ export const make = Effect.gen(function* () {
         projectId,
         detail: "The checkout or its project folder changed during cloning.",
       });
-    const pin = (directory: string) =>
-      Effect.acquireRelease(
-        Effect.tryPromise({
-          try: () => openPinnedDirectory(directory),
-          catch: (cause) =>
-            new ProjectOperationError({
-              operation: "normalize-workspace",
-              projectId,
-              workspaceRoot: directory,
-              cause,
-            }),
-        }),
-        (handle) => Effect.promise(() => handle.close()),
-      );
-    const verify = (directory: string, identity: string) =>
-      pin(directory).pipe(
-        Effect.flatMap((current) =>
-          current.identity === identity ? Effect.void : Effect.fail(changed()),
-        ),
-        Effect.scoped,
-      );
+    const inspectionError = (directory: string) => (cause: unknown) =>
+      new ProjectOperationError({
+        operation: "normalize-workspace",
+        projectId,
+        workspaceRoot: directory,
+        cause,
+      });
+    const open = (directory: string) =>
+      Effect.tryPromise({
+        try: () => openPinnedDirectory(directory),
+        catch: inspectionError(directory),
+      });
+    const verifyName = (directory: string, identity: string) =>
+      Effect.tryPromise({
+        try: () => namedDirectoryMatches(directory, identity),
+        catch: inspectionError(directory),
+      }).pipe(Effect.flatMap((matches) => (matches ? Effect.void : Effect.fail(changed()))));
 
     // A requested folder can be a symlink in the checkout. Only select a
     // real directory below the repository, excluding Git's own metadata.
@@ -911,7 +911,16 @@ export const make = Effect.gen(function* () {
         : null;
     const selected =
       nested !== null && isWithinRoot(path, nested, checkout)
-        ? yield* pin(nested).pipe(
+        ? yield* Effect.acquireRelease(
+            open(nested),
+            // Hold the pin through commit. A slow close must not delay the
+            // completed result or change an already committed outcome.
+            (handle) =>
+              Effect.promise(() => handle.close()).pipe(
+                Effect.forkDetach({ startImmediately: true }),
+                Effect.asVoid,
+              ),
+          ).pipe(
             Effect.map((handle) => ({ workspaceRoot: nested, identity: handle.identity })),
             Effect.catchIf(
               (error) => isMissingOrDisallowedDirectory(error.cause),
@@ -920,12 +929,17 @@ export const make = Effect.gen(function* () {
           )
         : null;
     const workspaceRoot = selected?.workspaceRoot ?? checkout;
-    // The tracker holds the original checkout pin until finalization ends.
-    // Check both pathnames again inside the write transaction, after waiting
-    // for the project lock and the event publication lane.
+    // The tracker holds the original checkout pin and this scope holds the
+    // selected folder. Finish the temporary checkout traversal and close
+    // before comparing their names, with the selected folder checked last.
     const verifyWorkspaceRoot = Effect.gen(function* () {
-      if (selected) yield* verify(workspaceRoot, selected.identity);
-      yield* verify(checkout, destinationIdentity);
+      yield* Effect.acquireUseRelease(
+        open(checkout),
+        (pin) => (pin.identity === destinationIdentity ? Effect.void : Effect.fail(changed())),
+        (pin) => Effect.promise(() => pin.close()),
+      );
+      yield* verifyName(checkout, destinationIdentity);
+      if (selected) yield* verifyName(workspaceRoot, selected.identity);
     });
     yield* verifyWorkspaceRoot;
     yield* projectEnrichment.refreshRepositoryIdentity(workspaceRoot);

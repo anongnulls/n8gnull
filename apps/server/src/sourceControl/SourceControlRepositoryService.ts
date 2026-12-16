@@ -46,7 +46,11 @@ import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
-import { namedDirectoryRevision, openPinnedDirectory } from "../workspace/verifiedFiles.ts";
+import {
+  namedDirectoryMatches,
+  namedDirectoryRevision,
+  openPinnedDirectory,
+} from "../workspace/verifiedFiles.ts";
 
 type CloneGrant = "full" | ReadonlyArray<string>;
 
@@ -468,7 +472,7 @@ export const make = Effect.gen(function* () {
     destination: string,
     operation: "cloneRepository" | "discardClone",
     expected: string | undefined,
-    waitForClose?: (close: Effect.Effect<void>) => Effect.Effect<void>,
+    waitForClose?: "background" | ((close: Effect.Effect<void>) => Effect.Effect<void>),
   ) {
     // Register ownership of the open before waiting for it. If Cancel wins,
     // a finalizer reaps the late result; only the waiting caller can run Git.
@@ -489,8 +493,11 @@ export const make = Effect.gen(function* () {
             Exit.isSuccess(result) ? Effect.promise(() => result.value.close()) : Effect.void,
           ),
         );
-        if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause))
-          return Effect.forkDetach(close).pipe(Effect.asVoid);
+        if (
+          waitForClose === "background" ||
+          (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause))
+        )
+          return Effect.forkDetach(close, { startImmediately: true }).pipe(Effect.asVoid);
         return waitForClose
           ? Effect.forkDetach(close).pipe(
               Effect.flatMap((owner) => waitForClose(Fiber.join(owner))),
@@ -582,12 +589,25 @@ export const make = Effect.gen(function* () {
     function* (destinationPath: string, destinationIdentity: string) {
       const normalized = yield* normalizeDestinationPath(destinationPath);
       yield* withDestination(normalized, "cloneRepository", destinationIdentity, () => Effect.void);
+      // The original pin remains held. A temporary verification pin may
+      // have taken time to close, during which the public name could move.
+      const matches = yield* Effect.tryPromise({
+        try: () => namedDirectoryMatches(normalized, destinationIdentity),
+        catch: inspectionError("cloneRepository"),
+      });
+      if (!matches)
+        return yield* new CloneDestinationUnconfirmed({
+          operation: "cloneRepository",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail: "The clone destination has been replaced.",
+        });
     },
   );
 
   const prepareClone = Effect.fn("SourceControlRepositoryService.prepareClone")(function* (
     input: SourceControlCloneRepositoryInput,
     expected?: string,
+    release?: "background",
   ) {
     const destinationPath = yield* normalizeDestinationPath(input.destinationPath);
     let repository: SourceControlRepositoryInfo | null = null;
@@ -615,7 +635,7 @@ export const make = Effect.gen(function* () {
 
     // Keep the original inode pinned across Git, postchecks and recovery,
     // even on filesystems where birth time falls back to mutable ctime.
-    const pin = yield* acquireDestination(destinationPath, "cloneRepository", expected);
+    const pin = yield* acquireDestination(destinationPath, "cloneRepository", expected, release);
     const entries = yield* fileSystem.readDirectory(pin.directory, { recursive: false });
     if (entries.length > 0) {
       return yield* new SourceControlRepositoryError({
@@ -691,7 +711,6 @@ export const make = Effect.gen(function* () {
     // Git misreads @ in a pathless URL's query as userinfo and echoes its suffix as the host.
     const normalizedCloneUrl = cloneUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/[^/?#]+)\?/i, "$1/?");
     const provider = input.provider ?? SourceControlProviderKind.make("unknown");
-    const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
     if (!allowedCloneUrl(cloneUrl)) {
       return yield* new SourceControlRepositoryError({
         operation: "cloneRepository",
@@ -800,21 +819,7 @@ export const make = Effect.gen(function* () {
           ),
         )
       : clone;
-    if (timeoutMs === null) return yield* watchedClone;
-    // Interrupting the clone closes the scope that owns git, which kills it.
-    return yield* watchedClone.pipe(
-      Effect.timeoutOrElse({
-        duration: timeoutMs,
-        orElse: () =>
-          Effect.fail(
-            new SourceControlRepositoryError({
-              operation: "cloneRepository",
-              provider,
-              detail: `The clone timed out after ${Duration.format(Duration.millis(timeoutMs))}.`,
-            }),
-          ),
-      }),
-    );
+    return yield* watchedClone;
   });
 
   const cloneRepository = Effect.fn("SourceControlRepositoryService.cloneRepository")(function* (
@@ -823,7 +828,9 @@ export const make = Effect.gen(function* () {
   ) {
     // A project may have acquired files since registration. A failed
     // preparation gives us no claim on the contents of that destination.
-    const prepared = yield* prepareClone(input, options?.destinationIdentity).pipe(
+    // Keep this pin through the final public name check. Its release must
+    // neither postpone that decision nor hold up an interrupted request.
+    const prepared = yield* prepareClone(input, options?.destinationIdentity, "background").pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) ? (options?.onCheckoutUnconfirmed ?? Effect.void) : Effect.void,
       ),
@@ -1074,12 +1081,27 @@ export const make = Effect.gen(function* () {
       );
     }),
     cloneRepository: Effect.fnUntraced(function* (input, options) {
-      return yield* cloneRepository(input, options).pipe(
+      // Share a single deadline across preparation, both transports, and
+      // verification. Interrupt the scoped work itself so Git still stops.
+      const timeoutMs = options?.timeoutMs === undefined ? CLONE_TIMEOUT_MS : options.timeoutMs;
+      const provider = input.provider ?? SourceControlProviderKind.make("unknown");
+      const request = cloneRepository(input, options).pipe(
         Effect.scoped,
-        mapRepositoryError(
-          "cloneRepository",
-          input.provider ?? SourceControlProviderKind.make("unknown"),
-        ),
+        mapRepositoryError("cloneRepository", provider),
+      );
+      if (timeoutMs === null) return yield* request;
+      return yield* request.pipe(
+        Effect.timeoutOrElse({
+          duration: timeoutMs,
+          orElse: () =>
+            Effect.fail(
+              new SourceControlRepositoryError({
+                operation: "cloneRepository",
+                provider,
+                detail: `The clone timed out after ${Duration.format(Duration.millis(timeoutMs))}.`,
+              }),
+            ),
+        }),
       );
     }),
     verifyCloneDestination,

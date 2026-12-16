@@ -697,6 +697,190 @@ it.effect.each(["empty", "arrival", "timeout", "cancel"] as const)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each([
+  "preparation open",
+  "preparation close",
+  "verification open",
+  "verification close",
+  "registration close",
+])("the clone deadline covers %s without abandoning a pin", (phase) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const destinationPath = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "clone-deadline-" }),
+    );
+    const tracked = phase === "registration close";
+    const verifying = phase.startsWith("verification");
+    const target = verifying ? 3 : 1;
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const closed = Promise.withResolvers<void>();
+    const open = verifiedFiles.openPinnedDirectory;
+    let opens = 0;
+    let releases = 0;
+    let launches = 0;
+    const spy = vi
+      .spyOn(verifiedFiles, "openPinnedDirectory")
+      .mockImplementation(async (...args) => {
+        if (args[0] !== destinationPath || ++opens !== target) return open(...args);
+        if (phase.endsWith("open")) {
+          entered.resolve();
+          await gate.promise;
+        }
+        const pin = await open(...args);
+        return {
+          ...pin,
+          close: async () => {
+            if (phase.endsWith("close")) {
+              if (verifying) entered.resolve();
+              await gate.promise;
+            }
+            await pin.close();
+            releases++;
+            closed.resolve();
+          },
+        };
+      });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        gate.resolve();
+        spy.mockRestore();
+      }),
+    );
+    const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+      execute: (input) =>
+        Effect.gen(function* () {
+          launches++;
+          if (!verifying) {
+            entered.resolve();
+            return yield* Effect.never;
+          }
+          yield* input.onProcessExit?.(0) ?? Effect.void;
+          return processOutput();
+        }),
+    };
+    yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const request = { destinationPath, remoteUrl: CLONE_URLS.url };
+      if (tracked) {
+        const tracker = yield* ProjectCloneTracker.make;
+        const projectId = ProjectId.make("registration-cancel");
+        yield* tracker.start(
+          {
+            ...request,
+            projectId,
+            title: "clone",
+            createdAt: "2026-01-01T00:00:00.000Z",
+          },
+          { createProject: () => Effect.void, onCloned: () => Effect.void },
+        );
+        yield* Effect.promise(() => entered.promise);
+        const cancellation = yield* tracker.cancel(projectId).pipe(Effect.forkChild);
+        const settled = yield* Fiber.await(cancellation).pipe(
+          Effect.timeoutOption("1 second"),
+          TestClock.withLive,
+        );
+        const snapshot = yield* tracker.get(projectId);
+        gate.resolve();
+        assert.isTrue(yield* Fiber.join(cancellation));
+        assert.equal(settled._tag, "Some");
+        assert.equal(snapshot?.phase, "cancelled");
+        assert.equal(snapshot?.retryBlocked, "checkout-unknown");
+        assert.isTrue(yield* Effect.isFailure(tracker.retry(projectId)));
+      } else {
+        const events: string[] = [];
+        const attempt = yield* service
+          .cloneRepository(request, {
+            timeoutMs: 1000,
+            onCheckoutComplete: Effect.sync(() => void events.push("complete")),
+            onCheckoutUnconfirmed: Effect.sync(() => void events.push("unknown")),
+          })
+          .pipe(Effect.forkChild);
+        yield* Effect.promise(() => entered.promise);
+        yield* TestClock.adjust("1 second");
+        const settled = yield* Fiber.await(attempt).pipe(
+          Effect.timeoutOption("1 second"),
+          TestClock.withLive,
+        );
+        gate.resolve();
+        assert.equal(settled._tag, "Some");
+        const error = yield* Effect.flip(Fiber.join(attempt));
+        assert.include(error.detail, "timed out");
+        assert.deepEqual(events, [verifying ? "complete" : "unknown"]);
+      }
+      yield* Effect.promise(() => closed.promise);
+      assert.equal(releases, 1);
+      assert.equal(launches, phase === "preparation open" ? 0 : 1);
+    }).pipe(Effect.provide(layer({ git })));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "rechecks the named checkout after closing the verification pin",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "named-clone-" }),
+      );
+      const destinationPath = path.join(parent, "checkout");
+      const moved = path.join(parent, "moved");
+      const open = verifiedFiles.openPinnedDirectory;
+      let verifying = false;
+      const spy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          const pin = await open(...args);
+          if (!verifying || args[0] !== destinationPath) return pin;
+          return {
+            ...pin,
+            close: async () => {
+              await NodeFSP.rename(destinationPath, moved);
+              await NodeFSP.mkdir(destinationPath);
+              await pin.close();
+            },
+          };
+        });
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+      const events: string[] = [];
+      const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+        execute: (input) =>
+          Effect.gen(function* () {
+            yield* fs
+              .writeFileString(path.join(destinationPath, "notes"), "mine")
+              .pipe(Effect.orDie);
+            yield* input.onProcessExit?.(0) ?? Effect.void;
+            verifying = true;
+            return processOutput();
+          }),
+      };
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+        Effect.provide(layer({ git })),
+      );
+      const error = yield* Effect.flip(
+        service
+          .cloneRepository(
+            { destinationPath, remoteUrl: CLONE_URLS.url },
+            {
+              onCheckoutComplete: Effect.sync(() => void events.push("complete")),
+              onCheckoutUnconfirmed: Effect.sync(() => void events.push("unknown")),
+            },
+          )
+          .pipe(
+            Effect.provideService(
+              SourceControlRepositoryService.CloneFilesystemAccess,
+              Effect.succeed("full"),
+            ),
+          ),
+      );
+      assert.include(error.detail, "replaced");
+      assert.deepEqual(events, ["complete"]);
+      assert.equal(yield* fs.readFileString(path.join(moved, "notes")), "mine");
+      assert.deepEqual(yield* fs.readDirectory(destinationPath), []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each(
   [
     "execution-open",

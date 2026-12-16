@@ -180,6 +180,12 @@ export const make = Effect.gen(function* () {
     return fiber ? Fiber.interrupt(fiber).pipe(Effect.ignore) : Effect.void;
   };
 
+  // Once a claim is relinquished its pin can no longer authorize cleanup.
+  // Begin release immediately, but never hold the action lock or delay the
+  // terminal snapshot on a filesystem close. The new owner only finalizes.
+  const releaseClaim = (scope: Scope.Closeable, exit: Exit.Exit<unknown, unknown> = Exit.void) =>
+    Scope.close(scope, exit).pipe(Effect.forkDetach({ startImmediately: true }), Effect.asVoid);
+
   const remove = (projectId: ProjectId, destinationScope: Scope.Closeable) =>
     Ref.update(clones, (current) => {
       // Expiry and the removal decision are one synchronous step. Even if a
@@ -189,7 +195,7 @@ export const make = Effect.gen(function* () {
       const next = new Map(current);
       next.delete(projectId);
       return next;
-    }).pipe(Effect.andThen(Scope.close(destinationScope, Exit.void)), Effect.andThen(publish));
+    }).pipe(Effect.andThen(releaseClaim(destinationScope)), Effect.andThen(publish));
 
   const scheduleRemoval = Effect.fn("ProjectCloneTracker.scheduleRemoval")(function* (
     projectId: ProjectId,
@@ -248,7 +254,7 @@ export const make = Effect.gen(function* () {
   ) {
     const current = (yield* Ref.get(clones)).get(projectId);
     if (!current) return;
-    if (outcome !== "partial") yield* Scope.close(current.destinationScope, Exit.void);
+    if (outcome !== "partial") yield* releaseClaim(current.destinationScope);
     const retryBlocked =
       outcome === "unknown"
         ? "checkout-unknown"
@@ -491,7 +497,7 @@ export const make = Effect.gen(function* () {
       );
     for (const stale of claim) {
       yield* clearRetention(stale.destinationScope);
-      yield* Scope.close(stale.destinationScope, Exit.void);
+      yield* releaseClaim(stale.destinationScope);
     }
     yield* publish;
     yield* launch(projectId);
@@ -518,7 +524,7 @@ export const make = Effect.gen(function* () {
           restore,
           Effect.flatMap((prepared) => claim(prepared, destinationScope)),
           Effect.onExit((exit) =>
-            Exit.isFailure(exit) ? Scope.close(destinationScope, exit) : Effect.void,
+            Exit.isFailure(exit) ? releaseClaim(destinationScope, exit) : Effect.void,
           ),
         );
       }),
@@ -547,7 +553,7 @@ export const make = Effect.gen(function* () {
               error: recovery["cleanup-unknown"],
             }
           : entry.snapshot,
-    })).pipe(Effect.andThen(Scope.close(tracked.destinationScope, Exit.void)));
+    })).pipe(Effect.andThen(releaseClaim(tracked.destinationScope)));
 
   // A file that arrived during failed cleanup can coexist with .git. Even
   // if the directory itself still matches, the next action must leave it alone.

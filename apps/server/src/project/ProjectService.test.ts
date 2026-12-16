@@ -1100,6 +1100,79 @@ it.effect("refuses a replayed receipt for a different project update during fina
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+const holdPinClose = Effect.fnUntraced(function* (directory: string, skip: number) {
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const open = verifiedFiles.openPinnedDirectory;
+  const spy = vi.spyOn(verifiedFiles, "openPinnedDirectory").mockImplementation(async (...args) => {
+    const pin = await open(...args);
+    if (args[0] !== directory || skip-- !== 0) return pin;
+    return {
+      ...pin,
+      close: async () => {
+        entered.resolve();
+        await gate.promise;
+        await pin.close();
+        closed.resolve();
+      },
+    };
+  });
+  yield* Effect.addFinalizer(() =>
+    Effect.sync(() => {
+      gate.resolve();
+      spy.mockRestore();
+    }),
+  );
+  return {
+    entered: Effect.promise(() => entered.promise),
+    release: gate.resolve,
+    closed: Effect.promise(() => closed.promise),
+  };
+});
+
+it.effect("rolls back when the selected folder moves during the final checkout check", () =>
+  Effect.gen(function* () {
+    if (yield* HostProcess.isWindows) return;
+    const service = yield* ProjectService.make;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { app, clone, finish } = yield* registeredClone(service);
+    const moved = path.join(clone.workspaceRoot, "moved");
+    // Skip the preflight check and pause the checkout check inside the transaction.
+    const check = yield* holdPinClose(clone.workspaceRoot, 1);
+    const running = yield* finish.pipe(Effect.forkChild);
+    yield* check.entered;
+    yield* fs.rename(app, moved);
+    yield* fs.makeDirectory(app);
+    check.release();
+    assert.isTrue(yield* Effect.isFailure(Fiber.join(running)));
+    assert.equal(
+      Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+      clone.workspaceRoot,
+    );
+    yield* fs.remove(app);
+    yield* fs.rename(moved, app);
+    assert.equal(yield* finish, app);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("publishes the accepted root without waiting on a stalled subdirectory pin release", () =>
+  Effect.gen(function* () {
+    const service = yield* ProjectService.make;
+    const { app, finish } = yield* registeredClone(service);
+    const pin = yield* holdPinClose(app, 0);
+    const running = yield* finish.pipe(Effect.forkChild);
+    yield* pin.entered;
+    yield* Effect.yieldNow;
+    const settled = running.pollUnsafe();
+    pin.release();
+    yield* pin.closed;
+    assert.equal(yield* Fiber.join(running), app);
+    assert.isDefined(settled);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect.each(["checkout", "subdirectory"])(
   "rolls back the project update and receipt when the %s changes at commit",
   (replacement) =>
