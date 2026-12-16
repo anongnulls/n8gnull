@@ -7,6 +7,8 @@ import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 
+import { namedCloneChainMatches } from "../workspace/verifiedFiles.ts";
+
 type Target = {
   path: string;
   canonical?: string;
@@ -17,6 +19,7 @@ type Target = {
 type Reservation = Target & {
   kind: "cleanup" | "direct" | "project" | "tracked";
   owner?: object;
+  boundParents?: readonly string[];
   pendingOwner?: object;
   release?: () => void;
   inactive?: boolean;
@@ -206,20 +209,32 @@ function allowedClone(entry: Reservation, candidate: Target = entry) {
 // publish the leaf and its chain together, without an intervening await.
 function cloneTraversal(entry: Reservation) {
   const ancestors = new Set<string>();
+  const parents: string[] = [];
   return {
+    parents,
     onParent(identity: string) {
+      if (entry.boundParents && entry.boundParents[parents.length] !== identity)
+        throw new Error("Clone destination moved.");
+      parents.push(identity);
       ancestors.add(identity);
       if (!allowedClone(entry, { ...entry, ancestors }))
         throw new Error("Clone destination is in use.");
     },
-    bind(identity: string) {
+    bind: Effect.fnUntraced(function* (identity: string) {
+      if (entry.boundParents && entry.boundParents.length !== parents.length) return false;
+      const matches = yield* Effect.tryPromise({
+        try: (signal) => namedCloneChainMatches(entry.path, identity, parents, signal),
+        catch: () => false as const,
+      }).pipe(Effect.orElseSucceed(() => false));
       if (
+        !matches ||
         !reservations.has(entry) ||
         entry.inactive ||
         !allowedClone(entry, { ...entry, identity, ancestors })
       )
         return false;
       entry.identity = identity;
+      entry.boundParents = parents;
       entry.ancestors = ancestors;
       if (entry.owner) return true;
       // The old attempt must never reclaim a successor's files, even if
@@ -227,7 +242,7 @@ function cloneTraversal(entry: Reservation) {
       for (const other of reservations)
         if (other.inactive && overlaps(entry, other)) other.replaced = true;
       return true;
-    },
+    }),
   };
 }
 

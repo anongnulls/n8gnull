@@ -553,6 +553,8 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
     cwd: Schema.optional(TrimmedNonEmptyString),
     relativePath: Schema.optional(Schema.NonEmptyString),
     failure: Schema.optional(ProjectFileFailure),
+    /** Older clients keep the generic operation_failed fallback. */
+    hardLinked: Schema.optionalKey(Schema.Literal(true)),
     resolvedPath: Schema.optional(Schema.NonEmptyString),
     resolvedWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
     operation: Schema.optional(ProjectFileOperation),
@@ -562,7 +564,7 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
   },
 ) {
   // @effect-diagnostics-next-line overriddenSchemaConstructor:off
-  constructor(props: ProjectFileFailureContext) {
+  constructor(props: ProjectFileFailureContext & { readonly hardLinked?: true }) {
     super({
       ...props,
       message:

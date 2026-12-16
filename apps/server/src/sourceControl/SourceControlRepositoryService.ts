@@ -714,7 +714,7 @@ export const make = Effect.gen(function* () {
     }
 
     yield* checkAvailable(destinationPath, pin.identity);
-    if (reservation && !reservation.bind(pin.identity)) return yield* conflict();
+    if (reservation && !(yield* reservation.bind(pin.identity))) return yield* conflict();
     return {
       destinationPath,
       destinationIdentity: pin.identity,
@@ -809,7 +809,7 @@ export const make = Effect.gen(function* () {
       destinationIdentity,
       Effect.fnUntraced(function* (cwd: string, cwdIdentity: string) {
         yield* checkAvailable(destinationPath, destinationIdentity);
-        if (!traversal?.bind(destinationIdentity))
+        if (!traversal || !(yield* traversal.bind(destinationIdentity)))
           return yield* new CloneDestinationUnconfirmed({
             operation: "cloneRepository",
             provider,
@@ -819,7 +819,7 @@ export const make = Effect.gen(function* () {
           .execute({
             operation: "SourceControlRepositoryService.cloneRepository",
             cwd,
-            ...(checkedCwd ? { cwdIdentity } : {}),
+            ...(checkedCwd ? { cwdIdentity, cwdParents: traversal.parents } : {}),
             args: ["clone", "--progress", "--", normalizedCloneUrl, "."],
             // The deadline is applied below so a timeout is reported as one, not as git's last line.
             timeoutMs: null,

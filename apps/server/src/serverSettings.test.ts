@@ -1582,6 +1582,93 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     ),
   );
 
+  it.effect("expires project default rollback when its command scope closes", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("settled");
+      const stale = yield* service
+        .saveProjectDefaults(projectId, { defaultAutoPull: true })
+        .pipe(Effect.scoped);
+      yield* stale;
+      assert.isTrue(
+        (yield* service.getSettings).projectSettingsOverrides[projectId]?.defaultAutoPull,
+      );
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect.each(["same-value", "away and back", "sparse", "legacy", "MCP", "failed"] as const)(
+    "tracks project default rollback per field for %s writes",
+    (scenario) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const projectId = ProjectId.make("write-ownership");
+        const initial = { defaultAutoPull: false, defaultThreadEnvMode: "local" as const };
+        yield* service.updateSettings({ projectSettingsOverrides: { [projectId]: initial } });
+        const undo = yield* service.saveProjectDefaults(projectId, {
+          defaultAutoPull: true,
+          ...(scenario === "same-value" ? {} : { defaultThreadEnvMode: "worktree" as const }),
+        });
+        switch (scenario) {
+          case "same-value":
+            yield* service.updateSettings({
+              projectSettingsOverrides: { [projectId]: { ...initial, defaultAutoPull: true } },
+            });
+            break;
+          case "away and back":
+            for (const defaultAutoPull of [false, true]) {
+              yield* service.updateSettings({
+                projectSettingsOverrides: {
+                  [projectId]: {
+                    defaultAutoPull,
+                    defaultThreadEnvMode: "worktree",
+                  },
+                },
+              });
+            }
+            break;
+          case "sparse":
+            yield* service
+              .saveProjectDefaults(projectId, { defaultAutoPull: true })
+              .pipe(Effect.asVoid);
+            break;
+          case "legacy":
+            yield* service.updateSettings({ projectAutoPullOverrides: { [projectId]: true } });
+            break;
+          case "MCP":
+            yield* service.updateProjectMcpServer(projectId, "docs", { enabled: false });
+            break;
+          case "failed":
+            assert.isTrue(
+              yield* Effect.isFailure(
+                service.updateSettings({
+                  projectSettingsOverrides: {
+                    [projectId]: {
+                      defaultAutoPull: true,
+                      defaultThreadEnvMode: "worktree",
+                      enableAgentDeviceAccess: true,
+                    },
+                  },
+                }),
+              ),
+            );
+            break;
+        }
+        yield* undo;
+        const entry = (yield* service.getSettings).projectSettingsOverrides[projectId];
+        assert.equal(entry?.defaultAutoPull, scenario !== "MCP" && scenario !== "failed");
+        assert.equal(entry?.defaultThreadEnvMode, "local");
+        if (scenario === "MCP") assert.isFalse(entry?.mcpServers?.docs?.enabled);
+      }).pipe(
+        Effect.provide(
+          layerServerSettings({
+            schemaVersion: 1,
+            organization: "Example Corp",
+            settings: { enableAgentDeviceAccess: { value: false, locked: true } },
+          }),
+        ),
+      ),
+  );
+
   it.effect("restores only defaults still owned by a failed project write", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

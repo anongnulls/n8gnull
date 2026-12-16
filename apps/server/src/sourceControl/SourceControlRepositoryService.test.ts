@@ -451,10 +451,13 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       const destinationPath = path.join(parent, "checkout");
       const source = path.join(parent, "source.git");
       const moved = path.join(parent, "moved");
+      const nested = path.join(parent, "other", "checkout");
+      let beforeProbe = false;
       let rename = false;
       const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
         execute: (input) =>
           Effect.gen(function* () {
+            if (beforeProbe) yield* fs.rename(destinationPath, nested).pipe(Effect.orDie);
             if (rename) {
               yield* fs.rename(destinationPath, moved).pipe(Effect.orDie);
               yield* fs.makeDirectory(destinationPath).pipe(Effect.orDie);
@@ -508,6 +511,42 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       }
       assert.deepEqual(events.splice(1), ["unknown", "unknown"]);
       assert.deepEqual(yield* fs.readDirectory(destinationPath), []);
+
+      // A pinned cwd follows a move. Refuse both an early move before
+      // the hook probe and a later one while that probe is finishing.
+      yield* fs.makeDirectory(path.join(parent, "other"));
+      yield* fs.writeFileString(
+        shim,
+        `#!/bin/sh
+if [ "$1" = config ]; then
+  : > "$FIXTURE/probed"
+  /bin/mv "$FIXTURE/checkout" "$FIXTURE/other/checkout" || exit 98
+  exit 1
+fi
+: > "$FIXTURE/started"
+exit 0
+`,
+      );
+      yield* fs.chmod(shim, 0o700);
+      for (const early of [true, false]) {
+        beforeProbe = early;
+        assert.isTrue(
+          yield* Effect.isFailure(
+            clone.pipe(
+              Effect.provideService(HostProcess.Environment, {
+                ...env,
+                PATH: parent,
+                FIXTURE: parent,
+              }),
+            ),
+          ),
+        );
+        assert.equal(yield* fs.exists(path.join(parent, "probed")), !early);
+        assert.isFalse(yield* fs.exists(path.join(parent, "started")));
+        assert.deepEqual(events.splice(1), ["unknown"]);
+        yield* fs.rename(nested, destinationPath);
+      }
+      yield* fs.remove(shim);
 
       // Use Git's real SSH transport with a local upload-pack in place of a network connection.
       const transport = path.join(parent, "transport");
@@ -3210,9 +3249,93 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       // Neither reservation observed the common ancestor during its initial lookup.
       yield* fs.makeDirectory(childPath, { recursive: true });
       const checkout = yield* pin(childPath, child!.onParent);
-      assert.isTrue(child!.bind(checkout.identity));
+      assert.isTrue(yield* child!.bind(checkout.identity));
       yield* fs.rename(initial, moved);
       const container = yield* pin(moved, parent!.onParent);
-      assert.isFalse(parent!.bind(container.identity));
+      assert.isFalse(yield* parent!.bind(container.identity));
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "revalidates every clone parent after pin acquisition at preparation, launch and fallback",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      for (const stage of ["preparation", "launch", "fallback", "between opens"]) {
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const active = path.join(root, "active");
+        const outside = path.join(root, "outside");
+        const child = path.join(outside, "middle", "checkout");
+        const disjoint = path.join(root, "disjoint");
+        yield* fs.makeDirectory(child, { recursive: true });
+        const ready = Deferred.makeUnsafe<void>();
+        const gate = Deferred.makeUnsafe<void>();
+        const urls: string[] = [];
+        const login = rejectingSsh(urls, false);
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+          Effect.provide(
+            layer({
+              git: {
+                execute: (request) =>
+                  Effect.gen(function* () {
+                    if (request.args.at(-2) === "https://example.test/active") {
+                      yield* Deferred.succeed(ready, undefined);
+                      yield* Deferred.await(gate);
+                      return processOutput();
+                    }
+                    return yield* login.execute(request);
+                  }),
+              },
+            }),
+          ),
+        );
+        const clone = (destinationPath: string, remoteUrl = CLONE_URLS.url) =>
+          service.cloneRepository({ destinationPath, remoteUrl });
+        const first = yield* clone(active, "https://example.test/active").pipe(Effect.forkChild);
+        yield* Deferred.await(ready);
+        const open = verifiedFiles.openPinnedDirectory;
+        const expected = stage === "preparation" ? 1 : stage === "fallback" ? 3 : 2;
+        let opens = 0;
+        let moved = false;
+        const spy = vi
+          .spyOn(verifiedFiles, "openPinnedDirectory")
+          .mockImplementation(async (...args) => {
+            if (args[0] !== child || ++opens !== expected) return open(...args);
+            // Keep the leaf AND immediate parent, but replace a higher ancestor.
+            const pin = stage === "between opens" ? null : await open(...args);
+            const replacement = stage === "between opens" ? path.join(root, "new") : active;
+            if (!pin) await NodeFSP.mkdir(replacement);
+            await NodeFSP.rename(path.join(outside, "middle"), path.join(replacement, "middle"));
+            await NodeFSP.rename(outside, path.join(root, "old"));
+            await NodeFSP.rename(replacement, outside);
+            moved = true;
+            return pin ?? open(...args);
+          });
+        try {
+          const rejected = yield* Effect.isFailure(
+            clone(child, stage === "fallback" ? CLONE_URLS.sshUrl : CLONE_URLS.url),
+          );
+          assert.isTrue(moved);
+          assert.equal(opens, expected, stage);
+          assert.isTrue(rejected, stage);
+          yield* clone(disjoint);
+          assert.deepEqual(
+            urls,
+            stage === "fallback" ? [CLONE_URLS.sshUrl, CLONE_URLS.url] : [CLONE_URLS.url],
+          );
+        } finally {
+          spy.mockRestore();
+          if (moved && stage !== "between opens") yield* fs.rename(outside, active);
+          yield* Deferred.succeed(gate, undefined);
+        }
+        yield* Fiber.join(first);
+      }
+    }).pipe(
+      Effect.provideService(
+        SourceControlRepositoryService.CloneFilesystemAccess,
+        Effect.succeed("full"),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
 );

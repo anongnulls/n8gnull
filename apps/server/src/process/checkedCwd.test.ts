@@ -16,25 +16,38 @@ it.effect("checks the child cwd against the pinned directory before running a co
     const path = yield* Path.Path;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "checked-cwd-" }));
-    const cwd = path.join(root, "checkout");
-    yield* fs.makeDirectory(cwd);
+    const outer = path.join(root, "outer");
+    const inner = path.join(outer, "inner");
+    const cwd = path.join(inner, "checkout");
+    yield* fs.makeDirectory(cwd, { recursive: true });
+    const parents: string[] = [];
     const handle = yield* Effect.acquireRelease(
-      Effect.promise(() => openVerifiedDirectory(cwd)),
+      Effect.promise(() =>
+        openVerifiedDirectory(cwd, false, undefined, (identity) => parents.push(identity)),
+      ),
       (handle) => Effect.promise(() => handle.close()),
     );
     const { dev, ino } = yield* Effect.promise(() => handle.stat({ bigint: true }));
-    const checked = checkedCwdCommand(platform, `${dev}:${ino}`, "/bin/pwd", []);
-    const run = spawner.exitCode(
-      ChildProcess.make(checked.command, checked.args, {
-        cwd,
-        stdin: "ignore",
-        stdout: "ignore",
-        stderr: "ignore",
-      }),
-    );
-    assert.equal(Number(yield* run), 0);
+    const run = (chain?: readonly string[]) => {
+      const checked = checkedCwdCommand(platform, `${dev}:${ino}`, "/bin/pwd", [], chain);
+      return spawner.exitCode(
+        ChildProcess.make(checked.command, checked.args, {
+          cwd,
+          stdin: "ignore",
+          stdout: "ignore",
+          stderr: "ignore",
+        }),
+      );
+    };
+    assert.equal(Number(yield* run(parents)), 0);
+    const previous = path.join(root, "previous");
+    yield* fs.rename(outer, previous);
+    yield* fs.makeDirectory(outer);
+    yield* fs.rename(path.join(previous, "inner"), inner);
+    assert.equal(Number(yield* run()), 0);
+    assert.equal(Number(yield* run(parents)), 125);
     yield* fs.rename(cwd, path.join(root, "original"));
     yield* fs.makeDirectory(cwd);
-    assert.equal(Number(yield* run), 125);
+    assert.equal(Number(yield* run()), 125);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

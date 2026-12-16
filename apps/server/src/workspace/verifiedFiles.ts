@@ -146,6 +146,31 @@ export async function namedDirectoryMatches(canonicalPath: string, identity: str
   return stat.isDirectory() && `${stat.dev}:${stat.ino}` === identity;
 }
 
+// A leaf can keep its identity and public name while a higher directory
+// moves. Walk back to the root, comparing every component of the original
+// no-follow traversal before the caller publishes its reservation.
+export async function namedCloneChainMatches(
+  canonicalPath: string,
+  identity: string,
+  parents: readonly string[],
+  signal: AbortSignal,
+) {
+  checkCanonical(canonicalPath);
+  // Windows holds the entire chain against moves through the last check.
+  if (platform === "win32") return true;
+  let current = canonicalPath;
+  for (let i = parents.length; i >= 0; i--) {
+    signal.throwIfAborted();
+    const stat = await NodeFSP.lstat(current, { bigint: true });
+    const expected = i === parents.length ? identity : parents[i];
+    if (!stat.isDirectory() || `${stat.dev}:${stat.ino}` !== expected) return false;
+    const parent = NodePath.dirname(current);
+    if (parent === current) return i === 0;
+    current = parent;
+  }
+  return false;
+}
+
 // Darwin cannot traverse /dev/fd/N. Resolve the entire relative path
 // without following aliases, starting from the original directory handle.
 function matchesDarwinChild(parent: NodeFSP.FileHandle, relative: string, identity: string) {
@@ -307,6 +332,8 @@ export async function openVerifiedFile(canonicalPath: string): Promise<NodeFSP.F
     );
     try {
       const stat = await verifyName(canonicalPath, handle, before);
+      if (stat.isFile() && stat.nlink > 1n)
+        throw new WorkspaceHardLinkedFileError({ operation: "open" });
       if (stat.isFile() && stat.nlink !== 1n) throw new Error("Ambiguous file identity");
       return handle;
     } catch (error) {
@@ -385,16 +412,18 @@ async function verifiedContents(name: string, saved: NodeFS.BigIntStats, content
 
 export class WorkspaceHardLinkedFileError extends Schema.TaggedError<WorkspaceHardLinkedFileError>()(
   "WorkspaceHardLinkedFileError",
-  {},
+  { operation: Schema.Literals(["open", "write-file"]) },
 ) {
   override get message() {
+    if (this.operation === "open")
+      return "Cannot open a hard-linked file. Open a separate copy with a single link.";
     return "Cannot save a hard-linked file. Save a separate copy or remove the extra links first.";
   }
 }
 
 function requireWriteTarget(stat: NodeFS.BigIntStats) {
   if (!stat.isFile() || stat.nlink === 0n) throw new Error("Cannot replace this file");
-  if (stat.nlink !== 1n) throw new WorkspaceHardLinkedFileError();
+  if (stat.nlink !== 1n) throw new WorkspaceHardLinkedFileError({ operation: "write-file" });
 }
 
 function saveDiagnostic(stage: string, cause: unknown) {

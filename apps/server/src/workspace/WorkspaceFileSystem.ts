@@ -428,18 +428,22 @@ export const make = Effect.gen(function* () {
       Effect.tryPromise({
         try: () => openVerifiedFile(realTargetPath),
         catch: (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: realTargetPath,
-            operation: "open",
-            cause,
-          }),
+          isHardLinkedFile(cause)
+            ? cause
+            : new WorkspaceFileSystemOperationError({
+                workspaceRoot: input.cwd,
+                relativePath: input.relativePath,
+                resolvedPath: realTargetPath,
+                operationPath: realTargetPath,
+                operation: "open",
+                cause,
+              }),
       }).pipe(
         Effect.catchIf(
           (error) =>
-            input.allowMissing === true && (error.cause as NodeJS.ErrnoException).code === "ENOENT",
+            input.allowMissing === true &&
+            error._tag === "WorkspaceFileSystemOperationError" &&
+            (error.cause as NodeJS.ErrnoException).code === "ENOENT",
           () => Effect.succeed(null),
         ),
       ),
@@ -472,6 +476,7 @@ export const make = Effect.gen(function* () {
             });
           }
 
+          if (stat.nlink > 1) return yield* new WorkspaceHardLinkedFileError({ operation: "open" });
           const bytesToRead = Math.min(stat.size, PROJECT_READ_FILE_MAX_BYTES);
           const buffer = Buffer.alloc(bytesToRead);
           let offset = 0;

@@ -1995,7 +1995,7 @@ function FilePreviewPanelContent({
                     </T>
                   </p>
                 ) : null}
-                {!isHostFile ? (
+                {!isHostFile && !file.readError?.hardLinked ? (
                   <p className="text-muted-foreground">
                     <T>
                       Workspace folder:{" "}

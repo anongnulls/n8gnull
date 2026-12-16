@@ -190,7 +190,13 @@ test -s "$db" && node apps/server/dist/bin.mjs __service-preflight \
   --database-path "$db" --launcher-protocol 4
 ```
 
-Check for `"status":"ready"` in the JSON. A blocked result can also exit successfully, and a missing database is treated as a fresh install. Stop if the expected database is absent or preflight is blocked. Once ready, use the matching CLI to repair the managed service with `n8gnull service install` if needed. Start the server and verify your projects, history and attachments before resuming normal use.
+Check for `"status":"ready"` in the JSON. A blocked result can also exit successfully, and a missing database is treated as a fresh install. Stop if the expected database is absent or preflight is blocked. If preflight reports ready and the managed service needs repair, keep the same shell and checkout. Pass the verified profile explicitly to the same candidate CLI, including when that profile differs from the default.
+
+```sh
+node apps/server/dist/bin.mjs service install --base-dir "$profile"
+```
+
+Check that the server starts with the expected profile. Verify your projects, history and attachments before resuming normal use.
 
 ## 6. Uninstalling cleanly
 
@@ -218,9 +224,11 @@ If Git finished but project registration failed, verify the original checkout on
 2. If a failed project registration still owns the folder, preserve any threads and drafts you need first. Removing a project can delete its threads, including archived threads, and clear drafts. Use **Remove project** on the failed clone only after confirming the path and that the checkout completed. A completed checkout stays on disk. Removal can delete files in an unfinished clone.
 3. Once the folder is free, use **Add project** to select the existing folder or the intended nested folder. Avoid cloning again into the populated folder.
 
-### Workspace saves
+### Opening and saving workspace files
 
-The editor requires a regular file with exactly one filesystem link. It refuses to save a hard-linked file even if all its names are inside the workspace. A write through one name would change every linked name, including any outside the workspace. Save your changes to a separate file with its own contents. To keep the names linked, edit with a tool that supports that workflow after checking every affected path.
+The editor cannot open a hard-linked file, even for read-only inspection. It also refuses to save one. Multiple names can refer to the same data, and the server cannot verify that every name is inside an authorized workspace. The restriction applies even when all links are in one workspace.
+
+If you have permission to read the file, make an independent copy in your workspace and open that copy. Creating another hard link leaves the restriction in place. If you already have unsaved edits, copy your draft before closing the editor.
 
 If a write succeeds but the editor cannot verify the saved file, for example because the file is write-only, the editor warns you and keeps the draft. Check the destination and its contents before saving again.
 

@@ -1179,6 +1179,7 @@ function projectFileFailureContext(
     | KnownWorkspaces.UnknownWorkspaceError,
 ): {
   readonly failure: ProjectFileFailure;
+  readonly hardLinked?: true;
   readonly message?: string;
   readonly resolvedPath?: string;
   readonly resolvedWorkspaceRoot?: string;
@@ -1190,7 +1191,12 @@ function projectFileFailureContext(
     case "UnknownWorkspaceError":
       return { failure: "workspace_path_outside_root" };
     case "WorkspaceHardLinkedFileError":
-      return { failure: "operation_failed", operation: "write-file", message: error.message };
+      return {
+        failure: "operation_failed",
+        operation: error.operation,
+        message: error.message,
+        ...(error.operation === "open" ? { hardLinked: true as const } : {}),
+      };
     case "WorkspaceFileSystemOperationError":
       return {
         failure: "operation_failed",

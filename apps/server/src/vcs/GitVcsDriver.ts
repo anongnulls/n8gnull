@@ -57,6 +57,8 @@ import * as VcsProcess from "./VcsProcess.ts";
 export interface ExecuteGitInput {
   /** Device and inode of a directory held open for this command. */
   readonly cwdIdentity?: string;
+  /** Root through immediate parent, when a clone reservation depends on the chain. */
+  readonly cwdParents?: readonly string[];
   readonly operation: string;
   readonly cwd: string;
   readonly args: ReadonlyArray<string>;

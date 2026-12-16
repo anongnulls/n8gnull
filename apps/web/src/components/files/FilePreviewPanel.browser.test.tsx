@@ -165,7 +165,7 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
   ...(await original()),
   useProjectFileQuery: () => ({
     data: state.file,
-    error: null,
+    error: state.readError?.message ?? null,
     isPending: false,
     readError: state.readError,
     isNotFile: false,
@@ -277,6 +277,36 @@ function deepActiveElement() {
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   return active;
 }
+
+it("explains why a hard-linked file cannot be opened for inspection", async () => {
+  using _settings = setup();
+  state.readError = new ProjectReadFileError({
+    cwd: "/workspace",
+    relativePath: "notes.txt",
+    failure: "operation_failed",
+    operation: "open",
+    hardLinked: true,
+  });
+  await using screen = await render(filePreview("notes.txt"));
+  await expect
+    .element(screen.getByRole("alert"))
+    .toHaveTextContent("Cannot open a hard-linked file. Open a separate copy with a single link.");
+  expect(state.writeFile).not.toHaveBeenCalled();
+  state.readError = new ProjectReadFileError({
+    cwd: "/workspace",
+    relativePath: "other.txt",
+    failure: "operation_failed",
+    operation: "open",
+  });
+  await screen.rerender(filePreview("other.txt"));
+  await expect
+    .element(
+      screen.getByText(
+        "The file could not be accessed or read. It may be missing or inaccessible.",
+      ),
+    )
+    .toBeVisible();
+});
 
 describe("source file focus", () => {
   it("hands panel focus to the file's editor, which owns mod+f", async () => {

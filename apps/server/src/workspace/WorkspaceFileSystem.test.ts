@@ -506,6 +506,41 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
     );
   }
 
+  it.effect("explains hard-linked read refusals even when missing files are allowed", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* makeTempDir;
+      const outside = yield* fs.makeTempDirectoryScoped({ prefix: UNKNOWN_WORKSPACE_PREFIX });
+      const relativePath = "notes.txt";
+      const file = path.join(cwd, relativePath);
+      yield* writeTextFile(cwd, relativePath, "ordinary");
+      for (const root of [cwd, outside]) {
+        const secondName = path.join(root, "other.txt");
+        yield* Effect.promise(() => NodeFSP.link(file, secondName));
+        const error = yield* service
+          .readFile({ cwd, relativePath, allowMissing: true })
+          .pipe(Effect.flip);
+        expect(error).toMatchObject({
+          _tag: "WorkspaceHardLinkedFileError",
+          operation: "open",
+          message: expect.stringContaining("Cannot open a hard-linked file"),
+        });
+        expect(error.message).not.toContain(secondName);
+        if (root === outside) {
+          const denied = yield* service
+            .readFile({ cwd, relativePath: secondName })
+            .pipe(Effect.flip);
+          expect(denied._tag).toBe("WorkspacePathOutsideRootError");
+          expect(denied.message).not.toContain("hard-linked");
+        }
+        yield* fs.remove(secondName);
+        expect((yield* service.readFile({ cwd, relativePath })).contents).toBe("ordinary");
+      }
+    }),
+  );
+
   it.effect("rejects a hard-linked save with a specific explanation", () =>
     Effect.gen(function* () {
       const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;

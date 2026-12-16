@@ -1948,6 +1948,51 @@ it.effect.each(["create", "update"] as const)(
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect.each(["same-value", "away and back"] as const)(
+  "keeps an intervening %s settings save when the project transaction fails",
+  (scenario) =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projectId = ProjectId.make("tentative-defaults");
+      const save = (defaultAutoPull: boolean) =>
+        settings.updateSettings({
+          projectSettingsOverrides: { [projectId]: { defaultAutoPull } },
+        });
+      yield* (yield* ProjectService.make).create({
+        projectId,
+        title: "Initial",
+        workspaceRoot: "/initial",
+        commandId: CommandId.make("create"),
+      });
+      yield* save(false);
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TRIGGER reject_update BEFORE UPDATE ON projection_projects
+        WHEN NEW.project_id = 'tentative-defaults'
+        BEGIN SELECT RAISE(ABORT, 'rejected'); END`;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          saveProjectDefaults: (...args) =>
+            settings.saveProjectDefaults(...args).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  if (scenario === "away and back") yield* save(false);
+                  yield* save(true);
+                }),
+              ),
+            ),
+        }),
+      );
+      const commandId = CommandId.make("update");
+      const apply = service.update({ projectId, commandId, title: "Rejected", autoPull: true });
+      assert.isTrue(yield* Effect.isFailure(apply));
+      assert.equal(Option.getOrThrow(yield* service.getById(projectId)).title, "Initial");
+      assert.isTrue(
+        (yield* settings.getSettings).projectSettingsOverrides[projectId]?.defaultAutoPull,
+      );
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect.each(["commit", "reject"] as const)(
   "uses the latest project overrides when a concurrent edit precedes the settings write on %s",
   (outcome) =>

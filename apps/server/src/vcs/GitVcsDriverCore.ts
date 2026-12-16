@@ -1320,7 +1320,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * Every hook Git's configuration defines, from all of its files and whatever they include.
    * Asked with hooks on and not through `execute`, as the hooks directory is below.
    */
-  const readConfiguredHooks = Effect.fnUntraced(function* (cwd: string, cwdIdentity?: string) {
+  const readConfiguredHooks = Effect.fnUntraced(function* (
+    cwd: string,
+    cwdIdentity?: string,
+    cwdParents?: readonly string[],
+  ) {
     const args = ["config", "--null", "--get-regexp", "^hook\\..+\\.(command|event|enabled)$"];
     // `git config` alone reads only the file `GIT_CONFIG` names, and a push reads all of them.
     const env = { GIT_CONFIG: undefined };
@@ -1328,6 +1332,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const listed = yield* executeRaw({
       ...command,
       ...(cwdIdentity === undefined ? {} : { cwdIdentity }),
+      ...(cwdParents === undefined ? {} : { cwdParents }),
       allowNonZeroExit: true,
     }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }));
     // Git exits 1 when no key matches.
@@ -1553,7 +1558,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       off: configured.map((hook) => hook.name),
     });
     if (policy._tag === "none" || input.pushes !== true) {
-      return none(yield* readConfiguredHooks(input.cwd, input.cwdIdentity));
+      return none(yield* readConfiguredHooks(input.cwd, input.cwdIdentity, input.cwdParents));
     }
     const { configured, run } = yield* readPushHooks(input.cwd);
     if (run === null) return none(configured);
@@ -1635,7 +1640,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         const invocation =
           commandInput.cwdIdentity === undefined
             ? { command: executable, args: spawnArgs }
-            : checkedCwdCommand(hostPlatform, commandInput.cwdIdentity, executable, spawnArgs);
+            : checkedCwdCommand(
+                hostPlatform,
+                commandInput.cwdIdentity,
+                executable,
+                spawnArgs,
+                commandInput.cwdParents,
+              );
         mayHaveStarted = true;
         const child = yield* commandSpawner
           .spawn(
