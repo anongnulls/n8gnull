@@ -1,3 +1,4 @@
+import * as NodeWorkerThreads from "node:worker_threads";
 import { FileFinder, type GrepResult } from "@ff-labs/fff-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, expect, it } from "@effect/vitest";
@@ -667,6 +668,7 @@ it.live("filters images before the fallback result cap and preserves regex and w
     const hidden = path.join(cwd, "aaa.png");
     yield* fs.writeFileString(hidden, "cat private");
     yield* fs.writeFileString(path.join(cwd, "a.txt"), "scat dogmatic\nCAT\nDog\ncat\n");
+    yield* fs.writeFileString(path.join(cwd, "b.txt"), "another visible file");
     yield* fs.writeFileString(path.join(cwd, "z.PNG"), "");
     const policy = { needsFiltering: () => true, isInternal: (file: string) => file === hidden };
     const index = yield* WorkspaceSearchIndex.make(cwd, "paths", policy);
@@ -723,7 +725,31 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
     expect((yield* search()).matches.map((match) => match.path)).toEqual(["old.txt"]);
     yield* fs.remove(old);
     yield* fs.writeFileString(path.join(cwd, "new.txt"), "needle");
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<void>();
+    const scan = FallbackFileFinder.prototype.scanFilesAsync;
+    const spy = vi
+      .spyOn(FallbackFileFinder.prototype, "scanFilesAsync")
+      .mockImplementation(async function (this: FallbackFileFinder) {
+        started.resolve();
+        await release.promise;
+        try {
+          return await scan.call(this);
+        } finally {
+          completed.resolve();
+        }
+      });
     yield* TestClock.adjust("2100 millis");
+    // Requests must finish even while the scoped scan is paused.
+    expect((yield* search()).matches).toEqual([]);
+    yield* Effect.promise(() => started.promise);
+    expect((yield* index.search("old", 3, "file")).entries).toEqual([
+      { path: "old.txt", kind: "file" },
+    ]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    release.resolve();
+    yield* Effect.promise(() => completed.promise);
     expect((yield* search()).matches.map((match) => match.path)).toEqual(["new.txt"]);
     expect((yield* index.list()).entries).toEqual([{ path: "new.txt", kind: "file" }]);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
@@ -751,6 +777,59 @@ it.live("reports an incomplete fallback search if its deadline expires without a
         });
       } finally {
         timer.mockRestore();
+      }
+    });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each([String.raw`foo\-bar`, "[[:digit:]]+"])(
+  "keeps supported regex syntax in filtered workspaces for %s",
+  (query) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      yield* fs.writeFileString(path.join(cwd, "visible.txt"), "foo-bar 123");
+      yield* fs.writeFileString(path.join(cwd, "private.txt"), "foo-bar 456");
+      const index = yield* WorkspaceSearchIndex.make(cwd, "content", {
+        needsFiltering: () => true,
+        isInternal: (file) => file.endsWith("private.txt"),
+      });
+      const result = yield* index.searchContents({
+        query,
+        limit: 5,
+        useRegex: true,
+        caseSensitive: true,
+        wholeWord: false,
+      });
+      expect(result.regexFallbackError).toBeUndefined();
+      expect(result.matches.map((match) => match.path)).toEqual(["visible.txt"]);
+      expect(result.truncated).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("terminates a stalled regex worker at the search deadline", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "example.txt"), "test");
+    const finder = new FallbackFileFinder(cwd);
+    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    yield* Effect.promise(async () => {
+      await finder.waitForIndexReady();
+      const send = vi
+        .spyOn(NodeWorkerThreads.Worker.prototype, "postMessage")
+        .mockImplementation(() => {});
+      const terminate = vi.spyOn(NodeWorkerThreads.Worker.prototype, "terminate");
+      try {
+        const response = await finder.grepAsync("test", { mode: "regex", timeBudgetMs: 100 });
+        expect(send).toHaveBeenCalledWith("test", []);
+        expect(terminate).toHaveBeenCalledTimes(1);
+        expect(response).toMatchObject({ ok: true, value: { items: [], incomplete: true } });
+      } finally {
+        send.mockRestore();
+        terminate.mockRestore();
       }
     });
   }).pipe(Effect.scoped, Effect.provide(testLayer)),

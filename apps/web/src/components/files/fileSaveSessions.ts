@@ -1,5 +1,9 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { AuthFilesystemWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  type EnvironmentId,
+  type ProjectWriteFileResult,
+} from "@t3tools/contracts";
 import {
   type AtomCommandResult,
   isAtomCommandInterrupted,
@@ -38,7 +42,8 @@ export interface FileSaveSessionDeps {
   readonly persist: (
     target: FileSaveTarget,
     contents: string,
-  ) => Promise<AtomCommandResult<unknown, unknown>>;
+  ) => Promise<AtomCommandResult<ProjectWriteFileResult, unknown>>;
+  readonly reportPathChanged: (target: FileSaveTarget, onDismissed: () => void) => void;
   readonly confirm: (target: FileSaveTarget, contents: string) => boolean;
   /**
    * Shows a failed write until the user or a timeout dismisses it, then calls `onDismissed`.
@@ -53,7 +58,7 @@ export interface FileSaveSessionDeps {
 }
 
 interface FileSaveSession {
-  readonly coordinator: FileSaveCoordinator;
+  readonly coordinator: FileSaveCoordinator<ProjectWriteFileResult>;
   /** Lease count per listener; surfaces may share one listener. */
   readonly listeners: Map<FilePendingListener, number>;
   readonly unsubscribeWritable: () => void;
@@ -73,7 +78,22 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   /** Dismisses each file's visible failure; it outlives the session that reported it. */
   const visibleFailures = new Map<string, () => void>();
 
-  const recover = (target: FileSaveTarget, coordinator: FileSaveCoordinator) => {
+  // Keep the pause across remounts and reconnections. Reloading the app starts
+  // a fresh session with a new read instead of replaying this path's old draft.
+  const changedPaths = new Map<string, { warningVisible: boolean }>();
+  const warnIfChanged = (key: string, target: FileSaveTarget) => {
+    const changed = changedPaths.get(key);
+    if (!changed || changed.warningVisible) return;
+    changed.warningVisible = true;
+    deps.reportPathChanged(target, () => {
+      changed.warningVisible = false;
+    });
+  };
+
+  const recover = (
+    target: FileSaveTarget,
+    coordinator: FileSaveCoordinator<ProjectWriteFileResult>,
+  ) => {
     if (!deps.canPersist(target)) return;
     const unsaved = deps.readUnsaved(target);
     if (unsaved !== null) coordinator.change(unsaved);
@@ -81,15 +101,23 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
 
   const create = (key: string, target: FileSaveTarget): FileSaveSession => {
     const listeners = new Map<FilePendingListener, number>();
-    const coordinator: FileSaveCoordinator = new FileSaveCoordinator({
+    const coordinator = new FileSaveCoordinator<ProjectWriteFileResult>({
       debounceMs: deps.debounceMs,
-      canPersist: () => deps.canPersist(target),
+      canPersist: () => !changedPaths.has(key) && deps.canPersist(target),
       // The last surface's listeners outlive it: a flush that settles after
       // the session is released still has to clear the pending marker.
       onPendingChange: (pending) => {
+        if (pending) warnIfChanged(key, target);
         for (const listener of listeners.keys()) listener(target.relativePath, pending);
       },
-      persist: (contents) => deps.persist(target, contents),
+      persist: async (contents) => {
+        const result = await deps.persist(target, contents);
+        if (result._tag === "Success" && result.value?.pathChanged) {
+          changedPaths.set(key, { warningVisible: false });
+          warnIfChanged(key, target);
+        }
+        return result;
+      },
       // A successful write means the file saves again, so an earlier failure is outdated.
       onConfirmed: (contents) => {
         const dismissFailure = visibleFailures.get(key);
@@ -192,6 +220,19 @@ const fileSaveSessions = createFileSaveSessions({
     }),
   confirm: ({ environmentId, cwd, relativePath }, contents) =>
     confirmProjectFileQueryData(environmentId, cwd, relativePath, contents),
+  reportPathChanged: ({ relativePath }, onDismissed) => {
+    toastManager.add({
+      type: "warning",
+      timeout: 0,
+      title: m(msg`Autosave paused for ${{ relativePath }}`),
+      description: m(
+        msg(
+          "The last save completed, but the folder changed. Copy any newer edits, then reload the app and check the file location.",
+        ),
+      ),
+      onRemove: onDismissed,
+    });
+  },
   reportFailure: (_target, result, onDismissed) => {
     const reason =
       result._tag === "Failure" && !isAtomCommandInterrupted(result)

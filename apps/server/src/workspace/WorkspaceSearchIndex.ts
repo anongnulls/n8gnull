@@ -67,7 +67,7 @@ const IMAGE_SEARCH_CONSTRAINT = `**/*.{${PROJECT_FAVICON_EXTENSIONS.map((extensi
 // fff 0.11 disables filename fallback above this match count per base/overflow segment.
 const FFF_FILENAME_FALLBACK_MAX_MATCHES = 15_000;
 
-const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
+export const WORKSPACE_INDEX_MAX_ENTRIES = 25_000;
 const WORKSPACE_INDEX_PAGE_SIZE = WORKSPACE_INDEX_MAX_ENTRIES + 2;
 const WORKSPACE_INDEX_SCAN_TIMEOUT = "15 seconds";
 const WORKSPACE_INDEX_SCAN_TIMEOUT_MS = 15_000;
@@ -1742,22 +1742,28 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         : refreshPermit.withPermit(effect),
   );
 
-  // The fallback has no watcher to deliver external edits. Share the passive
-  // refresh permit so typing and simultaneous searches cannot start duplicate scans.
-  const refreshFallback = fallback
-    ? refresh("passive").pipe(
-        Effect.mapError(
-          (cause) =>
-            new WorkspaceSearchIndexSearchFailed({
-              cwd,
-              queryLength: 0,
-              pageSize: 0,
-              reason: cause.reason,
-              cause,
-            }),
-        ),
-      )
-    : Effect.void;
+  // The fallback keeps its last complete snapshot readable during a scan.
+  // Run at most one passive refresh in the index scope, not the request scope.
+  let fallbackRefreshPending = false;
+  const refreshFallback = Effect.gen(function* () {
+    if (
+      !fallback ||
+      fallbackRefreshPending ||
+      (lastRefreshAt !== undefined &&
+        (yield* Clock.currentTimeMillis) - lastRefreshAt < UNWATCHED_SCAN_TTL_MS)
+    )
+      return;
+    fallbackRefreshPending = true;
+    yield* refresh("passive").pipe(
+      Effect.ignore({ log: true }),
+      Effect.ensuring(
+        Effect.sync(() => {
+          fallbackRefreshPending = false;
+        }),
+      ),
+      Effect.forkIn(indexScope),
+    );
+  });
 
   const list: WorkspaceSearchIndex["Service"]["list"] = Effect.fn("WorkspaceSearchIndex.list")(
     function* () {

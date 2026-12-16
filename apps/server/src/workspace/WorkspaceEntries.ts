@@ -383,11 +383,33 @@ export const make = Effect.gen(function* () {
       });
       const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "paths");
       markSearched(indexKey, yield* Clock.currentTimeMillis);
-      const result = yield* Effect.gen(function* () {
+      const filtered = yield* Effect.gen(function* () {
         const searchIndex = yield* WorkspaceSearchIndex.WorkspaceSearchIndex;
-        return yield* searchIndex.search(normalizedQuery, input.limit, input.kind, input.imageOnly);
+        // A cached match may have disappeared or changed kind. Grow the first
+        // page rather than using offsets, which can skip tied matches.
+        let limit = input.limit;
+        while (true) {
+          const result = yield* searchIndex.search(
+            normalizedQuery,
+            limit,
+            input.kind,
+            input.imageOnly,
+          );
+          const entries = yield* filterPaths(normalizedCwd, result.entries);
+          if (
+            entries.length >= input.limit ||
+            !result.truncated ||
+            result.entries.length < limit ||
+            limit >= WorkspaceSearchIndex.WORKSPACE_INDEX_MAX_ENTRIES
+          ) {
+            return {
+              entries: entries.slice(0, input.limit),
+              truncated: result.truncated || entries.length > input.limit,
+            };
+          }
+          limit = Math.min(limit * 4, WorkspaceSearchIndex.WORKSPACE_INDEX_MAX_ENTRIES);
+        }
       }).pipe(Effect.provide(workspaceSearchIndexes.get(indexKey)));
-      const filtered = { ...result, entries: yield* filterPaths(normalizedCwd, result.entries) };
       if (input.kind === "directory" || input.imageOnly) return filtered;
       const worktreeFiles = yield* findNestedWorktreeFiles(
         normalizedCwd,
@@ -398,7 +420,7 @@ export const make = Effect.gen(function* () {
       const entries = [...(yield* filterPaths(normalizedCwd, worktreeFiles)), ...filtered.entries];
       return {
         entries: entries.slice(0, input.limit),
-        truncated: result.truncated || entries.length > input.limit,
+        truncated: filtered.truncated || entries.length > input.limit,
       };
     },
   );
@@ -762,6 +784,8 @@ export const make = Effect.gen(function* () {
     // Filter while streaming so files past any output size stay reachable by search,
     // and keep only the first paths in sort order to bound memory.
     const query = input.query?.toLowerCase() ?? "";
+    // Keep a second page to refill slots invalidated by the final visibility check.
+    const retainedLimit = IGNORED_FILES_LIMIT * 2;
     let files: Array<{ path: string; byteLength: number }> = [];
     let truncated = false;
     let pending = Buffer.alloc(0);
@@ -802,9 +826,9 @@ export const make = Effect.gen(function* () {
       );
       for (const file of checked) if (file) files.push(file);
       files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-      if (files.length > IGNORED_FILES_LIMIT) {
+      if (files.length > retainedLimit) {
         truncated = true;
-        files = files.slice(0, IGNORED_FILES_LIMIT);
+        files = files.slice(0, retainedLimit);
       }
     });
     // `--directory` reports a folder holding nothing but ignored files as one
@@ -831,9 +855,17 @@ export const make = Effect.gen(function* () {
         outputMode: "truncate",
         consumeStdoutChunk,
       })
-      .pipe(Effect.orElseSucceed(() => undefined));
-    if (!result || result.exitCode !== 0) return { files: [], truncated: false };
-    return { files: yield* filterPaths(normalizedCwd, files), truncated };
+      .pipe(
+        Effect.catchTags({ VcsProcessTimeoutError: () => Effect.succeed("timed-out" as const) }),
+        Effect.orElseSucceed(() => undefined),
+      );
+    if (result === "timed-out") truncated = true;
+    else if (!result || result.exitCode !== 0) return { files: [], truncated: false };
+    const allowed = yield* filterPaths(normalizedCwd, files);
+    return {
+      files: allowed.slice(0, IGNORED_FILES_LIMIT),
+      truncated: truncated || allowed.length > IGNORED_FILES_LIMIT,
+    };
   });
 
   return WorkspaceEntries.of({ browse, list, listIgnoredFiles, refresh, search, searchContents });

@@ -380,6 +380,7 @@ function rejectingSsh(
 const cloneInTemporaryDirectory = (
   git: Partial<GitVcsDriver.GitVcsDriver["Service"]>,
   input: Omit<SourceControlCloneRepositoryInput, "destinationPath">,
+  options?: SourceControlRepositoryService.SourceControlCloneOptions,
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -389,10 +390,13 @@ const cloneInTemporaryDirectory = (
       .pipe(Effect.flatMap(fs.realPath), Effect.orDie);
     return yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      return yield* service.cloneRepository({
-        ...input,
-        destinationPath: path.join(parent, "t3code"),
-      });
+      return yield* service.cloneRepository(
+        {
+          ...input,
+          destinationPath: path.join(parent, "t3code"),
+        },
+        options,
+      );
     }).pipe(Effect.provide(layer({ git }).pipe(Layer.orDie)));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
@@ -411,10 +415,12 @@ it.effect.each(["primary", "fallback"])(
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const urls: string[] = [];
+      const events: string[] = [];
       const rejectSsh = rejectingSsh(urls, false);
       const error = yield* Effect.flip(
         cloneInTemporaryDirectory(
           {
+            invalidateRefs: () => Effect.sync(() => void events.push("invalidate")),
             execute: (input) =>
               Effect.gen(function* () {
                 const output = yield* rejectSsh.execute(input);
@@ -425,11 +431,31 @@ it.effect.each(["primary", "fallback"])(
               }),
           },
           { remoteUrl: attempt === "fallback" ? CLONE_URLS.sshUrl : CLONE_URLS.url },
+          { onCheckoutComplete: Effect.sync(() => void events.push("checkout")) },
         ),
       );
       assert.strictEqual(urls.length, attempt === "fallback" ? 2 : 1);
       assert.include(error.detail, "replaced");
+      assert.deepStrictEqual(events, ["checkout", "invalidate"]);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("does not mark a rejected clone as a completed checkout", () =>
+  Effect.gen(function* () {
+    let completed = false;
+    yield* Effect.flip(
+      cloneInTemporaryDirectory(
+        rejectingSsh([], true),
+        { remoteUrl: CLONE_URLS.sshUrl },
+        {
+          onCheckoutComplete: Effect.sync(() => {
+            completed = true;
+          }),
+        },
+      ),
+    );
+    assert.isFalse(completed);
+  }),
 );
 
 it.effect("checks both spellings of a Darwin system alias against the physical grant", () =>
@@ -749,6 +775,36 @@ it.effect("discards only a directory git wrote to", () =>
     assert.deepStrictEqual(yield* fs.readDirectory(foreign), ["notes.txt"]);
     assert.strictEqual(yield* fs.readFileString(replaced), "not a directory");
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live.skipIf(
+  HostProcess.Platform.defaultValue() === "win32" || HostProcess.UserId.defaultValue() === 0,
+)("retains .git until every other partial checkout entry has been removed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "clone-cleanup-" }),
+    );
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const destinationPath = path.join(parent, "checkout");
+    const { destinationIdentity } = yield* service.prepareClone({
+      destinationPath,
+      remoteUrl: CLONE_URLS.url,
+    });
+    const marker = path.join(destinationPath, ".git");
+    const locked = path.join(destinationPath, "locked");
+    yield* fs.makeDirectory(marker);
+    yield* fs.makeDirectory(locked);
+    yield* fs.writeFileString(path.join(locked, "entry"), "partial");
+    yield* fs.chmod(locked, 0o500);
+    yield* service
+      .discardClone(destinationPath, destinationIdentity)
+      .pipe(Effect.flip, Effect.ensuring(fs.chmod(locked, 0o700).pipe(Effect.orDie)));
+    assert.isTrue(yield* fs.exists(marker));
+    yield* service.discardClone(destinationPath, destinationIdentity);
+    assert.deepStrictEqual(yield* fs.readDirectory(destinationPath), []);
+  }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
 );
 
 it.effect("redacts query tokens and userinfo containing '@' from reported URLs", () =>

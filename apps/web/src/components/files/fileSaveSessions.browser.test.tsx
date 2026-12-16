@@ -1,3 +1,6 @@
+import "~/index.css";
+import { page } from "vite-plus/test/browser";
+import { ToastProvider } from "../ui/toast";
 import { render, fakeTimers } from "../../../test/render";
 import { type AuthSessionState, EnvironmentId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
@@ -88,4 +91,25 @@ describe("file save sessions in React", () => {
     ]);
     expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
   });
+});
+
+it("warns that the file was saved but autosave paused when its folder changed", async () => {
+  getUnsavedFile.mockReset().mockReturnValue(null);
+  runAtomCommand
+    .mockReset()
+    .mockResolvedValue(
+      AsyncResult.success({ relativePath: target.relativePath, pathChanged: true }),
+    );
+  await using _screen = await render(
+    <ToastProvider>
+      <EditorSurface />
+    </ToastProvider>,
+  );
+  changeFileSaveSession(target, "committed");
+  await expect.element(page.getByText("Autosave paused for README.md")).toBeVisible();
+  await expect
+    .element(page.getByText(/The last save completed, but the folder changed/))
+    .toBeVisible();
+  expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
+  expect(runAtomCommand).toHaveBeenCalledOnce();
 });

@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationReadScope,
+  EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
   requiredScopesForProjectMutation,
 } from "@t3tools/contracts";
@@ -12,6 +13,8 @@ import {
   failEnvironmentInvalidRequest,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -38,6 +41,7 @@ export const layer = HttpApiBuilder.group(
   "projects",
   Effect.fnUntraced(function* (handlers) {
     const projects = yield* ProjectService.ProjectService;
+    const projectStore = yield* ProjectStore.ProjectStoreV2;
     const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
     const projectClones = yield* ProjectCloneTracker.ProjectCloneTracker;
 
@@ -59,7 +63,21 @@ export const layer = HttpApiBuilder.group(
           for (const scope of requiredScopesForProjectMutation(args.payload)) {
             yield* requireEnvironmentScope(scope);
           }
-          const operation = mutateProjectWithClone(projects, projectClones, args.payload);
+          let operation = mutateProjectWithClone(projects, projectClones, args.payload);
+          if (args.payload.type === "project.delete") {
+            // Capture the caller before enqueueing. Resolve workspace roots lazily
+            // under the clone lock, before deletion removes the registered root.
+            const session = yield* EnvironmentAuthenticatedPrincipal;
+            operation = operation.pipe(
+              Effect.provideService(
+                Repositories.CloneFilesystemAccess,
+                Repositories.cloneFilesystemGrant(
+                  Array.from(session.scopes),
+                  projectStore.listShells(),
+                ),
+              ),
+            );
+          }
           return yield* startup.enqueueCommand(operation).pipe(Effect.catch(failProjectMutation));
         }),
       );

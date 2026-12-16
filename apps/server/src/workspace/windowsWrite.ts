@@ -57,6 +57,18 @@ function bindKernel() {
   });
 }
 
+/** Probe the actual binding at startup. Node versions, build options and permissions vary. */
+export function assertWindowsWriteSupport() {
+  try {
+    bindKernel().lib.close();
+  } catch (cause) {
+    throw new Error(
+      "Windows workspace saves require node:ffi and kernel32.dll. Start the server with the standard Node.js 26.15.0 build and enable FFI.",
+      { cause },
+    );
+  }
+}
+
 // Keep every ancestor open without delete or write sharing. Open the reparse
 // point itself and inspect its handle before using that directory as a parent.
 function pin(directory: string, kernel: KernelFunctions, handles: bigint[]) {

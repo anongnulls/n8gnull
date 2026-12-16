@@ -97,6 +97,15 @@ describe("resolveSvgColorScheme", () => {
     expect(resolveSvgColorScheme(exposed, "dark")).toBe(exposed);
   });
 
+  it("keeps the original SVG when a CSS rewrite would leave a stray CDATA closer", () => {
+    const icon = "<svg><style>/* <![CDATA[ */ svg{color:red} ]]></style></svg>";
+    expect(resolveSvgColorScheme(icon, "light")).toBe(icon);
+    const mixed = "<svg><style><![CDATA[/*a*/]]>svg{color:green}<![CDATA[/*b*/]]></style></svg>";
+    expect(resolveSvgColorScheme(mixed, "light")).toBe(
+      '<svg color="green"><style><![CDATA[]]>svg{color:green}<![CDATA[]]></style></svg>',
+    );
+  });
+
   it("does not partially rewrite nested or incomplete markup", () => {
     const prefix = "<svg><style>svg{color:blue}</style>";
     const incomplete = prefix + "<!--".repeat(20_000);

@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { VcsProcessTimeoutError } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FileFinder } from "@ff-labs/fff-node";
 import { it, afterEach, describe, expect } from "@effect/vitest";
@@ -413,6 +414,54 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   });
 
   describe("listIgnoredFiles", () => {
+    it.effect("preserves validated files and marks a timed-out listing incomplete", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir();
+        const vcs = yield* VcsProcess.VcsProcess;
+        const service = yield* WorkspaceEntries.WorkspaceEntries;
+        yield* writeTextFile(cwd, ".env", "x");
+        vi.spyOn(vcs, "run").mockImplementationOnce((input) =>
+          Effect.gen(function* () {
+            yield* input.consumeStdoutChunk!(Buffer.from(".env\0"));
+            return yield* new VcsProcessTimeoutError({
+              command: input.command,
+              operation: input.operation,
+              cwd,
+              timeoutMs: 10_000,
+            });
+          }),
+        );
+        expect(yield* service.listIgnoredFiles({ cwd })).toEqual({
+          files: [{ path: ".env", byteLength: 1 }],
+          truncated: true,
+        });
+      }),
+    );
+
+    it.effect("refills ignored files after a retained path disappears", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir();
+        const vcs = yield* VcsProcess.VcsProcess;
+        const service = yield* WorkspaceEntries.WorkspaceEntries;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const names = Array.from({ length: 201 }, (_, i) => String(i).padStart(3, "0"));
+        yield* Effect.forEach(names, (name) => writeTextFile(cwd, name, "x"), { concurrency: 8 });
+        const run = vcs.run;
+        vi.spyOn(vcs, "run").mockImplementationOnce((input) =>
+          Effect.gen(function* () {
+            yield* input.consumeStdoutChunk!(Buffer.from(names.join("\0") + "\0"));
+            yield* fs.remove(path.join(cwd, "000")).pipe(Effect.orDie);
+            return yield* run({ ...input, args: ["--version"], consumeStdoutChunk: undefined });
+          }),
+        );
+        expect(yield* service.listIgnoredFiles({ cwd })).toEqual({
+          files: names.slice(1).map((name) => ({ path: name, byteLength: 1 })),
+          truncated: false,
+        });
+      }),
+    );
+
     it.effect("lists ignored files with sizes and skips wholly ignored folders", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ git: true });
@@ -436,6 +485,40 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   });
 
   describe("search", () => {
+    it.effect("refills a directory page after the first cached match becomes a file", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir();
+        yield* writeTextFile(cwd, "page-a/file.txt");
+        yield* writeTextFile(cwd, "page-b/file.txt");
+        yield* writeTextFile(cwd, "page-stale");
+        const create = FileFinder.create.bind(FileFinder);
+        vi.spyOn(FileFinder, "create").mockImplementation((options) => {
+          const created = create(options);
+          if (!created.ok) return created;
+          const finder = created.value;
+          const search = finder.directorySearchAsync.bind(finder);
+          finder.directorySearchAsync = async (...args) => {
+            const result = await search(...args);
+            if (!result.ok) return result;
+            const items = result.value.items.map((item, index) =>
+              index === 0 ? { ...item, relativePath: "page-stale" } : item,
+            );
+            return { ok: true, value: { ...result.value, items } };
+          };
+          return created;
+        });
+        const result = yield* searchWorkspaceEntries({
+          cwd,
+          query: "page-",
+          limit: 1,
+          kind: "directory",
+        });
+        expect(result.entries).toHaveLength(1);
+        expect(result.entries[0]?.path).toMatch(/^page-[ab]$/);
+        expect(result.truncated).toBe(false);
+      }),
+    );
+
     it.effect("applies the file filter before limiting search results", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-file-limit-" });

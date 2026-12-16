@@ -17,7 +17,7 @@ Ensure the following tools are installed before cloning the repository.
 - `curl`, `tar` with `xz` support, and `shasum` or `sha256sum`
 - Network access during initial dependency installation and first terminal WASM build (see [Offline / pre-seeded terminal build](#offline--pre-seeded-terminal-build) to supply Zig and terminal sources locally)
 
-Workspace saves use the experimental `node:ffi` module to create missing parent directories on macOS and to hold directory handles on Windows. The standard Node.js 26.15.0 build enables it by default. These operations are unavailable when FFI is disabled or blocked by the Node permission model. The Windows save path accepts local drive paths and rejects reparse points during traversal.
+Workspace saves use the experimental `node:ffi` module to create missing parent directories on macOS and to hold directory handles on Windows. The standard Node.js 26.15.0 build enables it by default. On Windows, the server checks the native bindings at startup and stops with an error if FFI is unavailable, disabled or blocked by the Node permission model. On macOS, missing FFI prevents creation of new parent directories. The Windows save path accepts local drive paths and rejects reparse points during traversal.
 
 ### macOS (targets macOS 14 or later)
 

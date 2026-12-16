@@ -108,6 +108,7 @@ export async function withVerifiedDirectory<T>(
   canonicalPath: string,
   callback: (directory: string) => Promise<T>,
   create = false,
+  onParentChanged?: (result: T, cause: unknown) => T,
 ): Promise<T> {
   if (platform !== "linux" && platform !== "darwin") {
     if (create || (await NodeFSP.realpath(canonicalPath)) !== canonicalPath) {
@@ -120,7 +121,14 @@ export async function withVerifiedDirectory<T>(
     const result = await callback(
       platform === "linux" ? `/proc/self/fd/${parent.fd}` : canonicalPath,
     );
-    if (platform === "darwin") await verifyName(canonicalPath, parent);
+    if (platform === "darwin") {
+      try {
+        await verifyName(canonicalPath, parent);
+      } catch (cause) {
+        if (onParentChanged) return onParentChanged(result, cause);
+        throw cause;
+      }
+    }
     return result;
   } finally {
     await parent.close();
@@ -186,12 +194,16 @@ export async function writeVerifiedText(canonicalPath: string, text: string) {
       }
       await handle.truncate(0);
       await handle.writeFile(contents);
-      return before !== null;
+      return { replacesFile: before !== null, pathChanged: false };
     } finally {
       await handle.close();
     }
   };
-  return platform === "win32"
-    ? withWindowsWriteParent(canonicalPath, write)
-    : withVerifiedDirectory(NodePath.dirname(canonicalPath), write, true);
+  if (platform === "win32") return withWindowsWriteParent(canonicalPath, write);
+  // A failed post-write check cannot undo a completed save. Signal the
+  // change to the caller so it doesn't retry against the old name.
+  return withVerifiedDirectory(NodePath.dirname(canonicalPath), write, true, (result) => ({
+    ...result,
+    pathChanged: true,
+  }));
 }

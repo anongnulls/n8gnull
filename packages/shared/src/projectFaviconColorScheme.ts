@@ -89,13 +89,16 @@ export function resolveSvgColorScheme(svg: string, scheme: FaviconColorScheme) {
 // CDATA can appear between ordinary CSS fragments. Only the closing style tag
 // is valid markup outside those sections.
 function nextStyleMarkup(svg: string, offset: number) {
-  while (offset < svg.length) {
-    const start = svg.indexOf("<", offset);
-    if (start < 0) return svg.length;
+  const boundary = /<|\]\]>/g;
+  boundary.lastIndex = offset;
+  for (let match = boundary.exec(svg); match; match = boundary.exec(svg)) {
+    // A close marker is valid only when consumed with its opener below.
+    if (match[0] === "]]>") return -1;
+    const start = match.index;
     if (!svg.startsWith("<![CDATA[", start)) return start;
     const end = svg.indexOf("]]>", start + 9);
     if (end < 0) return -1;
-    offset = end + 3;
+    boundary.lastIndex = end + 3;
   }
   return svg.length;
 }

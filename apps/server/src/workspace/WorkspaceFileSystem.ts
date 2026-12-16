@@ -30,6 +30,7 @@ import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { openVerifiedFile, writeVerifiedText } from "./verifiedFiles.ts";
+import { assertWindowsWriteSupport } from "./windowsWrite.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
@@ -155,6 +156,7 @@ export class WorkspaceFileSystem extends Context.Service<
 
 /** @public */
 export const make = Effect.gen(function* () {
+  if ((yield* HostProcess.Platform) === "win32") yield* Effect.sync(assertWindowsWriteSupport);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
@@ -633,7 +635,7 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
-    const replacesFile = yield* Effect.tryPromise({
+    const { replacesFile, pathChanged } = yield* Effect.tryPromise({
       try: () => writeVerifiedText(realTargetPath, input.contents),
       catch: (cause) =>
         new WorkspaceFileSystemOperationError({
@@ -648,6 +650,7 @@ export const make = Effect.gen(function* () {
     // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and
     // fff's watcher applies the new contents on its own. A forced rescan re-walks the whole
     // workspace, and the save would wait for it.
+    if (pathChanged) return { relativePath: target.relativePath, pathChanged: true as const };
     if (!replacesFile) {
       yield* workspaceEntries.refresh(input.cwd);
     }

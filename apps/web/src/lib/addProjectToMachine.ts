@@ -231,8 +231,21 @@ export async function addProjectToMachine(
         },
         { label: "Copy file to machine", reportFailure: false },
       );
-      if (written._tag === "Failure")
+      if (written._tag === "Failure") {
         failed.push(`${read.relativePath}: ${failureMessage(written)}`);
+      } else if (written.value.pathChanged) {
+        const warning = m(
+          msg`Saved ${{ path: written.value.relativePath }}, but its folder changed. Check the destination before copying more files.`,
+        );
+        const failures = [warning, ...failed];
+        setFileCopy(copyKey, {
+          phase: "failed",
+          title: msg("File transfer stopped because the destination changed"),
+          failures,
+        });
+        if (options) throw new Error(failures.join("\n"));
+        return;
+      }
     }
     setFileCopy(
       copyKey,

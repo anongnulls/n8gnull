@@ -5,19 +5,22 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { addProjectToMachine, withDecodedBom } from "./addProjectToMachine";
 
-const { clonesAtom, startReply, startHandled } = vi.hoisted(() => ({
+const { clonesAtom, startReply, startHandled, copyFile } = vi.hoisted(() => ({
   clonesAtom: { current: null as Atom.Writable<ReadonlyArray<ProjectCloneSnapshot>> | null },
   startReply: { projectId: "" },
+  copyFile: vi.fn(),
   startHandled: { resolve: () => {} },
 }));
 
 vi.mock("@t3tools/client-runtime/state/runtime", async () => {
   const { AsyncResult } = await import("effect/reactivity");
   return {
-    executeAtomQuery: vi.fn(),
+    executeAtomQuery: vi.fn(async () => AsyncResult.success({ contents: "abc", byteLength: 3 })),
     squashAtomCommandFailure: vi.fn(),
-    runAtomCommand: vi.fn(async () =>
-      AsyncResult.success({ projectId: startReply.projectId, cwd: "/work/repo" }),
+    runAtomCommand: vi.fn(async (_registry: unknown, command: unknown) =>
+      command === copyFile
+        ? copyFile()
+        : AsyncResult.success({ projectId: startReply.projectId, cwd: "/work/repo" }),
     ),
   };
 });
@@ -27,7 +30,9 @@ vi.mock("../state/projectClones", async () => {
   return { environmentProjectClonesAtom: () => clonesAtom.current };
 });
 vi.mock("../state/sourceControl", () => ({ sourceControlEnvironment: {} }));
-vi.mock("../state/projects", () => ({ projectEnvironment: {} }));
+vi.mock("../state/projects", () => ({
+  projectEnvironment: { readFile: vi.fn(), writeFile: copyFile },
+}));
 vi.mock("../components/sourceControlAppAccessToast", () => ({
   suggestAppAccessForRemote: vi.fn(() => startHandled.resolve()),
 }));
@@ -43,7 +48,20 @@ describe("withDecodedBom", () => {
 });
 
 describe("addProjectToMachine", () => {
-  it("waits for the new clone when the start reply beats the list for a reused project", async () => {
+  it.each([
+    {
+      name: "waits for the new clone when the start reply beats the list for a reused project",
+      files: [],
+    },
+    {
+      name: "acknowledges a completed copy but stops the handoff if its folder changed",
+      files: ["first.txt", "second.txt"],
+    },
+  ])("$name", async ({ files }) => {
+    copyFile.mockReset().mockResolvedValue({
+      _tag: "Success",
+      value: { relativePath: "first.txt", pathChanged: true },
+    });
     const reusedId = ProjectId.make("project-reused");
     startReply.projectId = reusedId;
     const snapshot = (
@@ -79,7 +97,7 @@ describe("addProjectToMachine", () => {
         title: "repo",
         remoteUrl: "https://github.com/acme/repo.git",
         destinationPath: "/work/repo",
-        files: [],
+        files,
       },
       { waitUntilReady: true },
     );
@@ -87,6 +105,11 @@ describe("addProjectToMachine", () => {
     appAtomRegistry.set(atom, [snapshot("running", "2026-12-09T10:05:00.000Z", 8)]);
     appAtomRegistry.set(atom, [snapshot("done", "2026-12-09T10:05:00.000Z", 9)]);
 
-    await expect(added).resolves.toBe(reusedId);
+    if (files.length === 0) {
+      await expect(added).resolves.toBe(reusedId);
+    } else {
+      await expect(added).rejects.toThrow("Saved first.txt, but its folder changed");
+      expect(copyFile).toHaveBeenCalledOnce();
+    }
   });
 });

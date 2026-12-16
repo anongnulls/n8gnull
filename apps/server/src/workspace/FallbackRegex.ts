@@ -1,0 +1,111 @@
+// @effect-diagnostics globalTimers:off
+import * as NodeWorkerThreads from "node:worker_threads";
+
+// Keep this script self-contained in the packaged server. Patterns are data,
+// never interpolated into the program. The worker receives only verified text.
+const source = String.raw`
+const { parentPort, workerData } = require("node:worker_threads");
+const { query, caseSensitive } = workerData;
+let regex;
+let error;
+try {
+  // Git accepts POSIX character classes. In legacy JS mode these would
+  // silently compile as a different pattern, so reject unknown classes.
+  function posix(name) {
+    switch (name) {
+      case "digit": return "0-9";
+      case "alpha": return "A-Za-z";
+      case "alnum": return "A-Za-z0-9";
+      case "lower": return "a-z";
+      case "upper": return "A-Z";
+      case "xdigit": return "A-Fa-f0-9";
+      case "word": return "A-Za-z0-9_";
+      case "space": return "\\s";
+      case "blank": return " \\t";
+      default: throw new Error("Unsupported POSIX character class");
+    }
+  }
+  const pattern = query.replace(/\[(\^?)\[:([a-z]+):\]\]/gi,
+    (_, negate, name) => "[" + negate + posix(name) + "]");
+  if (/\[\^?\[:/.test(pattern)) throw new Error("Unsupported POSIX character class");
+  // Non-Unicode expressions permit escaped punctuation such as foo\-bar.
+  regex = new RegExp(pattern, caseSensitive ? "g" : "gi");
+} catch (cause) {
+  error = cause.message;
+}
+parentPort.on("message", (text) => {
+  if (!regex) return parentPort.postMessage({ error });
+  // Non-empty global matches cannot outnumber the UTF-16 code units.
+  // Transfer flat triples instead of cloning an object for every hit.
+  const offsets = new Uint32Array(text.length * 3);
+  let count = 0;
+  let index = 0;
+  for (const raw of text.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    for (const match of line.matchAll(regex)) {
+      if (!match[0].length) continue;
+      offsets[count++] = index;
+      offsets[count++] = match.index;
+      offsets[count++] = match.index + match[0].length;
+    }
+    index++;
+  }
+  parentPort.postMessage({ offsets: offsets.subarray(0, count) }, [offsets.buffer]);
+});
+`;
+
+type Response = { offsets: Uint32Array } | { error: string };
+
+// One worker serves a single search, one file at a time. A timer on the
+// server thread can terminate even a single match that never yields.
+export class FallbackRegex {
+  private readonly worker: NodeWorkerThreads.Worker;
+  private pending: ((response: Response | undefined) => void) | undefined;
+  private stopped = false;
+
+  private static running = 0;
+
+  static create(query: string, caseSensitive: boolean) {
+    // Limit concurrent engine instances across all workspaces. Busy searches
+    // are incomplete and may be retried, never evaluated on the host thread.
+    if (FallbackRegex.running >= 4) return undefined;
+    return new FallbackRegex(query, caseSensitive);
+  }
+
+  private constructor(query: string, caseSensitive: boolean) {
+    this.worker = new NodeWorkerThreads.Worker(source, {
+      eval: true,
+      execArgv: [],
+      env: {},
+      workerData: { query, caseSensitive },
+    });
+    this.worker.on("message", (response: Response) => this.pending?.(response));
+    this.worker.on("error", () => this.close());
+    FallbackRegex.running++;
+    this.worker.once("exit", () => {
+      FallbackRegex.running--;
+      this.close();
+    });
+  }
+
+  match(text: string, deadline: number): Promise<Response | undefined> {
+    const timeLeft = Number.isFinite(deadline) ? deadline - performance.now() : 250;
+    if (this.stopped || timeLeft <= 0) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => this.close(), Math.ceil(timeLeft));
+      this.pending = (response) => {
+        clearTimeout(timer);
+        this.pending = undefined;
+        resolve(response);
+      };
+      this.worker.postMessage(text, []);
+    });
+  }
+
+  close() {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.pending?.(undefined);
+    void this.worker.terminate();
+  }
+}

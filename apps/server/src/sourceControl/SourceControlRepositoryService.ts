@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -124,6 +125,8 @@ export interface SourceControlPreparedClone {
 
 export interface SourceControlCloneOptions {
   readonly destinationIdentity?: string;
+  /** Protect a completed checkout even when publishing its pathname later fails. */
+  readonly onCheckoutComplete?: Effect.Effect<void>;
   readonly onProgress?: (line: GitCloneProgressLine) => Effect.Effect<void>;
   /** Overrides the default clone budget; `null` disables the deadline. */
   readonly timeoutMs?: number | null;
@@ -617,6 +620,11 @@ export const make = Effect.gen(function* () {
             progress: { onStderrLine },
           })
           .pipe(
+            // The uninterruptible finalizer runs before directory release,
+            // timeout observers, ref invalidation and pathname verification.
+            Effect.onExit((exit) =>
+              Exit.isSuccess(exit) ? (options?.onCheckoutComplete ?? Effect.void) : Effect.void,
+            ),
             Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
             Effect.mapError(
               (cause) =>
@@ -726,16 +734,15 @@ export const make = Effect.gen(function* () {
             });
           }
           if (entries.length === 0) return;
+          // Preserve the retry marker if any other entry fails to be removed.
+          const contents = entries.filter((entry) => entry !== ".git");
           if (platform === "darwin") {
-            // Darwin cannot traverse /dev/fd/N. Recheck cwd in each child,
-            // batch below ARG_MAX, and keep .git until the last batch for retries.
-            const ordered = entries.filter((entry) => entry !== ".git");
-            ordered.push(".git");
-            const batchSize = 128;
-            for (let i = 0; i < ordered.length; i += batchSize) {
+            // Darwin cannot traverse /dev/fd/N. Recheck cwd in each child
+            // and keep .git in its own invocation since rm continues on errors.
+            const removeBatch = Effect.fnUntraced(function* (batch: readonly string[]) {
               const cleanup = checkedCwdCommand(platform, cwdIdentity, "/bin/rm", [
                 "-rf",
-                ...ordered.slice(i, i + batchSize).map((name) => "./" + name),
+                ...batch.map((name) => "./" + name),
               ]);
               const code = yield* spawner.exitCode(
                 ChildProcess.make(cleanup.command, cleanup.args, {
@@ -752,18 +759,20 @@ export const make = Effect.gen(function* () {
                   provider: SourceControlProviderKind.make("unknown"),
                   detail: "The partial clone could not be removed.",
                 });
+            });
+            const batchSize = 128;
+            for (let i = 0; i < contents.length; i += batchSize) {
+              yield* removeBatch(contents.slice(i, i + batchSize));
             }
-            return;
+            return yield* removeBatch([".git"]);
           }
           // Never unlink the checked directory and recreate it through an unchecked parent.
-          yield* Effect.forEach(
-            entries,
-            (entry) =>
-              fileSystem
-                .remove(path.join(directory, entry), { recursive: true, force: true })
-                .pipe(Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 5 })),
-            { discard: true },
-          );
+          const removeEntry = (entry: string) =>
+            fileSystem
+              .remove(path.join(directory, entry), { recursive: true, force: true })
+              .pipe(Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 5 }));
+          yield* Effect.forEach(contents, removeEntry, { discard: true });
+          yield* removeEntry(".git");
         }),
     );
   });

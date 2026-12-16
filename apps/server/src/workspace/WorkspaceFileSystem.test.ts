@@ -97,6 +97,25 @@ const writeTextFile = Effect.fn("writeTextFile")(function* (
   yield* fileSystem.writeFileString(absolutePath, contents).pipe(Effect.orDie);
 });
 
+it("rejects Windows workspace startup without the native save guard", async () => {
+  const native = process.getBuiltinModule;
+  const getBuiltin = vi
+    .spyOn(process, "getBuiltinModule")
+    .mockImplementation(((id: string) =>
+      id === "node:ffi" ? undefined : native(id)) as typeof process.getBuiltinModule);
+  try {
+    await expect(
+      Layer.build(layerTest).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.scoped,
+        Effect.runPromise,
+      ),
+    ).rejects.toThrow("node:ffi and kernel32.dll");
+  } finally {
+    getBuiltin.mockRestore();
+  }
+});
+
 it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (it) => {
   it.effect("rejects direct reads of unregistered targets", () =>
     Effect.gen(function* () {
@@ -204,6 +223,44 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }
       }
     }),
+  );
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() === "darwin")(
+    "reports a committed save when its parent moved after file verification",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        const cwd = yield* fs.realPath(yield* makeTempDir);
+        const relativePath = "docs/changed.txt";
+        const parent = path.join(cwd, "docs");
+        yield* writeTextFile(cwd, relativePath, "old");
+        const open = vi.mocked(NodeFSP.open);
+        const original = open.getMockImplementation()!;
+        open.mockImplementation(async (name, ...args) => {
+          const handle = await original(name, ...args);
+          if (String(name) === path.join(cwd, relativePath)) {
+            const truncate = handle.truncate.bind(handle);
+            handle.truncate = async (size) => {
+              await NodeFSP.rename(parent, parent + ".old");
+              await NodeFSP.mkdir(parent);
+              return truncate(size);
+            };
+          }
+          return handle;
+        });
+        try {
+          expect(yield* service.writeFile({ cwd, relativePath, contents: "saved" })).toEqual({
+            relativePath,
+            pathChanged: true,
+          });
+          expect(yield* fs.readFileString(path.join(parent + ".old", "changed.txt"))).toBe("saved");
+          expect(yield* fs.readDirectory(parent)).toEqual([]);
+        } finally {
+          open.mockImplementation(original);
+        }
+      }),
   );
 
   it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(

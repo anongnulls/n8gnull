@@ -26,6 +26,7 @@ import type {
 import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import { FallbackRegex } from "./FallbackRegex.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".turbo", ".cache", "dist", "build"]);
@@ -60,6 +61,26 @@ function parseGlobConstraint(query: string): { text: string; ext?: string } {
   const extMatch = trimmed.match(/^\*\.([a-zA-Z0-9_-]+)$/);
   if (extMatch) return { text: "", ext: `.${extMatch[1]!.toLowerCase()}` };
   return { text: trimmed };
+}
+
+// Regex offsets come from the worker in file order. Plain queries are
+// escaped literals and cannot introduce backtracking into the matcher.
+function* lineRanges(
+  line: string,
+  literal: RegExp,
+  offsets: Uint32Array | undefined,
+  index: number,
+  position: number,
+) {
+  if (offsets) {
+    for (let i = position; i < offsets.length && offsets[i] === index; i += 3) {
+      yield { start: offsets[i + 1]!, end: offsets[i + 2]! };
+    }
+  } else {
+    for (const match of line.matchAll(literal)) {
+      yield { start: match.index, end: match.index + match[0].length };
+    }
+  }
 }
 
 export class FallbackFileFinder {
@@ -302,106 +323,122 @@ export class FallbackFileFinder {
     const maxPerFile = options?.maxMatchesPerFile ?? 200;
     const caseSensitive =
       options?.caseSensitive ?? (options?.smartCase === false || /[A-Z]/.test(query));
-    const flags = caseSensitive ? "gu" : "giu";
+    const literal = new RegExp(RegExp.escape(query), caseSensitive ? "gu" : "giu");
+    const worker =
+      options?.mode === "regex" ? FallbackRegex.create(query, caseSensitive) : undefined;
     let regexFallbackError: string | undefined;
-    let regex: RegExp;
     try {
-      regex = new RegExp(options?.mode === "regex" ? query : RegExp.escape(query), flags);
-    } catch (error) {
-      regexFallbackError = error instanceof Error ? error.message : String(error);
-      regex = new RegExp(RegExp.escape(query), flags);
-    }
-    const items: GrepMatch[] = [];
-    let totalFilesSearched = 0;
-    let incomplete = false;
+      const items: GrepMatch[] = [];
+      let totalFilesSearched = 0;
+      let incomplete = options?.mode === "regex" && !worker;
 
-    files: for (const file of this.files) {
-      if (expired()) {
-        incomplete = true;
-        break;
-      }
-      if (options?.ignored?.(file.relativePath)) continue;
-      let buf: Buffer;
-      try {
-        const name = NodePath.join(this.basePath, file.relativePath);
-        if (this.excluded?.(name)) continue;
-        const handle = await openVerifiedFile(name);
+      files: for (const file of incomplete ? [] : this.files) {
+        if (expired()) {
+          incomplete = true;
+          break;
+        }
+        if (options?.ignored?.(file.relativePath)) continue;
+        let buf: Buffer;
         try {
-          // A cached zero-size file may have grown since the last scan.
-          const stat = await handle.stat();
-          if (!stat.isFile() || stat.size === 0 || stat.size > maxFileSize) continue;
-          if (expired()) {
+          const name = NodePath.join(this.basePath, file.relativePath);
+          if (this.excluded?.(name)) continue;
+          const handle = await openVerifiedFile(name);
+          try {
+            // A cached zero-size file may have grown since the last scan.
+            const stat = await handle.stat();
+            if (!stat.isFile() || stat.size === 0 || stat.size > maxFileSize) continue;
+            if (expired()) {
+              incomplete = true;
+              break;
+            }
+            buf = await handle.readFile();
+          } finally {
+            await handle.close();
+          }
+        } catch {
+          continue;
+        }
+        if (buf.length > maxFileSize || buf.subarray(0, 8192).includes(0)) continue;
+        totalFilesSearched += 1;
+
+        const text = buf.toString("utf8");
+        let offsets: Uint32Array | undefined;
+        if (worker) {
+          const response = await worker.match(text, deadline);
+          if (!response || expired()) {
             incomplete = true;
             break;
           }
-          buf = await handle.readFile();
-        } finally {
-          await handle.close();
+          if ("error" in response) {
+            regexFallbackError = response.error;
+            break;
+          }
+          offsets = response.offsets;
+          if (offsets.length === 0) continue;
         }
-      } catch {
-        continue;
-      }
-      if (buf.subarray(0, 8192).includes(0)) continue;
-      totalFilesSearched += 1;
+        let position = 0;
+        const lines = text.split("\n");
+        let fileMatches = 0;
+        let byteOffset = 0;
 
-      const lines = buf.toString("utf8").split("\n");
-      let fileMatches = 0;
-      let byteOffset = 0;
-
-      for (const [i, raw] of lines.entries()) {
-        if (expired()) {
-          incomplete = true;
-          break files;
-        }
-        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-        const ranges: [number, number][] = [];
-        for (const match of line.matchAll(regex)) {
+        for (const [i, raw] of lines.entries()) {
           if (expired()) {
             incomplete = true;
             break files;
           }
-          const start = match.index;
-          const end = start + match[0].length;
-          if (start === end || (options?.wholeWord && !options.wholeWord(line, { start, end })))
-            continue;
-          // Only a further eligible hit proves that an exact-size page is incomplete.
-          if (items.length >= pageSize || fileMatches >= maxPerFile) {
-            incomplete = true;
-            if (items.length >= pageSize) break files;
-            continue files;
+          const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+          const ranges: [number, number][] = [];
+          if (offsets) {
+            while (position < offsets.length && offsets[position]! < i) position += 3;
           }
-          const startByte = Buffer.byteLength(line.slice(0, start), "utf8");
-          ranges.push([startByte, startByte + Buffer.byteLength(match[0], "utf8")]);
-          // Hits beyond the preview qualify the line but do not require extra ranges.
-          if (end >= 512) break;
+          for (const { start, end } of lineRanges(line, literal, offsets, i, position)) {
+            if (expired()) {
+              incomplete = true;
+              break files;
+            }
+            if (start === end || (options?.wholeWord && !options.wholeWord(line, { start, end })))
+              continue;
+            // Only a further eligible hit proves that an exact-size page is incomplete.
+            if (items.length >= pageSize || fileMatches >= maxPerFile) {
+              incomplete = true;
+              if (items.length >= pageSize) break files;
+              continue files;
+            }
+            const startByte = Buffer.byteLength(line.slice(0, start), "utf8");
+            ranges.push([startByte, startByte + Buffer.byteLength(line.slice(start, end), "utf8")]);
+            // Hits beyond the preview qualify the line but do not require extra ranges.
+            if (end >= 512) break;
+          }
+          if (ranges.length > 0) {
+            fileMatches += 1;
+            items.push({
+              ...file,
+              size: buf.length,
+              isBinary: false,
+              lineNumber: i + 1,
+              col: ranges[0]![0],
+              byteOffset,
+              lineContent: line.slice(0, 512),
+              matchRanges: ranges,
+            });
+          }
+          byteOffset += Buffer.byteLength(raw, "utf8") + 1;
         }
-        if (ranges.length > 0) {
-          fileMatches += 1;
-          items.push({
-            ...file,
-            size: buf.length,
-            isBinary: false,
-            lineNumber: i + 1,
-            col: ranges[0]![0],
-            byteOffset,
-            lineContent: line.slice(0, 512),
-            matchRanges: ranges,
-          });
-        }
-        byteOffset += Buffer.byteLength(raw, "utf8") + 1;
       }
-    }
 
-    return okResult({
-      items,
-      incomplete,
-      totalMatched: items.length,
-      totalFilesSearched,
-      totalFiles: this.files.length,
-      filteredFileCount: totalFilesSearched,
-      nextCursor: null,
-      ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
-    });
+      return okResult({
+        items,
+        incomplete,
+        totalMatched: items.length,
+        totalFilesSearched,
+        totalFiles: this.files.length,
+        filteredFileCount: totalFilesSearched,
+        nextCursor: null,
+        ...(regexFallbackError !== undefined ? { regexFallbackError } : {}),
+      });
+    } finally {
+      worker?.close();
+    }
   }
 
   destroy(): void {

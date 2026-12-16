@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { afterEach, expect, it, vi } from "vite-plus/test";
 
-import { withWindowsWriteParent } from "./windowsWrite.ts";
+import { assertWindowsWriteSupport, withWindowsWriteParent } from "./windowsWrite.ts";
 
 const fs = vi.hoisted(() => ({ lstat: vi.fn(), mkdir: vi.fn(), realpath: vi.fn() }));
 vi.mock("node:fs/promises", async (original) => ({
@@ -38,6 +38,26 @@ function simulateWindows(reparse?: string) {
   fs.realpath.mockImplementation(async (name: string) => name);
   return { functions, handles, close };
 }
+
+it("probes and releases the Windows binding at startup without touching any paths", () => {
+  const { close, functions } = simulateWindows();
+  assertWindowsWriteSupport();
+  expect(close).toHaveBeenCalledOnce();
+  expect(functions.CreateFileW).not.toHaveBeenCalled();
+});
+
+it("fails startup when FFI exists but loading the Windows API is blocked", () => {
+  const native = process.getBuiltinModule;
+  vi.spyOn(process, "getBuiltinModule").mockImplementation(((id: string) =>
+    id === "node:ffi"
+      ? {
+          dlopen: () => {
+            throw new Error("Permission denied");
+          },
+        }
+      : native(id)) as typeof process.getBuiltinModule);
+  expect(assertWindowsWriteSupport).toThrow("node:ffi and kernel32.dll");
+});
 
 it("holds no-follow Windows directory handles until the write completes", async () => {
   const { functions, handles, close } = simulateWindows();
@@ -77,6 +97,7 @@ it("refuses Windows saves when the native directory guard is unavailable", async
   const native = process.getBuiltinModule;
   vi.spyOn(process, "getBuiltinModule").mockImplementation(((id: string) =>
     id === "node:ffi" ? undefined : native(id)) as typeof process.getBuiltinModule);
+  expect(assertWindowsWriteSupport).toThrow("node:ffi and kernel32.dll");
   const save = vi.fn();
   await expect(withWindowsWriteParent("C:\\work\\new.txt", save)).rejects.toThrow("node:ffi");
   expect(save).not.toHaveBeenCalled();

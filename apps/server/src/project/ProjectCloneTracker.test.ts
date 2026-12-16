@@ -305,6 +305,38 @@ describe("ProjectCloneTracker", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
+  it.effect.each(["failed", "cancelled"])(
+    "keeps Git's completed checkout when the service reports %s after Git exits",
+    (outcome) => {
+      const completed = Deferred.makeUnsafe<void>();
+      const harness = makeHarness({
+        clone: (_, options) =>
+          Effect.gen(function* () {
+            yield* options?.onCheckoutComplete ?? Effect.void;
+            yield* Deferred.succeed(completed, undefined);
+            if (outcome === "cancelled") return yield* Effect.never;
+            return yield* destinationError;
+          }),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Deferred.await(completed);
+        if (outcome === "cancelled") expect(yield* tracker.cancel(projectId)).toBe(true);
+        else
+          yield* tracker.stream.pipe(
+            Stream.takeUntil((clones) => clones[0]?.phase !== "running"),
+            Stream.runDrain,
+          );
+        expect((yield* tracker.get(projectId))?.phase).toBe(outcome);
+        expect(harness.cloned).toEqual([]);
+        expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain("clone completed");
+        yield* tracker.discardAfter(projectId, Effect.succeed({ id: projectId }));
+        expect(harness.discarded).toEqual([]);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
   it.effect("reports failed cleanup independently from cancellation", () => {
     const harness = makeHarness({
       clone: () => Effect.never,
@@ -381,29 +413,43 @@ describe("ProjectCloneTracker", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
-  it.effect("retains a refused discard for an authorized replay without relaunching git", () => {
-    let allowed = false;
-    const discarded: string[] = [];
-    const harness = makeHarness({
-      clone: () => Effect.never,
-      verify: () => (allowed ? Effect.void : Effect.fail(destinationError)),
-      discard: (path) => Effect.sync(() => void discarded.push(path)),
-    });
-    return Effect.gen(function* () {
-      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      yield* tracker.start(startInput, harness.hooks);
-      yield* Effect.yieldNow;
-      const deletion = Effect.succeed({ id: projectId });
-      yield* tracker.discardAfter(projectId, deletion);
-      expect(discarded).toEqual([]);
-      expect(yield* tracker.retry(projectId)).toBe(false);
-      allowed = true;
-      yield* tracker.discardAfter(projectId, deletion);
-      expect(discarded).toEqual([startInput.destinationPath]);
-      yield* tracker.discardAfter(projectId, deletion);
-      expect(discarded).toHaveLength(1);
-    }).pipe(Effect.provide(harness.layer));
-  });
+  it.effect.each(["verify", "discard"])(
+    "never touches a successor's checkout on deletion replay after %s fails",
+    (refusal) => {
+      let adopted = false;
+      let checks = 0;
+      const files = new Set([".git"]);
+      const harness = makeHarness({
+        clone: () => Effect.never,
+        verify: () =>
+          Effect.gen(function* () {
+            checks++;
+            if (!adopted && refusal === "verify") return yield* destinationError;
+          }),
+        discard: () =>
+          Effect.gen(function* () {
+            if (!adopted) return yield* destinationError;
+            files.clear();
+          }),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Effect.yieldNow;
+        const deletion = Effect.succeed({ id: projectId });
+        yield* tracker.discardAfter(projectId, deletion);
+        expect(yield* tracker.get(projectId)).toBeNull();
+        expect(yield* tracker.retry(projectId)).toBe(false);
+        // Ordinary project registration reuses the same directory and identity,
+        // without acquiring a new clone claim. The replay has full permission.
+        adopted = true;
+        files.add("uncommitted");
+        yield* tracker.discardAfter(projectId, deletion);
+        expect([...files]).toEqual([".git", "uncommitted"]);
+        expect(checks).toBe(1);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
 
   it.effect("a fresh clone into a failed clone's destination supersedes it", () => {
     let attempts = 0;
