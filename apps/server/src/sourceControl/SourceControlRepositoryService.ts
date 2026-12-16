@@ -491,9 +491,19 @@ export const make = Effect.gen(function* () {
       ),
       (worker, exit) => {
         const close = Fiber.await(worker).pipe(
-          Effect.flatMap((result) =>
-            Exit.isSuccess(result) ? Effect.promise(() => result.value.close()) : Effect.void,
-          ),
+          Effect.flatMap((result) => {
+            if (Exit.isFailure(result)) return Effect.void;
+            // Do not let a close defect skip the public name check or
+            // settlement after cleanup. Never retry a released descriptor.
+            return Effect.tryPromise({
+              try: () => result.value.close(),
+              catch: inspectionError(operation),
+            }).pipe(
+              Effect.catch(() =>
+                Effect.logWarning("Could not release a clone directory handle.", { operation }),
+              ),
+            );
+          }),
         );
         if (
           waitForClose === "background" ||

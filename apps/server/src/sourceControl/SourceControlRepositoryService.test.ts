@@ -1712,6 +1712,89 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
 );
 
+it.effect.each([
+  ["verification", 1],
+  ["discard", 2],
+  ["empty check", 3],
+  ["replacement", 1],
+] as const)("settles deletion despite a failed %s pin close", ([phase, failAt]) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+    const tracker = yield* ProjectCloneTracker.make.pipe(
+      Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+        ...service,
+        cloneRepository: () => Effect.never,
+      }),
+    );
+    const projectId = ProjectId.make("pin-close");
+    const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const destinationPath = path.join(parent, "checkout");
+    yield* tracker.start(
+      {
+        projectId,
+        title: "repo",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        destinationPath,
+        remoteUrl: CLONE_URLS.url,
+      },
+      { createProject: () => Effect.void, onCloned: () => Effect.void },
+    );
+    yield* Effect.yieldNow;
+    yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+    const partial = path.join(destinationPath, "partial");
+    yield* fs.writeFileString(partial, "original");
+
+    let count = 0;
+    let failed = false;
+    const open = verifiedFiles.openPinnedDirectory;
+    const spy = vi
+      .spyOn(verifiedFiles, "openPinnedDirectory")
+      .mockImplementation(async (...args) => {
+        const pin = await open(...args);
+        if (++count !== failAt) return pin;
+        return {
+          ...pin,
+          close: async () => {
+            await pin.close();
+            failed = true;
+            throw new Error("CloseHandle failed");
+          },
+        };
+      });
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+    if (phase === "replacement") {
+      const lookup = vi
+        .spyOn(verifiedFiles, "namedDirectoryMatches")
+        .mockImplementation(async () => !failed);
+      yield* Effect.addFinalizer(() => Effect.sync(() => lookup.mockRestore()));
+    }
+
+    const outcomes: Array<string | null> = [];
+    const result = yield* tracker.discardAfter(
+      projectId,
+      () =>
+        Effect.succeed({
+          projectId,
+          committed: true,
+          readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+          settleCleanup: (outcome: string | null) =>
+            Effect.sync(() => {
+              outcomes.push(outcome);
+            }),
+        }),
+      CommandId.make("delete-close"),
+    );
+    const expected = phase === "replacement" ? "unknown" : "removed";
+    assert.isTrue(failed);
+    assert.deepEqual(outcomes, [expected]);
+    assert.equal(result.cloneCleanup?.status, expected);
+    assert.isNull(yield* tracker.get(projectId));
+    assert.equal(yield* fs.exists(partial), phase === "replacement");
+  }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
+
 it.effect("never discards a destination occupied before Git starts", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
