@@ -163,6 +163,12 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       const originalOpen = open.getMockImplementation()!;
       const originalWrite = write.getMockImplementation()!;
       for (const create of [false, true]) {
+        const relativePath = create ? "docs/nested/new.txt" : "docs/keep.txt";
+        const control = yield* makeTempDir;
+        yield* writeTextFile(control, "docs/keep.txt", "permitted");
+        yield* service.writeFile({ cwd: control, relativePath, contents: "edited" });
+        expect(yield* fs.readFileString(path.join(control, relativePath))).toBe("edited");
+
         const cwd = yield* makeTempDir;
         const outside = yield* makeTempDir;
         yield* writeTextFile(cwd, "docs/keep.txt", "permitted");
@@ -185,7 +191,6 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           return originalWrite(name, ...args);
         });
         try {
-          const relativePath = create ? "docs/nested/new.txt" : "docs/keep.txt";
           const result = yield* service
             .writeFile({ cwd, relativePath, contents: "edited" })
             .pipe(Effect.exit);

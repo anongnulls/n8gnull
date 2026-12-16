@@ -4,6 +4,8 @@ import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  SourceControlProviderKind,
+  SourceControlRepositoryError,
   ProjectId,
   ProviderInstanceId,
   ProviderDriverKind,
@@ -34,6 +36,7 @@ import * as ServerConfig from "../../../config.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as Project from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
+import * as Repositories from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
@@ -1078,4 +1081,97 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
       message: expect.stringMatching(/scratch|no project/i),
     });
   }),
+);
+
+it.effect(
+  "MCP deletion scopes clone cleanup to the authorized project before removing its root",
+  () =>
+    Effect.gen(function* () {
+      const destinationPath = "/external/checkouts/demo";
+      const run = Effect.fnUntraced(function* (mode: RuntimeMode, registered: string) {
+        const harness = clientLaunchHarness({ runtimeModeCeiling: mode, launched: [] });
+        const { projectId } = harness;
+        const calls: unknown[] = [];
+        const repositories = Layer.mock(Repositories.SourceControlRepositoryService)({
+          prepareClone: () =>
+            Effect.succeed({
+              destinationPath,
+              destinationIdentity: "original",
+              remoteUrl: "https://example.com/demo.git",
+              cloneUrl: "https://example.com/demo.git",
+              repository: null,
+            }),
+          cloneRepository: () => Effect.never,
+          verifyCloneDestination: (destination, identity) =>
+            Effect.gen(function* () {
+              const grant = yield* yield* Repositories.CloneFilesystemAccess;
+              calls.push(["inspect", destination, identity, grant]);
+              if (grant === "full" || !grant.includes(destination)) {
+                return yield* new SourceControlRepositoryError({
+                  operation: "discardClone",
+                  provider: SourceControlProviderKind.make("unknown"),
+                  detail: "No destination grant",
+                });
+              }
+            }),
+          discardClone: (destination, identity) =>
+            Effect.gen(function* () {
+              const grant = yield* yield* Repositories.CloneFilesystemAccess;
+              calls.push(["discard", destination, identity, grant]);
+            }),
+        });
+        const tracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
+        yield* tracker.start(
+          {
+            projectId,
+            title: "demo",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            destinationPath,
+            remoteUrl: "https://example.com/demo.git",
+          },
+          { createProject: () => Effect.void, onCloned: () => Effect.void },
+        );
+        yield* Effect.yieldNow;
+        const dependencies = Layer.merge(
+          harness.dependencies,
+          Layer.mergeAll(
+            Layer.succeed(ProjectCloneTracker.ProjectCloneTracker, tracker),
+            Layer.mock(Project.ProjectService)({
+              getById: (id) =>
+                Effect.succeedSome({
+                  ...deletedProject(id),
+                  workspaceRoot: registered,
+                  deletedAt: null,
+                }),
+              delete: ({ projectId: id }) =>
+                Effect.sync(() => {
+                  calls.push("delete");
+                  return { ...deletedProject(id), workspaceRoot: registered };
+                }),
+            }),
+          ),
+        );
+        const toolkit = yield* ProjectToolkit.pipe(
+          Effect.provide(
+            McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+              Layer.provide(dependencies),
+            ),
+          ),
+        );
+        yield* toolkit
+          .handle("t3_project_delete", { projectId, force: true })
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        return calls;
+      });
+      expect(yield* run("full-access", destinationPath)).toEqual([
+        ["inspect", destinationPath, "original", [destinationPath]],
+        "delete",
+        ["discard", destinationPath, "original", [destinationPath]],
+      ]);
+      expect(yield* run("full-access", "/external/other")).toEqual([
+        ["inspect", destinationPath, "original", []],
+        "delete",
+      ]);
+      expect(yield* run("approval-required", destinationPath)).toEqual([]);
+    }),
 );
