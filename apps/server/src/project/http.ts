@@ -1,4 +1,5 @@
 import {
+  AuthFilesystemReadScope,
   AuthOrchestrationReadScope,
   AuthOrchestrationOperateScope,
   EnvironmentAuthenticatedPrincipal,
@@ -63,18 +64,25 @@ export const layer = HttpApiBuilder.group(
         "cleanupStatus",
         Effect.fn("environment.projects.cleanupStatus")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);
-          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          const session = yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
           yield* HttpEffect.appendPreResponseHandler((_request, response) =>
             Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
           );
-          // A deleted project no longer appears in the active workspace list.
-          return yield* projects
+          const report = yield* projects
             .getCleanupStatus(args.query.projectId)
             .pipe(
               Effect.catch((cause) =>
                 failEnvironmentInternal("project_cleanup_status_failed", cause),
               ),
             );
+          // Operators can recover a lost removal reply by ID. The former
+          // workspace path is separate filesystem metadata.
+          if (report.cloneCleanup === null || session.scopes.has(AuthFilesystemReadScope))
+            return report;
+          return {
+            projectState: report.projectState,
+            cloneCleanup: { status: report.cloneCleanup.status },
+          };
         }),
       )
       .handle(

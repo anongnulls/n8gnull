@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   type AuthEnvironmentScope,
+  AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -116,6 +117,56 @@ it.effect("requires operate access to read only the cleanup report by project ID
       expect(reads).toEqual(["removed:id", "no-report"]);
     }),
   ),
+);
+
+it.effect.each(["removed", "refused", "failed"] as const)(
+  "requires filesystem read permission for the former checkout path when cleanup was %s",
+  (status) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const scopes = new Set<AuthEnvironmentScope>([AuthOrchestrationOperateScope]);
+        const destinationPath = "/former/checkout";
+        const handler = yield* projectHandler(
+          scopes,
+          Layer.mergeAll(
+            Layer.mock(ProjectStore.ProjectStoreV2)({}),
+            Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+            Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({}),
+            Layer.mock(ProjectService.ProjectService)({
+              getCleanupStatus: () =>
+                Effect.succeed({
+                  projectState: "deleted" as const,
+                  cloneCleanup: { status, destinationPath },
+                }),
+            }),
+          ),
+        );
+        const read = Effect.promise(() =>
+          handler(new Request("http://localhost/api/projects/cleanup-status?projectId=former")),
+        );
+        const report = Effect.gen(function* () {
+          const response = yield* read;
+          expect(response.status).toBe(200);
+          expect(response.headers.get("cache-control")).toBe("no-store");
+          return yield* Effect.promise(() => response.json());
+        });
+        const statusOnly = { projectState: "deleted", cloneCleanup: { status } };
+        expect(yield* report).toEqual(statusOnly);
+        scopes.add(AuthOrchestrationReadScope);
+        scopes.add(AuthFilesystemWriteScope);
+        expect(yield* report).toEqual(statusOnly);
+        scopes.clear();
+        scopes.add(AuthFilesystemReadScope);
+        expect((yield* read).status).toBe(403);
+        scopes.add(AuthOrchestrationOperateScope);
+        expect(yield* report).toEqual({
+          projectState: "deleted",
+          cloneCleanup: { status, destinationPath },
+        });
+        scopes.delete(AuthFilesystemReadScope);
+        expect(yield* report).toEqual(statusOnly);
+      }),
+    ),
 );
 
 it.effect("rejects HTTP removal of an attempt that changed without acquiring a cleanup grant", () =>
