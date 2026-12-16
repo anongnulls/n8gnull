@@ -2073,3 +2073,57 @@ it.effect("never creates a planned project root inside pending cleanup, even on 
     assert.isFalse(yield* fs.exists(nested));
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
+
+it.effect.each(["moved", "redirected", "rejected", "other project", "other operation"] as const)(
+  "checks the original receipt before creating any directory on %s replay",
+  (scenario) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const service = yield* ProjectService.make.pipe(Effect.provide(WorkspacePaths.layer));
+      const input = {
+        projectId: ProjectId.make("original"),
+        commandId: CommandId.make("create-original"),
+        title: "Original",
+        workspaceRoot: path.join(parent, "original"),
+        createWorkspaceRootIfMissing: true,
+      };
+      yield* service.create(input);
+      const other = ProjectId.make("other");
+      const missing = path.join(parent, "missing");
+      if (scenario === "moved") {
+        const moved = path.join(parent, "moved");
+        yield* fs.rename(input.workspaceRoot, moved);
+        assert.equal((yield* service.create(input)).id, input.projectId);
+        assert.isFalse(yield* fs.exists(input.workspaceRoot));
+        assert.isTrue(yield* fs.exists(moved));
+        return;
+      }
+      const replay = { ...input, workspaceRoot: missing };
+      if (scenario === "redirected") {
+        assert.equal((yield* service.create(replay)).workspaceRoot, input.workspaceRoot);
+      } else if (scenario === "rejected") {
+        const conflict = { ...input, projectId: other, commandId: CommandId.make("conflict") };
+        const first = yield* Effect.flip(service.create(conflict));
+        assert.equal(first._tag, "ProjectConflictError");
+        assert.deepEqual(
+          yield* Effect.flip(service.create({ ...conflict, workspaceRoot: missing })),
+          first,
+        );
+      } else if (scenario === "other project") {
+        assert.equal(
+          (yield* Effect.flip(service.create({ ...replay, projectId: other })))._tag,
+          "ProjectOperationError",
+        );
+      } else {
+        const commandId = CommandId.make("update-original");
+        yield* service.update({ projectId: input.projectId, commandId, title: "Updated" });
+        assert.equal(
+          (yield* Effect.flip(service.create({ ...replay, commandId })))._tag,
+          "ProjectOperationError",
+        );
+      }
+      assert.isFalse(yield* fs.exists(missing));
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);

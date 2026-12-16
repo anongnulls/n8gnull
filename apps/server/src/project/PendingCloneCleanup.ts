@@ -11,8 +11,6 @@ import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
 // reservation until the worker actually exits, even after its caller times out.
 const pending = new Set<{ path: string; identity: string }>();
 
-export const hasPendingCleanup = () => pending.size !== 0;
-
 export function reserveCleanup(path: string, identity: string) {
   const reservation = { path, identity };
   pending.add(reservation);
@@ -38,7 +36,7 @@ export function cleanupPending(path: string, identity?: string) {
 // Windows pins already deny renames of the original directory chain.
 export const cleanupPendingAtPath = (path: string): Effect.Effect<boolean> =>
   Effect.suspend(() => {
-    if (!hasPendingCleanup()) return Effect.succeed(false);
+    if (pending.size === 0) return Effect.succeed(false);
     if (cleanupPending(path)) return Effect.succeed(true);
     return Effect.tryPromise({
       try: async (signal) => {

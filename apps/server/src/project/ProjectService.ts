@@ -50,7 +50,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { cleanupPending, cleanupPendingAtPath, hasPendingCleanup } from "./PendingCloneCleanup.ts";
+import { cleanupPending, cleanupPendingAtPath } from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
@@ -739,9 +739,9 @@ export const make = Effect.gen(function* () {
   const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
     function* (input) {
       yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
-      // A replay can read the prior result without recreating a directory
-      // while cleanup is still running at the original checkout.
-      if (input.createWorkspaceRootIfMissing && hasPendingCleanup()) {
+      // Normalizing a missing root can create directories. Resolve any
+      // existing command receipt before allowing that filesystem change.
+      if (input.createWorkspaceRootIfMissing) {
         const previous = yield* eventSink.readProjectReceipt(input.commandId).pipe(
           Effect.mapError(
             (cause) =>
