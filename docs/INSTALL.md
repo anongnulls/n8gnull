@@ -136,6 +136,16 @@ Additional targeted checks (optional):
 
 ## 5. Upgrading and rebuilding
 
+### Protect the profile before upgrading
+
+The first server start can commit database migrations before the app becomes usable. The macOS replacement script keeps the previous app bundle, but it does not save a matching profile. After migration `135_ProjectCloneCleanup`, managed-service preflight blocks a server that supports only migrations through 134. Swapping the bundle back leaves the migrated database and the separately installed service CLI in place. The managed service checks compatibility even when the migration runner would skip a later entry.
+
+1. Find the profile on the **server host**. Check any explicit `--base-dir` or `N8GNULL_HOME` setting. The default is `~/.n8gnull`. If you use a managed service, check `n8gnull service status` and record its CLI and profile.
+2. Quit the app and stop all servers using that profile before upgrading. Keep the service manager from restarting them during backup and recovery.
+3. Save a private, consistent copy of the **entire stopped profile** outside that directory. Preserve permissions, settings, attachments and all SQLite files together, including any WAL and shared-memory sidecars. Keep the matching app and server build. Check that the copy contains your expected data before upgrading.
+
+### Rebuild from source
+
 `n8gnull` has no built-in updater. Update by pulling source changes and rebuilding:
 
 ```sh
@@ -163,6 +173,24 @@ Useful flags:
 - `--arch arm64|x64` — target a specific macOS architecture.
 
 When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictly in non-destructive mode: it installs only into an empty path and never replaces, quits, registers, or launches an app.
+
+### Recover if startup fails after migration
+
+Keep all writers stopped and preserve the upgraded profile separately. Choose one recovery path.
+
+- **Keep newer writes.** Use a working server build that supports the recorded migration history and installed launcher protocol. For a profile through migration 135, use a build containing that migration. Run preflight on the upgraded profile before resuming the service.
+- **Return to the previous build.** Restore the complete pre-upgrade copy into the original, now empty profile location. Use its matching app and server build. **The restored copy excludes all writes made after the backup.** Keep the upgraded profile for any later recovery. Do not mix files from different snapshots or edit the migration ledger.
+
+Two builds can report the same version and support different migrations. Run the candidate server CLI from the root of its built checkout. This example assumes a standard production profile and a protocol 4 launcher. Set `profile` to the actual profile path and use the installed launcher's protocol if it differs.
+
+```sh
+profile="${N8GNULL_HOME:-$HOME/.n8gnull}"
+db="$profile/userdata/statev2.sqlite"
+test -s "$db" && node apps/server/dist/bin.mjs __service-preflight \
+  --database-path "$db" --launcher-protocol 4
+```
+
+Check for `"status":"ready"` in the JSON. A blocked result can also exit successfully, and a missing database is treated as a fresh install. Stop if the expected database is absent or preflight is blocked. Once ready, use the matching CLI to repair the managed service with `n8gnull service install` if needed. Start the server and verify your projects, history and attachments before resuming normal use.
 
 ## 6. Uninstalling cleanly
 

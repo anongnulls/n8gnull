@@ -239,7 +239,7 @@ it.effect("a retry finishes saving project actions after a settings write failur
     const service = yield* ProjectService.make.pipe(
       Effect.provideService(ServerSettings.ServerSettingsService, {
         ...settings,
-        updateSettings: (patch) =>
+        saveProjectDefaults: (...args) =>
           Effect.suspend(() => {
             if (failWrite) {
               failWrite = false;
@@ -251,7 +251,7 @@ it.effect("a retry finishes saving project actions after a settings write failur
                 }),
               );
             }
-            return settings.updateSettings(patch);
+            return settings.saveProjectDefaults(...args);
           }),
       }),
     );
@@ -1836,8 +1836,8 @@ it.effect.each(["create", "update"] as const)(
         Effect.provideService(ServerSettings.ServerSettingsService, {
           ...settings,
           // Simulate cleanup starting after the settings write but before SQL.
-          updateSettings: (patch) =>
-            settings.updateSettings(patch).pipe(
+          saveProjectDefaults: (...args) =>
+            settings.saveProjectDefaults(...args).pipe(
               Effect.tap(() =>
                 Effect.gen(function* () {
                   attempted = true;
@@ -1876,6 +1876,122 @@ it.effect.each(["create", "update"] as const)(
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect.each(["create", "update"] as const)(
+  "undoes a tentative %s when a different project wins the same command receipt",
+  (action) =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("tentative");
+      const winner = ProjectId.make("other");
+      const commandId = CommandId.make("shared");
+      const sink = yield* EventSink.EventSinkV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const previous = { defaultThreadEnvMode: "local" as const };
+      if (action === "update") {
+        yield* (yield* ProjectService.make).create({
+          projectId,
+          title: "Previous",
+          workspaceRoot: "/previous",
+          commandId: CommandId.make("initial-create"),
+        });
+        yield* settings.updateSettings({ projectSettingsOverrides: { [projectId]: previous } });
+      }
+      let writes = 0;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          saveProjectDefaults: (...args) =>
+            settings.saveProjectDefaults(...args).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  writes++;
+                  yield* sink
+                    .commitRejectedProjectCommand({
+                      projectId: winner,
+                      commandId,
+                      commandType: "project.create",
+                      rejectedAt: yield* DateTime.now,
+                      error: "conflict",
+                    })
+                    .pipe(Effect.orDie);
+                }),
+              ),
+            ),
+        }),
+      );
+      const input = {
+        projectId,
+        commandId,
+        title: "Tentative",
+        workspaceRoot: "/tentative",
+        scripts: [],
+      };
+      const apply =
+        action === "create"
+          ? service.create(input)
+          : service.update({ ...input, defaultThreadEnvMode: null });
+      for (let i = 0; i < 2; i++) {
+        assert.equal((yield* Effect.flip(apply))._tag, "ProjectOperationError");
+        assert.deepEqual(
+          (yield* settings.getSettings).projectSettingsOverrides[projectId],
+          action === "create" ? undefined : previous,
+        );
+        assert.equal(
+          Option.getOrUndefined(yield* service.getById(projectId))?.workspaceRoot,
+          action === "create" ? undefined : "/previous",
+        );
+        assert.equal(
+          Option.getOrThrow(yield* sink.readProjectReceipt(commandId)).projectId,
+          winner,
+        );
+      }
+      assert.equal(writes, 1);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect.each(["commit", "reject"] as const)(
+  "uses the latest project overrides when a concurrent edit precedes the settings write on %s",
+  (outcome) =>
+    Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projectId = ProjectId.make("write-order");
+      yield* (yield* ProjectService.make).create({
+        commandId: CommandId.make("initial"),
+        projectId,
+        title: "Project",
+        workspaceRoot: "/previous",
+      });
+      const sql = yield* SqlClient.SqlClient;
+      if (outcome === "reject") {
+        yield* sql`CREATE TRIGGER reject_update BEFORE UPDATE ON projection_projects
+        WHEN NEW.project_id = 'write-order'
+        BEGIN SELECT RAISE(ABORT, 'rejected'); END`;
+      }
+      const current = { defaultAutoPull: true, defaultThreadEnvMode: "worktree" as const };
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          saveProjectDefaults: (...args) =>
+            settings
+              .updateSettings({ projectSettingsOverrides: { [projectId]: current } })
+              .pipe(Effect.andThen(settings.saveProjectDefaults(...args))),
+        }),
+      );
+      const move = service.update({
+        commandId: CommandId.make("move"),
+        projectId,
+        workspaceRoot: "/changed",
+        scripts: [],
+        defaultThreadEnvMode: null,
+      });
+      if (outcome === "reject") assert.isTrue(yield* Effect.isFailure(move));
+      else assert.equal((yield* move).workspaceRoot, "/changed");
+      assert.deepEqual(
+        (yield* settings.getSettings).projectSettingsOverrides[projectId],
+        outcome === "reject" ? current : { defaultAutoPull: true, defaultProjectScripts: [] },
+      );
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect.each(["create", "update", "later edit"] as const)(
   "preserves settings on a late %s refusal when a pending checkout moves",
   (scenario) =>
@@ -1907,8 +2023,8 @@ it.effect.each(["create", "update", "later edit"] as const)(
       const service = yield* ProjectService.make.pipe(
         Effect.provideService(ServerSettings.ServerSettingsService, {
           ...settings,
-          updateSettings: (...args) =>
-            settings.updateSettings(...args).pipe(
+          saveProjectDefaults: (...args) =>
+            settings.saveProjectDefaults(...args).pipe(
               Effect.tap(() =>
                 Effect.gen(function* () {
                   if (moved) return;
@@ -2088,7 +2204,7 @@ it.effect(
       const service = yield* ProjectService.make.pipe(
         Effect.provideService(ServerSettings.ServerSettingsService, {
           ...settings,
-          updateSettings: (patch) =>
+          saveProjectDefaults: (...args) =>
             Effect.gen(function* () {
               if (serviceRef !== null) {
                 observedDuringBeforeCommit.push(yield* serviceRef.topologyRevision);
@@ -2101,7 +2217,7 @@ it.effect(
                   cause: new Error("Temporary settings write failure"),
                 });
               }
-              return yield* settings.updateSettings(patch);
+              return yield* settings.saveProjectDefaults(...args);
             }),
         }),
         Effect.provideService(EventSink.EventSinkV2, {

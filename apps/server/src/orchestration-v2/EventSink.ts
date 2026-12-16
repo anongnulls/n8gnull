@@ -1085,6 +1085,8 @@ const layerBase: Layer.Layer<
             const existing = yield* checkProjectCommandReceipt(input.commandId);
             if (Option.isSome(existing)) return { receipt: existing.value, committed: false };
             yield* beforeCommit;
+            // Keep the command result as the scope exit. A receipt can be
+            // claimed after preflight, returning normally with committed=false.
             return yield* commit;
           }).pipe(Effect.scoped),
         );

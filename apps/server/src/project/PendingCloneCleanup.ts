@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Real paths use the host filesystem's separator.
 import * as NodePath from "node:path";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isSameOrInsideProjectPath } from "@t3tools/shared/path";
@@ -16,6 +17,7 @@ type Target = {
 type Reservation = Target & {
   kind: "cleanup" | "direct" | "project" | "tracked";
   owner?: object;
+  pendingOwner?: object;
   release?: () => void;
   inactive?: boolean;
   replaced?: boolean;
@@ -50,14 +52,26 @@ function install(entry: Reservation) {
   return entry.release;
 }
 
-function held(target: Target, kind: Reservation["kind"]) {
-  for (const entry of reservations) if (entry.kind === kind && overlaps(entry, target)) return true;
+// Only the original worker may continue while its project deletion is
+// uncommitted. A path, project ID or receipt cannot confer this exemption.
+export const CurrentCloneOwner = Context.Reference<object | null>("t3/project/CurrentCloneOwner", {
+  defaultValue: () => null,
+});
+
+function held(target: Target, kind: Reservation["kind"], owner: object | null = null) {
+  for (const entry of reservations)
+    if (entry.kind === kind && entry.pendingOwner !== owner && overlaps(entry, target)) return true;
   return false;
 }
 
 export function cleanupPending(path: string, identity?: string) {
   return held(identity === undefined ? { path } : { path, identity }, "cleanup");
 }
+
+export const cleanupPendingNow = (path: string, identity?: string) =>
+  Effect.map(CurrentCloneOwner, (owner) =>
+    held(identity === undefined ? { path } : { path, identity }, "cleanup", owner),
+  );
 
 // A fresh clone may have missing tail components. Retain the physical
 // ancestors so a moved checkout cannot be addressed as a new subdirectory.
@@ -103,21 +117,26 @@ const resolveTarget = (path: string): Effect.Effect<Target | null> =>
   );
 
 export const cleanupPendingAtPath = (path: string): Effect.Effect<boolean> =>
-  Effect.suspend(() => {
-    if (!Array.from(reservations).some((entry) => entry.kind === "cleanup"))
+  Effect.flatMap(CurrentCloneOwner, (owner) => {
+    if (
+      !Array.from(reservations).some(
+        (entry) => entry.kind === "cleanup" && entry.pendingOwner !== owner,
+      )
+    )
       return Effect.succeed(false);
-    if (cleanupPending(path)) return Effect.succeed(true);
-    return resolveTarget(path).pipe(Effect.map((target) => !target || held(target, "cleanup")));
+    if (held({ path }, "cleanup", owner)) return Effect.succeed(true);
+    return resolveTarget(path).pipe(
+      Effect.map((target) => !target || held(target, "cleanup", owner)),
+    );
   });
 
-export const reserveProjectRoot = (path: string) =>
-  resolveTarget(path).pipe(
-    Effect.map((target) =>
-      !target || held(target, "cleanup") ? null : install({ ...target, kind: "project" }),
-    ),
-  );
+export const reserveProjectRoot = Effect.fnUntraced(function* (path: string) {
+  const owner = yield* CurrentCloneOwner;
+  const target = yield* resolveTarget(path);
+  return !target || held(target, "cleanup", owner) ? null : install({ ...target, kind: "project" });
+});
 
-function takeCleanup(target: Target, owner?: object) {
+function takeCleanup(target: Target, owner?: object, pendingDelete = false) {
   for (const entry of reservations) {
     if (owner && entry.owner === owner) {
       if (entry.replaced) return null;
@@ -125,7 +144,11 @@ function takeCleanup(target: Target, owner?: object) {
     }
     if (!entry.inactive && overlaps(target, entry)) return null;
   }
-  return install({ ...target, kind: "cleanup" });
+  return install({
+    ...target,
+    kind: "cleanup",
+    ...(pendingDelete && owner ? { pendingOwner: owner } : {}),
+  });
 }
 
 export function ownsCleanup(release: () => void, path: string, identity: string) {
@@ -144,10 +167,12 @@ export const tryReserveCleanup = (
   path: string,
   identity: string,
   owner?: object,
-  cancellable = false,
+  pendingDelete = false,
 ) =>
-  (cancellable ? Effect.interruptible(resolveTarget(path)) : resolveTarget(path)).pipe(
-    Effect.map((target) => (target ? takeCleanup({ ...target, identity }, owner) : null)),
+  (pendingDelete ? Effect.interruptible(resolveTarget(path)) : resolveTarget(path)).pipe(
+    Effect.map((target) =>
+      target ? takeCleanup({ ...target, identity }, owner, pendingDelete) : null,
+    ),
   );
 
 export function reserveCleanup(path: string, identity: string) {
@@ -157,14 +182,65 @@ export function reserveCleanup(path: string, identity: string) {
 }
 
 export function finishCheckout(owner: object) {
-  for (const entry of reservations) if (entry.owner === owner) entry.inactive = true;
+  for (const entry of reservations) {
+    if (entry.owner === owner) entry.inactive = true;
+    if (entry.pendingOwner === owner) delete entry.pendingOwner;
+  }
 }
 
-function allowedClone(entry: Reservation) {
+function allowedClone(entry: Reservation, candidate: Target = entry) {
   for (const other of reservations)
-    if (other !== entry && !other.inactive && other.kind !== "project" && overlaps(entry, other))
+    if (
+      other !== entry &&
+      !other.inactive &&
+      other.kind !== "project" &&
+      !(entry.owner && other.pendingOwner === entry.owner) &&
+      overlaps(candidate, other)
+    )
       return false;
   return true;
+}
+
+// Each open (including a fallback transport) has a separate traversal.
+// Check each pinned parent before creating a missing child. At admission
+// publish the leaf and its chain together, without an intervening await.
+function cloneTraversal(entry: Reservation) {
+  const ancestors = new Set<string>();
+  return {
+    onParent(identity: string) {
+      ancestors.add(identity);
+      if (!allowedClone(entry, { ...entry, ancestors }))
+        throw new Error("Clone destination is in use.");
+    },
+    bind(identity: string) {
+      if (
+        !reservations.has(entry) ||
+        entry.inactive ||
+        !allowedClone(entry, { ...entry, identity, ancestors })
+      )
+        return false;
+      entry.identity = identity;
+      entry.ancestors = ancestors;
+      if (entry.owner) return true;
+      // The old attempt must never reclaim a successor's files, even if
+      // the direct clone exits before the original deletion probe settles.
+      for (const other of reservations)
+        if (other.inactive && overlaps(entry, other)) other.replaced = true;
+      return true;
+    },
+  };
+}
+
+export function reopenCloneDestination(path: string, identity: string, owner: object | null) {
+  for (const entry of reservations)
+    if (
+      !entry.inactive &&
+      entry.path === path &&
+      entry.identity === identity &&
+      (owner ? entry.kind === "tracked" && entry.owner === owner : entry.kind === "direct")
+    )
+      return cloneTraversal(entry);
+  return null;
 }
 
 export const reserveCloneDestination = Effect.fnUntraced(function* (path: string, owner?: object) {
@@ -177,17 +253,5 @@ export const reserveCloneDestination = Effect.fnUntraced(function* (path: string
     Effect.sync(() => (allowedClone(entry) ? install(entry) : null)),
     (release) => Effect.sync(() => release?.()),
   );
-  if (!release) return null;
-  return {
-    bind(identity: string) {
-      entry.identity = identity;
-      if (!allowedClone(entry)) return false;
-      if (owner) return true;
-      // The old attempt must never reclaim a successor's files, even if
-      // the direct clone exits before the original deletion probe settles.
-      for (const other of reservations)
-        if (other.inactive && overlaps(entry, other)) other.replaced = true;
-      return true;
-    },
-  };
+  return release ? cloneTraversal(entry) : null;
 });

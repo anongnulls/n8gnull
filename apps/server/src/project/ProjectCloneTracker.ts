@@ -42,7 +42,12 @@ import {
 } from "../workspace/darwinDirectory.ts";
 import { nativeDirectoryWarning } from "../workspace/nativeDirectorySupport.ts";
 import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
-import { cleanupPending, finishCheckout, tryReserveCleanup } from "./PendingCloneCleanup.ts";
+import {
+  CurrentCloneOwner,
+  cleanupPending,
+  finishCheckout,
+  tryReserveCleanup,
+} from "./PendingCloneCleanup.ts";
 import type { ProjectConflictError } from "./ProjectService.ts";
 import { cutGraphemes } from "./WorktreeSetupTracker.ts";
 
@@ -426,7 +431,10 @@ export const make = Effect.gen(function* () {
     const current = yield* Ref.get(clones);
     const tracked = current.get(projectId);
     if (!tracked) return;
-    const fiber = yield* runClone(projectId, tracked).pipe(Effect.forkIn(cloneScope));
+    const fiber = yield* runClone(projectId, tracked).pipe(
+      Effect.provideService(CurrentCloneOwner, tracked.destinationScope),
+      Effect.forkIn(cloneScope),
+    );
     yield* Ref.update(clones, (map) => {
       const existing = map.get(projectId);
       if (!existing) return map;

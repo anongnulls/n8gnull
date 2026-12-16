@@ -26,6 +26,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -50,7 +51,11 @@ import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { cleanupPending, cleanupPendingAtPath, reserveProjectRoot } from "./PendingCloneCleanup.ts";
+import {
+  cleanupPendingNow,
+  cleanupPendingAtPath,
+  reserveProjectRoot,
+} from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
@@ -513,7 +518,8 @@ export const make = Effect.gen(function* () {
         ? options.verifyWorkspaceRoot
         : available.pipe(
             Effect.andThen(options.verifyWorkspaceRoot ?? Effect.void),
-            Effect.andThen(() => requireAvailable(cleanupPending(workspaceRoot))),
+            Effect.andThen(cleanupPendingNow(workspaceRoot)),
+            Effect.flatMap(requireAvailable),
           );
     const planAndCommit = Effect.gen(function* () {
       const project = Option.getOrUndefined(yield* readRow(projectId, { includeDeleted: true }));
@@ -709,60 +715,42 @@ export const make = Effect.gen(function* () {
     input.defaultThreadEnvMode === undefined &&
     input.autoPull === undefined
       ? Effect.void
-      : serverSettings.getSettings.pipe(
-          // A patch replaces the project's whole entry, so its other overrides are carried over.
-          Effect.flatMap(({ projectSettingsOverrides }) => {
-            const entry = {
-              ...projectSettingsOverrides[projectId],
-              ...(input.scripts === undefined ? {} : { defaultProjectScripts: input.scripts }),
-              ...(input.defaultModelSelection == null
-                ? {}
-                : { defaultModelSelection: input.defaultModelSelection }),
-              ...(input.defaultThreadEnvMode == null
-                ? {}
-                : { defaultThreadEnvMode: input.defaultThreadEnvMode }),
-              ...(input.autoPull === undefined ? {} : { defaultAutoPull: input.autoPull }),
-            };
-            // A cleared project default inherits the machine's setting again.
-            if (input.defaultModelSelection === null) delete entry.defaultModelSelection;
-            if (input.defaultThreadEnvMode === null) delete entry.defaultThreadEnvMode;
-            // The reservation excludes new cleanups, but an existing one can
-            // move onto the selected path while settings are being written.
-            return Effect.acquireRelease(
-              serverSettings.updateSettings({
-                projectSettingsOverrides: { [projectId]: entry },
-              }),
-              (saved, exit) =>
-                Exit.isSuccess(exit)
+      : serverSettings
+          .saveProjectDefaults(projectId, {
+            ...(input.scripts === undefined ? {} : { defaultProjectScripts: input.scripts }),
+            ...(input.defaultModelSelection === undefined
+              ? {}
+              : { defaultModelSelection: input.defaultModelSelection ?? undefined }),
+            ...(input.defaultThreadEnvMode === undefined
+              ? {}
+              : { defaultThreadEnvMode: input.defaultThreadEnvMode ?? undefined }),
+            ...(input.autoPull === undefined ? {} : { defaultAutoPull: input.autoPull }),
+          })
+          .pipe(
+            Effect.flatMap((undo) =>
+              Effect.addFinalizer((exit) =>
+                Exit.isSuccess(exit) &&
+                Predicate.hasProperty(exit.value, "committed") &&
+                exit.value.committed === true
                   ? Effect.void
-                  : serverSettings
-                      .updateSettings(
-                        {
-                          projectSettingsOverrides: {
-                            [projectId]: projectSettingsOverrides[projectId] ?? null,
-                          },
-                        },
-                        { projectId, written: saved.projectSettingsOverrides[projectId] },
-                      )
-                      .pipe(
-                        Effect.catch(() =>
-                          Effect.logWarning(
-                            "Could not restore project defaults after a failed command.",
-                          ),
+                  : undo.pipe(
+                      Effect.catch(() =>
+                        Effect.logWarning(
+                          "Could not restore project defaults after a failed command.",
                         ),
                       ),
-            );
-          }),
-          Effect.asVoid,
-          Effect.mapError(
-            (cause) =>
-              new ProjectOperationError({
-                operation: "dispatch-project-command",
-                projectId,
-                cause,
-              }),
-          ),
-        );
+                    ),
+              ),
+            ),
+            Effect.mapError(
+              (cause) =>
+                new ProjectOperationError({
+                  operation: "dispatch-project-command",
+                  projectId,
+                  cause,
+                }),
+            ),
+          );
 
   const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
     function* (input) {

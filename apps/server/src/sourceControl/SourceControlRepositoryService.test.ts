@@ -39,6 +39,12 @@ import { makeGitVcsDriverCore } from "../vcs/GitVcsDriverCore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
+import {
+  cleanupPending,
+  cleanupPendingAtPath,
+  reserveCloneDestination,
+  reserveProjectRoot,
+} from "../project/PendingCloneCleanup.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
 
@@ -2095,7 +2101,6 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       const path = yield* Path.Path;
       const parent = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({
-          directory: HostProcess.Platform.defaultValue() === "linux" ? "/dev/shm" : process.cwd(),
           prefix: "nested-failure-",
         }),
       );
@@ -2189,7 +2194,6 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       const path = yield* Path.Path;
       const parent = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({
-          directory: HostProcess.Platform.defaultValue() === "linux" ? "/dev/shm" : process.cwd(),
           prefix: "darwin-cwd-",
         }),
       );
@@ -2900,11 +2904,7 @@ it.effect("does not start an empty check after a timed-out removal returns an er
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const parent = yield* fs.realPath(
-      yield* fs.makeTempDirectoryScoped({
-        directory: HostProcess.Platform.defaultValue() === "linux" ? "/dev/shm" : process.cwd(),
-      }),
-    );
+    const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     const destinationPath = path.join(parent, "clone");
     const entered = Deferred.makeUnsafe<void>();
     const gate = Deferred.makeUnsafe<void>();
@@ -2974,4 +2974,245 @@ it.effect("does not start an empty check after a timed-out removal returns an er
     ),
     Effect.provide(NodeServices.layer),
   ),
+);
+
+it.effect.each(["rejected", "committed", "completed"] as const)(
+  "a pending Remove permits only its running clone (%s)",
+  (phase) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const destinationPath = path.join(parent, "checkout");
+      const projectId = ProjectId.make("pending-remove");
+      const input = {
+        projectId,
+        title: "checkout",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        destinationPath,
+        remoteUrl: CLONE_URLS.url,
+      };
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const ready = Deferred.makeUnsafe<void>();
+      const events: string[] = [];
+      const open = verifiedFiles.openPinnedDirectory;
+      let opens = 0;
+      const spy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          if (args[0] === destinationPath && ++opens === 3) {
+            entered.resolve();
+            await gate.promise;
+          }
+          return open(...args);
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          gate.resolve();
+          spy.mockRestore();
+        }),
+      );
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+        Effect.provide(
+          layer({
+            git: {
+              execute: (options) =>
+                Effect.gen(function* () {
+                  events.push("git");
+                  yield* fs.makeDirectory(path.join(destinationPath, ".git")).pipe(Effect.orDie);
+                  if (phase === "committed") {
+                    yield* options.onProcessExit?.(1) ?? Effect.void;
+                    return yield* Deferred.succeed(ready, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.ensuring(Effect.sync(() => void events.push("stop"))),
+                    );
+                  }
+                  yield* options.onProcessExit?.(0) ?? Effect.void;
+                  return processOutput();
+                }),
+            },
+          }),
+        ),
+      );
+      const tracker = yield* ProjectCloneTracker.make.pipe(
+        Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+          ...service,
+          discardClone: (...args) =>
+            Effect.suspend(() => {
+              events.push("cleanup");
+              return service.discardClone(...args);
+            }),
+        }),
+      );
+      yield* tracker.start(input, {
+        createProject: () => Effect.void,
+        onCloned: () =>
+          Effect.gen(function* () {
+            assert.isFalse(yield* cleanupPendingAtPath(destinationPath));
+            const release = yield* reserveProjectRoot(destinationPath);
+            assert.isNotNull(release);
+            release?.();
+            events.push("finalize");
+            yield* Deferred.succeed(ready, undefined);
+          }),
+      });
+      yield* Effect.promise(() => entered.promise);
+      const result = yield* tracker
+        .discardAfter(
+          projectId,
+          () =>
+            Effect.gen(function* () {
+              assert.isTrue(cleanupPending(destinationPath));
+              assert.isTrue(yield* Effect.isFailure(service.cloneRepository(input)));
+              assert.isNull(yield* reserveProjectRoot(destinationPath));
+              gate.resolve();
+              const started = yield* Deferred.await(ready).pipe(
+                Effect.timeoutOption("1 second"),
+                TestClock.withLive,
+              );
+              assert.equal(started._tag, "Some");
+              if (phase === "rejected") return yield* Effect.fail("write failed");
+              events.push("commit");
+              return {
+                projectId,
+                committed: true,
+                readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+              };
+            }),
+          CommandId.make("delete"),
+        )
+        .pipe(Effect.match({ onFailure: (error) => error, onSuccess: () => "ok" }));
+      assert.equal(result, phase === "rejected" ? "write failed" : "ok");
+      assert.isFalse(cleanupPending(destinationPath));
+      assert.equal(yield* fs.exists(path.join(destinationPath, ".git")), phase !== "committed");
+      assert.deepEqual(
+        events,
+        phase === "committed"
+          ? ["git", "commit", "stop", "cleanup"]
+          : phase === "completed"
+            ? ["git", "finalize", "commit"]
+            : ["git", "finalize"],
+      );
+      if (phase === "rejected") {
+        const done = yield* tracker.stream.pipe(
+          Stream.filter((snapshots) => snapshots[0]?.phase === "done"),
+          Stream.runHead,
+          Effect.timeoutOption("1 second"),
+          TestClock.withLive,
+        );
+        assert.equal(done._tag, "Some");
+        assert.isUndefined((yield* tracker.get(projectId))?.retryBlocked);
+      }
+    }).pipe(
+      Effect.provideService(
+        SourceControlRepositoryService.CloneFilesystemAccess,
+        Effect.succeed("full"),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "rechecks moved clone ancestors during preparation and execution while admitting disjoint work",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      for (const stage of ["preparation", "execution", "missing"]) {
+        const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const active = path.join(parent, "active");
+        const sibling = path.join(parent, "sibling");
+        const child = path.join(sibling, "child");
+        const disjoint = path.join(parent, "disjoint");
+        yield* fs.makeDirectory(stage === "missing" ? sibling : child, { recursive: true });
+        const ready = Deferred.makeUnsafe<void>();
+        const gate = Deferred.makeUnsafe<void>();
+        let launches = 0;
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+          Effect.provide(
+            layer({
+              git: {
+                execute: () =>
+                  Effect.gen(function* () {
+                    if (++launches === 1) {
+                      yield* Deferred.succeed(ready, undefined);
+                      yield* Deferred.await(gate);
+                    }
+                    return processOutput();
+                  }),
+              },
+            }),
+          ),
+        );
+        const clone = (destinationPath: string) =>
+          service.cloneRepository({ destinationPath, remoteUrl: CLONE_URLS.url });
+        const first = yield* clone(active).pipe(Effect.forkChild);
+        yield* Deferred.await(ready);
+        const open = verifiedFiles.openPinnedDirectory;
+        let moved = false;
+        const spy = vi
+          .spyOn(verifiedFiles, "openPinnedDirectory")
+          .mockImplementation(async (...args) => {
+            if (args[0] === child && !moved && Boolean(args[1]) === (stage !== "execution")) {
+              // Keep the leaf identity but put the live checkout in its parent chain.
+              if (stage !== "missing") await NodeFSP.rename(child, path.join(active, "child"));
+              await NodeFSP.rename(sibling, path.join(parent, "previous"));
+              await NodeFSP.rename(active, sibling);
+              moved = true;
+            }
+            return open(...args);
+          });
+        try {
+          const rejected = yield* Effect.isFailure(clone(child));
+          assert.isTrue(moved);
+          if (stage === "missing") assert.isFalse(yield* fs.exists(child));
+          yield* clone(disjoint);
+          assert.isTrue(rejected);
+          assert.equal(launches, 2);
+        } finally {
+          spy.mockRestore();
+          if (moved) yield* fs.rename(sibling, active);
+          yield* Deferred.succeed(gate, undefined);
+        }
+        yield* Fiber.join(first);
+      }
+    }).pipe(
+      Effect.provideService(
+        SourceControlRepositoryService.CloneFilesystemAccess,
+        Effect.succeed("full"),
+      ),
+      Effect.provide(NodeServices.layer),
+    ),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "rejects a parent at bind when its child was admitted under a new ancestor",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const initial = path.join(root, "initial");
+      const childPath = path.join(initial, "child");
+      const moved = path.join(root, "moved");
+      const child = yield* reserveCloneDestination(childPath);
+      const parent = yield* reserveCloneDestination(moved);
+      assert.isNotNull(child);
+      assert.isNotNull(parent);
+      const pin = (directory: string, onParent: (identity: string) => void) =>
+        Effect.acquireRelease(
+          Effect.promise(() =>
+            verifiedFiles.openPinnedDirectory(directory, false, undefined, onParent),
+          ),
+          (pin) => Effect.promise(() => pin.close()),
+        );
+      // Neither reservation observed the common ancestor during its initial lookup.
+      yield* fs.makeDirectory(childPath, { recursive: true });
+      const checkout = yield* pin(childPath, child!.onParent);
+      assert.isTrue(child!.bind(checkout.identity));
+      yield* fs.rename(initial, moved);
+      const container = yield* pin(moved, parent!.onParent);
+      assert.isFalse(parent!.bind(container.identity));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );

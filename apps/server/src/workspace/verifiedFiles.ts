@@ -60,6 +60,7 @@ export async function openVerifiedDirectory(
   canonicalPath: string,
   create = false,
   signal?: AbortSignal,
+  onParent?: (identity: string) => void,
 ): Promise<NodeFSP.FileHandle> {
   checkCanonical(canonicalPath);
   if (platform !== "linux" && platform !== "darwin") {
@@ -73,6 +74,10 @@ export async function openVerifiedDirectory(
       .slice(current.length)
       .split(NodePath.sep)
       .filter(Boolean)) {
+      if (onParent) {
+        const { dev, ino } = await parent.stat({ bigint: true });
+        onParent(`${dev}:${ino}`);
+      }
       const target = NodePath.join(pinned(), component);
       const next = await NodeFSP.open(target, directoryFlags).catch(
         async (error: NodeJS.ErrnoException) => {
@@ -226,6 +231,7 @@ export async function openPinnedDirectory(
   canonicalPath: string,
   create = false,
   signal?: AbortSignal,
+  onParent?: (identity: string) => void,
 ) {
   checkCanonical(canonicalPath);
   if (platform === "win32") {
@@ -236,7 +242,7 @@ export async function openPinnedDirectory(
       revision: async () => directoryRevision(await NodeFSP.stat(pin.directory, { bigint: true })),
     };
   }
-  const handle = await openVerifiedDirectory(canonicalPath, create, signal);
+  const handle = await openVerifiedDirectory(canonicalPath, create, signal, onParent);
   try {
     const { dev, ino } = await handle.stat({ bigint: true });
     const identity = `${dev}:${ino}`;

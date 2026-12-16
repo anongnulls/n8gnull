@@ -33,9 +33,11 @@ import {
 
 import * as ServerConfig from "../config.ts";
 import {
-  cleanupPending,
+  CurrentCloneOwner,
+  cleanupPendingNow,
   cleanupPendingAtPath,
   ownsCleanup,
+  reopenCloneDestination,
   reserveCloneDestination,
   tryReserveCleanup,
 } from "../project/PendingCloneCleanup.ts";
@@ -402,8 +404,11 @@ export const make = Effect.gen(function* () {
   // symlink below them. The verified directory open still checks every component.
   const physicalClonePath = Effect.fnUntraced(function* (value: string) {
     const absolute = path.resolve(value);
+    // Follow the native filesystem, independently of the command launcher.
     const alias =
-      platform === "darwin" ? /^\/(?:tmp|var|etc)(?=\/|$)/u.exec(absolute)?.[0] : undefined;
+      HostProcess.Platform.defaultValue() === "darwin"
+        ? /^\/(?:tmp|var|etc)(?=\/|$)/u.exec(absolute)?.[0]
+        : undefined;
     if (!alias) return absolute;
     const target = yield* fileSystem.realPath(alias).pipe(Effect.orElseSucceed(() => null));
     if (target !== "/private" + alias) {
@@ -483,6 +488,7 @@ export const make = Effect.gen(function* () {
     operation: "cloneRepository" | "discardClone",
     expected: string | undefined,
     waitForClose?: "background" | ((close: Effect.Effect<void>) => Effect.Effect<void>),
+    onParent?: (identity: string) => void,
   ) {
     // Register ownership of the open before waiting for it. If Cancel wins,
     // a finalizer reaps the late result; only the waiting caller can run Git.
@@ -495,7 +501,7 @@ export const make = Effect.gen(function* () {
     const opening = yield* Effect.acquireRelease(
       Effect.forkDetach(
         Effect.tryPromise({
-          try: () => openPinnedDirectory(destination, creation !== undefined, creation),
+          try: () => openPinnedDirectory(destination, creation !== undefined, creation, onParent),
           catch: inspectionError(operation),
         }),
       ),
@@ -543,12 +549,13 @@ export const make = Effect.gen(function* () {
     operation: "cloneRepository" | "discardClone",
     expected: string,
     use: (directory: string, cwdIdentity: string) => Effect.Effect<A, E>,
+    onParent?: (identity: string) => void,
   ) =>
     // A close can also stall after Git exits. Its owner finishes even if
     // the caller stops waiting. Respect uninterruptible cleanup transactions.
     Effect.uninterruptibleMask((restore) =>
       restore(
-        acquireDestination(destination, operation, expected, restore).pipe(
+        acquireDestination(destination, operation, expected, restore, onParent).pipe(
           Effect.flatMap((pin) => use(pin.directory, pin.cwdIdentity)),
           Effect.scoped,
         ),
@@ -627,7 +634,10 @@ export const make = Effect.gen(function* () {
   );
 
   const checkAvailable = Effect.fnUntraced(function* (destination: string, identity?: string) {
-    if (cleanupPending(destination, identity) || (yield* cleanupPendingAtPath(destination)))
+    if (
+      (yield* cleanupPendingNow(destination, identity)) ||
+      (yield* cleanupPendingAtPath(destination))
+    )
       return yield* new CloneDestinationUnconfirmed({
         operation: "cloneRepository",
         provider: SourceControlProviderKind.make("unknown"),
@@ -671,20 +681,29 @@ export const make = Effect.gen(function* () {
     // Reserve before opening or creating any folder. Direct WS and MCP
     // calls own their reservation across both transports. A tracked Git
     // launch uses the existing reservation from project registration.
+    const owner = expected !== undefined ? yield* CurrentCloneOwner : null;
     const reservation = claimOwner
       ? yield* reserveCloneDestination(
           destinationPath,
           claimOwner === "direct" ? undefined : claimOwner,
         )
-      : null;
+      : owner && expected !== undefined
+        ? reopenCloneDestination(destinationPath, expected, owner)
+        : null;
     const conflict = () =>
       new CloneDestinationUnconfirmed({
         operation: "cloneRepository",
         provider,
         detail: "The clone destination is already in use.",
       });
-    if (claimOwner && !reservation) return yield* conflict();
-    const pin = yield* acquireDestination(destinationPath, "cloneRepository", expected, release);
+    if ((claimOwner || expected !== undefined) && !reservation) return yield* conflict();
+    const pin = yield* acquireDestination(
+      destinationPath,
+      "cloneRepository",
+      expected,
+      release,
+      reservation?.onParent,
+    );
     const entries = yield* fileSystem.readDirectory(pin.directory, { recursive: false });
     if (entries.length > 0) {
       return yield* new SourceControlRepositoryError({
@@ -779,12 +798,23 @@ export const make = Effect.gen(function* () {
     let verifiedEmpty = false;
     const unconfirmed = options?.onCheckoutUnconfirmed ?? Effect.void;
     const complete = options?.onCheckoutComplete ?? Effect.void;
+    const traversal = reopenCloneDestination(
+      destinationPath,
+      destinationIdentity,
+      options?.destinationIdentity === undefined ? null : yield* CurrentCloneOwner,
+    );
     const clone = withDestination(
       destinationPath,
       "cloneRepository",
       destinationIdentity,
       Effect.fnUntraced(function* (cwd: string, cwdIdentity: string) {
         yield* checkAvailable(destinationPath, destinationIdentity);
+        if (!traversal?.bind(destinationIdentity))
+          return yield* new CloneDestinationUnconfirmed({
+            operation: "cloneRepository",
+            provider,
+            detail: "The clone destination is already in use.",
+          });
         return yield* git
           .execute({
             operation: "SourceControlRepositoryService.cloneRepository",
@@ -833,6 +863,7 @@ export const make = Effect.gen(function* () {
             }),
           );
       }),
+      traversal?.onParent,
     ).pipe(
       // Inspection runs inside the existing clone deadline, before the
       // uninterruptible exit notification. A blocked listing must not delay
@@ -887,7 +918,9 @@ export const make = Effect.gen(function* () {
       input,
       options?.destinationIdentity,
       "background",
-      options?.destinationIdentity === undefined ? "direct" : undefined,
+      options?.destinationIdentity !== undefined && (yield* CurrentCloneOwner)
+        ? undefined
+        : "direct",
     ).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) ? (options?.onCheckoutUnconfirmed ?? Effect.void) : Effect.void,

@@ -1502,6 +1502,86 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("keeps raw locked project settings across a tentative update and rollback", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const fs = yield* FileSystem.FileSystem;
+      const { settingsPath } = yield* ServerConfig.ServerConfig;
+      const projectId = ProjectId.make("managed-project");
+      const original = { defaultAutoPull: true, defaultThreadEnvMode: "local" } as const;
+      yield* fs.writeFileString(
+        settingsPath,
+        JSON.stringify({
+          projectSettingsFolded: true,
+          projectSettingsOverrides: { [projectId]: original },
+        }),
+      );
+      const readRaw = fs.readFileString(settingsPath).pipe(
+        Effect.flatMap(decodeServerSettingsJson),
+        Effect.map((stored) => stored.projectSettingsOverrides[projectId]),
+      );
+      const undo = yield* service.saveProjectDefaults(projectId, {
+        defaultThreadEnvMode: "worktree",
+      });
+      assert.deepEqual(yield* readRaw, { ...original, defaultThreadEnvMode: "worktree" });
+      assert.isFalse(
+        (yield* service.getSettings).projectSettingsOverrides[projectId]?.defaultAutoPull,
+      );
+      yield* undo;
+      assert.deepEqual(yield* readRaw, original);
+      const refused = yield* Effect.flip(
+        service.saveProjectDefaults(projectId, { defaultAutoPull: true }).pipe(Effect.asVoid),
+      );
+      assert.equal(refused.managedSetting, "defaultAutoPull");
+      assert.deepEqual(yield* readRaw, original);
+      const restore = yield* service.saveProjectDefaults(projectId, {
+        defaultAutoPull: false,
+        defaultThreadEnvMode: undefined,
+      });
+      assert.deepEqual(yield* readRaw, { defaultAutoPull: true });
+      yield* restore;
+      assert.deepEqual(yield* readRaw, original);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings({
+          schemaVersion: 1,
+          organization: "Example Corp",
+          settings: { defaultAutoPull: { value: false, locked: true } },
+        }),
+      ),
+    ),
+  );
+
+  it.effect("distinguishes clearing the last project default from a later entry deletion", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("cleared");
+      const original = { defaultThreadEnvMode: "local" as const };
+      yield* service.updateSettings({ projectSettingsOverrides: { [projectId]: original } });
+      const restore = yield* service.saveProjectDefaults(projectId, {
+        defaultThreadEnvMode: undefined,
+      });
+      assert.isUndefined((yield* service.getSettings).projectSettingsOverrides[projectId]);
+      yield* restore;
+      assert.deepEqual((yield* service.getSettings).projectSettingsOverrides[projectId], original);
+      const undo = yield* service.saveProjectDefaults(projectId, {
+        defaultThreadEnvMode: undefined,
+        defaultProjectScripts: [],
+      });
+      yield* service.updateSettings({ projectSettingsOverrides: { [projectId]: null } });
+      yield* undo;
+      assert.isUndefined((yield* service.getSettings).projectSettingsOverrides[projectId]);
+    }).pipe(
+      Effect.provide(
+        layerServerSettings({
+          schemaVersion: 1,
+          organization: "Example Corp",
+          settings: { defaultAutoPull: { value: false, locked: true } },
+        }),
+      ),
+    ),
+  );
+
   it.effect("restores only defaults still owned by a failed project write", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -1513,18 +1593,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         icon: "play" as const,
         runOnWorktreeCreate: false,
       });
-      const written = { defaultProjectScripts: [action("Failed")], defaultAutoPull: true };
+      const undo = yield* service.saveProjectDefaults(projectId, {
+        defaultProjectScripts: [action("Failed")],
+        defaultAutoPull: true,
+      });
       const newer = {
         defaultProjectScripts: [action("Newer")],
         defaultThreadEnvMode: "worktree" as const,
       };
       yield* service.updateSettings({
-        projectSettingsOverrides: { [projectId]: { ...written, ...newer } },
+        projectSettingsOverrides: { [projectId]: { defaultAutoPull: true, ...newer } },
       });
-      yield* service.updateSettings(
-        { projectSettingsOverrides: { [projectId]: null } },
-        { projectId, written },
-      );
+      yield* undo;
       assert.deepEqual((yield* service.getSettings).projectSettingsOverrides[projectId], newer);
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
