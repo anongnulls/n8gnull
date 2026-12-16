@@ -179,7 +179,7 @@ export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "k
 );
 
 export const ProjectCloneCleanup = Schema.Struct({
-  status: Schema.Literals(["removed", "refused", "failed"]),
+  status: Schema.Literals(["removed", "refused", "failed", "unknown"]),
   // Only disclose the original checkout when it is also this project's visible root.
   destinationPath: Schema.optional(TrimmedNonEmptyString),
 });

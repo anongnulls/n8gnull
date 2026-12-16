@@ -89,11 +89,17 @@ it("falls back to the capability flag on servers that predate per-listener statu
   expect(result[0]?.requestedUrl).toBe(configured);
 });
 
-it("does not offer a credentialed target for passive navigation", () => {
-  const result = mergeServers({
-    scanner: [scannerServer({ probeStatus: "not-probed" })],
-    configuredUrls: ["http://test@localhost:5173/dashboard"],
-    configuredUrlProbing: true,
-  });
-  expect(result[0]).toMatchObject({ source: "scanner", requestedUrl: "http://localhost:5173" });
-});
+it.each(["failed", "not-probed"] as const)(
+  "preserves the path and query of legacy settings without user information (%s)",
+  (probeStatus) => {
+    const result = mergeServers({
+      scanner: [scannerServer({ probeStatus })],
+      configuredUrls: ["https://test@localhost:5173/dashboard?mode=test#intro"],
+      configuredUrlProbing: true,
+    });
+    expect(result[0]).toMatchObject({
+      source: "configured",
+      requestedUrl: "https://localhost:5173/dashboard?mode=test#intro",
+    });
+  },
+);

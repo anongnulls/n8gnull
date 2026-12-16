@@ -20,6 +20,7 @@ import {
   type ScopedThreadRef,
   type ThreadId,
 } from "@t3tools/contracts";
+import { scriptPreviewNavigationUrl } from "../../projectScripts";
 import { projectScriptTerminalInput } from "@t3tools/shared/projectScripts";
 import { type SetStateAction } from "react";
 import {
@@ -313,9 +314,22 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
       script.previewUrl &&
       isPreviewAvailableFor(activeThreadRef.environmentId)
     ) {
+      const navigationUrl = scriptPreviewNavigationUrl(script.previewUrl);
+      if (!navigationUrl) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: m(msg("Could not open preview")),
+            description: m(
+              msg("Enter an HTTP or HTTPS preview URL without a username or password."),
+            ),
+          }),
+        );
+        return;
+      }
       const previewResult = await openUrlInPreview({
         threadRef: activeThreadRef,
-        url: resolveDiscoveredServerUrl(activeThreadRef.environmentId, script.previewUrl),
+        url: resolveDiscoveredServerUrl(activeThreadRef.environmentId, navigationUrl),
         openPreview,
       });
       if (previewResult._tag === "Failure" && !isAtomCommandInterrupted(previewResult)) {

@@ -286,7 +286,7 @@ describe("ProjectCloneTracker", () => {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
+      yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
       expect(yield* tracker.get(projectId)).toBeNull();
       expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
@@ -299,10 +299,10 @@ describe("ProjectCloneTracker", () => {
       const deletion = (committed: boolean) => Effect.succeed(receipt(projectId, committed));
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, deletion(true), deleteId);
+      yield* tracker.discardAfter(projectId, () => deletion(true), deleteId);
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(projectId, deletion(false), deleteId);
+      yield* tracker.discardAfter(projectId, () => deletion(false), deleteId);
       expect((yield* tracker.get(projectId))?.phase).toBe("running");
       expect(harness.discarded).toEqual([startInput.destinationPath]);
     }).pipe(Effect.provide(harness.layer));
@@ -326,7 +326,7 @@ describe("ProjectCloneTracker", () => {
       yield* tracker.retry(projectId);
       expect(releases).toBe(2);
       expect(harness.discarded).toEqual([startInput.destinationPath]);
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
+      yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
       expect(releases).toBe(3);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -525,7 +525,7 @@ describe("ProjectCloneTracker", () => {
           ),
         );
       yield* tracker.cancel(projectId);
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
+      yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
       expect(seen).toEqual(["original", "fresh"]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -547,7 +547,7 @@ describe("ProjectCloneTracker", () => {
         phase: "failed",
         error: destinationError.detail,
       });
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
+      yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
       expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -585,7 +585,7 @@ describe("ProjectCloneTracker", () => {
       });
       const refused = yield* Effect.flip(tracker.retry(projectId));
       expect(refused.detail).toContain("clone completed");
-      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
+      yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
       expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -616,7 +616,7 @@ describe("ProjectCloneTracker", () => {
         expect((yield* tracker.get(projectId))?.phase).toBe(outcome);
         expect(harness.cloned).toEqual([]);
         expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain("clone completed");
-        yield* tracker.discardAfter(projectId, Effect.succeed(receipt()), deleteId);
+        yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
         expect(harness.discarded).toEqual([]);
       }).pipe(Effect.provide(harness.layer));
     },
@@ -666,10 +666,11 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       const project = yield* tracker.discardAfter(
         projectId,
-        Effect.sync(() => {
-          deleted = true;
-          return receipt();
-        }),
+        () =>
+          Effect.sync(() => {
+            deleted = true;
+            return receipt();
+          }),
         deleteId,
       );
       expect(project.id).toBe(projectId);
@@ -696,12 +697,12 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       expect(
         yield* Effect.flip(
-          tracker.discardAfter<never, string>(projectId, Effect.fail("failed"), deleteId),
+          tracker.discardAfter<never, string>(projectId, () => Effect.fail("failed"), deleteId),
         ),
       ).toBe("failed");
       yield* tracker.discardAfter(
         projectId,
-        Effect.succeed(receipt(ProjectId.make("other"))),
+        () => Effect.succeed(receipt(ProjectId.make("other"))),
         deleteId,
       );
       expect(harness.discarded).toEqual([]);
@@ -738,7 +739,7 @@ describe("ProjectCloneTracker", () => {
         };
         const original = yield* tracker.discardAfter(
           projectId,
-          Effect.succeed(receipt()),
+          () => Effect.succeed(receipt()),
           deleteId,
         );
         expect(original.cloneCleanup).toEqual(expected);
@@ -750,7 +751,7 @@ describe("ProjectCloneTracker", () => {
         files.add("uncommitted");
         const replay = yield* tracker.discardAfter(
           projectId,
-          Effect.succeed(receipt(projectId, false)),
+          () => Effect.succeed(receipt(projectId, false)),
           deleteId,
         );
         expect(replay.cloneCleanup).toEqual(expected);

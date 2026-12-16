@@ -736,12 +736,16 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
       .mockImplementation(async function (this: FallbackFileFinder, ...args) {
         started.resolve();
         await release.promise;
-        try {
-          return await scan.apply(this, args);
-        } finally {
-          completed.resolve();
-        }
+        return scan.apply(this, args);
       });
+    const install = FallbackFileFinder.prototype.setGitIgnored;
+    vi.spyOn(FallbackFileFinder.prototype, "setGitIgnored").mockImplementation(function (
+      this: FallbackFileFinder,
+      ...args
+    ) {
+      install.apply(this, args);
+      completed.resolve();
+    });
     yield* TestClock.adjust("2100 millis");
     // Cancel the request that starts a passive scan while it is still running.
     // The scan belongs to the index and must survive the cancellation.
@@ -1254,4 +1258,99 @@ it.live("keeps a file hidden while a fallback refresh transfers its rule to Git"
     expect(content.matches).toEqual([]);
     expect((yield* index.search("notes", 1)).entries).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("keeps legacy regex body semantics when asserting Unicode word edges", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "example.txt"), "🚀\nab\nx𐐷!\n𐐷x\nx\u0301!\nx1");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "content", filteredPolicy);
+    const search = (query: string, wholeWord: boolean) =>
+      index.searchContents({
+        query,
+        limit: 6,
+        useRegex: true,
+        caseSensitive: true,
+        wholeWord,
+      });
+    const plain = yield* search("^..$", false);
+    expect(plain.matches.map((item) => item.lineContent)).toEqual(["🚀", "ab", "x1"]);
+    expect(yield* search("^..$", true)).toEqual(plain);
+    const word = yield* search("x|x𐐷!|x\u0301!", true);
+    expect(word.matches.map((item) => item.lineContent)).toEqual(["x𐐷!", "x\u0301!"]);
+    expect(word.matches.map((item) => item.matchRanges)).toEqual([
+      [{ start: 0, end: 4 }],
+      [{ start: 0, end: 3 }],
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each(["git", "local", "unstable", "truncated"])(
+  "validates fallback rules changed during refresh (%s)",
+  (change) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      const write = (name: string, contents: string) =>
+        fs.writeFileString(path.join(cwd, name), contents).pipe(Effect.orDie);
+      yield* fs.makeDirectory(path.join(cwd, "src"));
+      if (change === "truncated") yield* write(".gitignore", "src/notes.txt");
+      else yield* write("src/.ignore", "notes.txt");
+      yield* write("src/notes.txt", "needle");
+      let refreshing = false;
+      let reads = 0;
+      const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              vcs.run(input).pipe(
+                Effect.map((out) =>
+                  refreshing && change === "truncated" && input.args.includes("ls-files")
+                    ? { ...out, stdoutTruncated: true }
+                    : out,
+                ),
+                Effect.tap(() =>
+                  Effect.gen(function* () {
+                    if (!refreshing || !input.args.includes("ls-files")) return;
+                    reads++;
+                    if (reads === 1 && change === "git") {
+                      yield* write(".gitignore", "src/notes.txt");
+                      yield* write("src/.ignore", "");
+                    }
+                    if (reads === 2 && change === "local") yield* write("src/.ignore", "notes.txt");
+                    if (change === "unstable")
+                      yield* write("src/.ignore", reads % 2 ? "" : "notes.txt");
+                  }),
+                ),
+              ),
+          }),
+        ),
+      );
+      expect((yield* index.search("notes", 1)).entries).toEqual([]);
+      if (change === "local") yield* fs.remove(path.join(cwd, "src/.ignore"));
+      yield* write("fresh.txt", "safe");
+      refreshing = true;
+      const result = yield* Effect.exit(index.refresh());
+      refreshing = false;
+      expect((yield* index.search("notes", 1)).entries).toEqual([]);
+      const content = yield* index.searchContents({
+        query: "needle",
+        limit: 1,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      });
+      expect(content.matches).toEqual([]);
+      expect((yield* index.list()).entries.map((item) => item.path)).not.toContain("src/notes.txt");
+      expect(reads).toBeGreaterThan(2);
+      const rejected = change === "unstable" || change === "truncated";
+      expect(result._tag).toBe(rejected ? "Failure" : "Success");
+      expect((yield* index.search("fresh", 1)).entries.length).toBe(rejected ? 0 : 1);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

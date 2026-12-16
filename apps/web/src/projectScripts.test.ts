@@ -5,6 +5,7 @@ import {
   commandForProjectScript,
   nextProjectScriptId,
   releaseClaimedRoles,
+  scriptPreviewNavigationUrl,
 } from "./projectScripts";
 
 describe("projectScripts helpers", () => {
@@ -55,4 +56,12 @@ describe("projectScripts helpers", () => {
       releaseClaimedRoles(holder, { ...input, runOnWorktreeCreate: false, runOnSettle: false }),
     ).toBe(holder);
   });
+});
+
+it("removes user information from legacy auto-open targets without changing the route", () => {
+  expect(scriptPreviewNavigationUrl("http://test@localhost:3000/dashboard?a=1#intro")).toBe(
+    "http://localhost:3000/dashboard?a=1#intro",
+  );
+  expect(scriptPreviewNavigationUrl("localhost:3000/dashboard")).toBe("localhost:3000/dashboard");
+  expect(scriptPreviewNavigationUrl("file:///preview")).toBeNull();
 });

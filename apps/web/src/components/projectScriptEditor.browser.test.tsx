@@ -13,6 +13,8 @@ vi.mock(import("~/state/session"), async (original) => ({
 
 import {
   EMPTY_PROJECT_SCRIPT_INPUT,
+  editorRequestForScript,
+  invalidScriptPreview,
   ProjectScriptEditorDialog,
   type ProjectScriptEditorRequest,
 } from "./projectScriptEditor";
@@ -146,4 +148,45 @@ describe("project action editor removed elsewhere", () => {
     await expect.element(page.getByText("Script not found.")).toBeVisible();
     expect(onSubmit).not.toHaveBeenCalled();
   });
+});
+
+it("does not submit a preview URL containing user information", async () => {
+  setup();
+  await using screen = await render(null);
+  await open(screen, {
+    scriptId: null,
+    initial: { ...EMPTY_PROJECT_SCRIPT_INPUT, name: "Preview", command: "start" },
+  });
+  await page.getByLabelText("Preview URL (optional)").fill("http://test@localhost:5173/dashboard");
+  (page.getByRole("button", { name: "Save action" }).element() as HTMLElement).click();
+  await expect
+    .element(page.getByText("Enter an HTTP or HTTPS preview URL without a username or password."))
+    .toBeVisible();
+  expect(onSubmit).not.toHaveBeenCalled();
+});
+
+it("removes user information before editing an old or imported preview URL", async () => {
+  setup();
+  const previewUrl = "https://test@localhost:5173/dashboard?mode=test#intro";
+  const request = editorRequestForScript(
+    {
+      id: "preview",
+      name: "Preview",
+      command: "start",
+      icon: "play",
+      runOnWorktreeCreate: false,
+      previewUrl,
+      autoOpenPreview: true,
+    },
+    [],
+  );
+  const imported = invalidScriptPreview({ ...request.initial, previewUrl, autoOpenPreview: true });
+  expect(imported?.initial).toEqual(request.initial);
+  expect(request.scriptId).toBe("preview");
+  expect(request.initial.autoOpenPreview).toBe(false);
+  await using screen = await render(null);
+  await open(screen, request);
+  await expect
+    .element(page.getByLabelText("Preview URL (optional)"))
+    .toHaveValue("https://localhost:5173/dashboard?mode=test#intro");
 });

@@ -11,6 +11,7 @@ describe("boundConfiguredLocalServerUrls", () => {
     );
     urls.unshift(
       "https://example.com",
+      "http://test@localhost:4000/private",
       "not a URL",
       `http://localhost/${"a".repeat(PREVIEW_URL_MAX_LENGTH)}`,
     );

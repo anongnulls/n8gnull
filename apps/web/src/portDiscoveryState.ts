@@ -13,8 +13,6 @@ import { useEnvironmentQuery } from "./state/query";
 const EMPTY_PORTS: ReadonlyArray<DiscoveredLocalServer> = Object.freeze([]);
 
 interface DiscoveredPortsState {
-  /** Requested navigation order, independent of which URLs the server can probe. */
-  readonly configuredUrls: ReadonlyArray<string>;
   readonly servers: ReadonlyArray<DiscoveredLocalServer>;
   readonly configuredUrlProbing: boolean;
 }
@@ -30,6 +28,7 @@ export function boundConfiguredLocalServerUrls(
     try {
       const url = new URL(raw);
       if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+      if (url.username || url.password) continue;
       if (!isLoopbackHost(url.hostname) || url.href.length > PREVIEW_URL_MAX_LENGTH) continue;
       const resourceUrl = new URL(url.href);
       resourceUrl.hash = "";
@@ -63,7 +62,6 @@ export function useDiscoveredPortsState(
         }),
   );
   return {
-    configuredUrls: boundedConfiguredUrls,
     servers: query.data?.servers ?? EMPTY_PORTS,
     configuredUrlProbing: query.data?.configuredUrlProbing === true,
   };

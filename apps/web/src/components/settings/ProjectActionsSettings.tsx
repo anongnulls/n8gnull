@@ -17,6 +17,7 @@ import { useEnvironments } from "../../state/environments";
 import {
   EMPTY_PROJECT_SCRIPT_INPUT,
   editorRequestForScript,
+  invalidScriptPreview,
   ProjectScriptEditorDialog,
   ScriptIcon,
   type NewProjectScriptInput,
@@ -97,6 +98,11 @@ export function ProjectActionsSettings() {
       previewUrl: fileScript.previewUrl ?? null,
       autoOpenPreview: fileScript.previewUrl ? (fileScript.autoOpenPreview ?? false) : false,
     };
+    const invalid = invalidScriptPreview(payload);
+    if (invalid) {
+      setRequest(invalid);
+      return;
+    }
     let createdScriptId: string | undefined;
     const result = await submit(null, payload, (id) => {
       createdScriptId = id;

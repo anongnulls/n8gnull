@@ -94,7 +94,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     target: FileSaveTarget,
     coordinator: FileSaveCoordinator<ProjectWriteFileResult>,
   ) => {
-    if (!deps.canPersist(target)) return;
+    if (changedPaths.has(fileSaveKey(target)) || !deps.canPersist(target)) return;
     const unsaved = deps.readUnsaved(target);
     if (unsaved !== null) coordinator.change(unsaved);
   };
@@ -123,6 +123,9 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
         const dismissFailure = visibleFailures.get(key);
         visibleFailures.delete(key);
         dismissFailure?.();
+        // The bytes reached the moved file. Confirming the old name would
+        // refresh it and let a replacement file displace this unsaved draft.
+        if (changedPaths.has(key)) return false;
         return deps.confirm(target, contents);
       },
       // One visible error per file: a draft that keeps failing while the user types does not stack errors.
@@ -163,7 +166,12 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     sessions.set(key, session);
     session.leases += 1;
     session.listeners.set(onPendingChange, (session.listeners.get(onPendingChange) ?? 0) + 1);
-    if (!existing) recover(target, session.coordinator);
+    if (changedPaths.has(key)) {
+      // The write queue settled, but the original path still has a draft.
+      // Keep every surface pending, even while disconnected.
+      onPendingChange(target.relativePath, true);
+      warnIfChanged(key, target);
+    } else if (!existing) recover(target, session.coordinator);
     else if (session.coordinator.unconfirmedContents !== null) {
       onPendingChange(target.relativePath, true);
     }

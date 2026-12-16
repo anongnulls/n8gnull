@@ -43,7 +43,11 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
-import { FallbackFileFinder, createFallbackFileFinder } from "./FallbackFileFinder.ts";
+import {
+  type FallbackScan,
+  FallbackFileFinder,
+  createFallbackFileFinder,
+} from "./FallbackFileFinder.ts";
 import { IgnoreBudget, type IgnoreFile } from "./IgnorePatterns.ts";
 import { decideByIgnoreFiles, readWorkspaceIgnore } from "./WorkspaceIgnore.ts";
 
@@ -784,12 +788,14 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
       maxOutputBytes: 16 * 1024 * 1024,
     })
     .pipe(Effect.orElseSucceed(() => undefined));
-  if (!result || result.exitCode !== 0 || result.stdoutTruncated) return [];
+  if (!result || result.exitCode !== 0) return { status: "unavailable", paths: [] } as const;
+  if (result.stdoutTruncated) return { status: "truncated", paths: [] } as const;
   // Folders keep their trailing `/`.
-  return result.stdout
+  const paths = result.stdout
     .split("\0")
     .filter((entry) => entry.length > 0)
     .map((entry) => toPosixPath(entry, hostIsWindows));
+  return { status: "ready", paths } as const;
 });
 
 function mixedItemPath(item: MixedItem): string {
@@ -939,7 +945,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const decide = makeIgnoreFileDecider(budget);
     const ignored = new Set<string>();
     const reincluded: string[] = [];
-    for (const entry of yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)) {
+    const git = yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows);
+    for (const entry of git.paths) {
       const relativePath = trimDirectorySeparator(entry);
       if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
         ignored.add(relativePath);
@@ -947,19 +954,37 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         reincluded.push(relativePath);
       }
     }
-    return { ignored, reincluded, incomplete: budget.incomplete };
+    return {
+      ignored,
+      reincluded,
+      incomplete: budget.incomplete || git.status === "truncated",
+      status: git.status,
+    };
   });
+  type GitExclusions = Effect.Success<ReturnType<typeof loadIgnoredPaths>>;
+  let gitStatus: GitExclusions["status"] = "unavailable";
+  // A non-Git workspace has no Git listing. Once Git has supplied its
+  // rules, a failed or partial listing cannot replace them with an empty set.
+  const sameExclusions = (left: GitExclusions, right: GitExclusions) =>
+    left.status === right.status &&
+    left.status !== "truncated" &&
+    (left.status === "ready" || gitStatus === "unavailable") &&
+    left.incomplete === right.incomplete &&
+    left.ignored.size === right.ignored.size &&
+    left.ignored.isSubsetOf(right.ignored) &&
+    left.reincluded.length === right.reincluded.length &&
+    left.reincluded.every((path, index) => path === right.reincluded[index]);
+
   let ignoredPaths: ReadonlySet<string> = new Set();
   let ignoreLoadIncomplete = false;
-  const installIgnoredPaths = ({
-    ignored,
-    reincluded,
-    incomplete,
-  }: Effect.Success<ReturnType<typeof loadIgnoredPaths>>) => {
+  const installIgnoredPaths = ({ ignored, reincluded, incomplete, status }: GitExclusions) => {
+    gitStatus = status;
     ignoredPaths = ignored;
     ignoreLoadIncomplete = incomplete;
     reincludedPaths = reincluded;
-    fallback?.setGitIgnored((relative) => isIgnoredPath(ignored, relative, hostIsWindows));
+    fallback?.setGitIgnored(
+      (relative) => status === "truncated" || isIgnoredPath(ignored, relative, hostIsWindows),
+    );
   };
   installIgnoredPaths(yield* loadIgnoredPaths());
   // Bumped by the watcher; a load counts as current only for the generation it started under,
@@ -1489,7 +1514,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return {
       // Git's ignore rules hide a link the same way searchVisible hides the files it indexes.
       entries: result.entries.filter(
-        (entry) => !isIgnoredPath(ignoredPaths, entry.path, hostIsWindows),
+        (entry) =>
+          (!fallback || gitStatus !== "truncated") &&
+          !isIgnoredPath(ignoredPaths, entry.path, hostIsWindows),
       ),
       linkPaths: result.linkPaths,
       incomplete: result.incomplete,
@@ -1545,27 +1572,42 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         // The native scan can still be running after the caller's wait expires.
         if (yield* isScanning) return;
       }
-      // Keep serving the previous snapshot until both candidates and Git
-      // exclusions are ready. The fallback installs both in one synchronous turn.
-      const nextIgnored = fallback ? yield* loadIgnoredPaths() : undefined;
-      // scanFiles waits on fff's picker lock, which its watcher can hold for seconds.
-      const result = yield* Effect.tryPromise({
-        try: () =>
-          fallback && nextIgnored
-            ? fallback.scanFilesAsync(() => installIgnoredPaths(nextIgnored))
-            : finder.scanFilesAsync(),
-        catch: (cause) =>
-          new WorkspaceSearchIndexRefreshFailed({
-            cwd,
-            reason: "FileFinder.scanFilesAsync rejected unexpectedly.",
-            cause,
-          }),
-      });
-      if (!result.ok) {
-        return yield* new WorkspaceSearchIndexRefreshFailed({
-          cwd,
-          reason: result.error,
+      // Bracket the scan with Git observations, then recheck every .ignore
+      // read during it. A rule can move between the two while we await I/O.
+      // Keep serving the previous snapshot while retrying a changing workspace.
+      for (let attempt = 0; ; attempt++) {
+        const before = fallback ? yield* loadIgnoredPaths() : undefined;
+        let staged: FallbackScan | undefined;
+        const result = yield* Effect.tryPromise({
+          try: () =>
+            fallback
+              ? fallback.scanFilesAsync((scan) => {
+                  staged = scan;
+                })
+              : finder.scanFilesAsync(),
+          catch: (cause) =>
+            new WorkspaceSearchIndexRefreshFailed({
+              cwd,
+              reason: "FileFinder.scanFilesAsync rejected unexpectedly.",
+              cause,
+            }),
         });
+        if (!result.ok) {
+          return yield* new WorkspaceSearchIndexRefreshFailed({ cwd, reason: result.error });
+        }
+        if (!before) break;
+        const after = yield* loadIgnoredPaths();
+        if (staged && sameExclusions(before, after) && (yield* Effect.promise(staged.unchanged))) {
+          installIgnoredPaths(after);
+          staged.publish();
+          break;
+        }
+        if (attempt === 2) {
+          return yield* new WorkspaceSearchIndexRefreshFailed({
+            cwd,
+            reason: "Ignore rules could not be verified during the scan.",
+          });
+        }
       }
       lastRefreshAt = fallback ? yield* Clock.currentTimeMillis : now;
       // A rescan that outlasts the wait keeps running, and the finder answers

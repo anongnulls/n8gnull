@@ -4,6 +4,7 @@ import {
   PROJECT_TRACKED_FOLDERS_MAX,
   ProjectId,
   type Project,
+  type ProjectCloneCleanup,
   type ProjectCreatePayload,
   type ProjectTrackedFolder,
   type ProjectUpdatePayload,
@@ -173,12 +174,21 @@ export class ProjectService extends Context.Service<
       verifyDestination: Effect.Effect<void, SourceControlRepositoryError>,
     ) => Effect.Effect<string, ProjectServiceError | SourceControlRepositoryError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
+    readonly getCloneCleanup: (
+      projectId: ProjectId,
+    ) => Effect.Effect<ProjectCloneCleanup | null, ProjectOperationError>;
     /** Only a newly committed deletion may cancel a live clone. */
-    readonly deleteWithStatus: (input: ProjectDeleteInput) => Effect.Effect<
+    readonly deleteWithStatus: (
+      input: ProjectDeleteInput,
+      cloneCleanupDestination?: string,
+    ) => Effect.Effect<
       {
         readonly projectId: ProjectId;
         readonly readProject: Effect.Effect<Project, ProjectServiceError>;
         readonly committed: boolean;
+        readonly settleCleanup?: (
+          status: ProjectCloneCleanup["status"] | null,
+        ) => Effect.Effect<void>;
       },
       ProjectServiceError
     >;
@@ -435,12 +445,18 @@ export const make = Effect.gen(function* () {
     refine?: (
       current: ProjectStore.ProjectRow | undefined,
     ) => Effect.Effect<ProjectCommand | null, ProjectServiceError>,
-    // Runs under the same lock just before the command first commits; a failure commits nothing,
-    // so a retry runs it again, while a retry of a committed command skips it.
-    beforeCommit?: Effect.Effect<void, ProjectOperationError | SourceControlRepositoryError>,
-    verifyWorkspaceRoot?: Effect.Effect<void, ProjectServiceError>,
+    options: {
+      // Runs under the same lock before the command first commits. A failure commits nothing,
+      // so a retry runs it again, while a retry of a committed command skips it.
+      readonly beforeCommit?:
+        | Effect.Effect<void, ProjectOperationError | SourceControlRepositoryError>
+        | undefined;
+      readonly verifyWorkspaceRoot?: Effect.Effect<void, ProjectServiceError> | undefined;
+      readonly cloneCleanupDestination?: string | undefined;
+    } = {},
   ) {
     const { projectId } = initial;
+    const { beforeCommit, verifyWorkspaceRoot, cloneCleanupDestination } = options;
     const dispatchError = (cause: unknown) =>
       new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
     const workspaceRoot = initial.type === "project.delete" ? undefined : initial.workspaceRoot;
@@ -481,6 +497,7 @@ export const make = Effect.gen(function* () {
               acceptedAt: now,
               event: planned.success,
               ...(beforeCommit === undefined ? {} : { beforeCommit }),
+              ...(cloneCleanupDestination === undefined ? {} : { cloneCleanupDestination }),
               ...(verifyWorkspaceRoot === undefined ? {} : { verifyWorkspaceRoot }),
             });
             if (
@@ -680,10 +697,12 @@ export const make = Effect.gen(function* () {
           trackedFolders,
         },
         undefined,
-        saveProjectSettings(input.projectId, {
-          scripts: input.scripts,
-          defaultModelSelection: input.defaultModelSelection,
-        }),
+        {
+          beforeCommit: saveProjectSettings(input.projectId, {
+            scripts: input.scripts,
+            defaultModelSelection: input.defaultModelSelection,
+          }),
+        },
       );
       yield* projectEnrichment.invalidate([workspaceRoot]);
       return yield* readCommitted(input.projectId);
@@ -811,8 +830,10 @@ export const make = Effect.gen(function* () {
           );
           return { ...command, trackedFolders };
         }),
-        clone?.verifyDestination ?? saveProjectSettings(input.projectId, input),
-        clone?.verifyWorkspaceRoot,
+        {
+          beforeCommit: clone?.verifyDestination ?? saveProjectSettings(input.projectId, input),
+          verifyWorkspaceRoot: clone?.verifyWorkspaceRoot,
+        },
       );
       // Replaying an accepted command skips both clone checks and may refer
       // to a different root. Only a fresh write accepts this checkout.
@@ -1022,9 +1043,18 @@ export const make = Effect.gen(function* () {
       ),
     );
 
+  const getCloneCleanup = (projectId: ProjectId, commandId?: CommandId) =>
+    projects
+      .getCloneCleanup(projectId, commandId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new ProjectOperationError({ operation: "read-project", projectId, cause }),
+        ),
+      );
+
   const deleteWithStatus: ProjectService["Service"]["deleteWithStatus"] = Effect.fn(
     "ProjectService.deleteWithStatus",
-  )(function* (input) {
+  )(function* (input, cloneCleanupDestination) {
     const { projectId } = input;
     // Read deleted rows so retries replay receipts and other command ids fail as not found.
     const existing = yield* readRow(projectId, { includeDeleted: true });
@@ -1036,18 +1066,44 @@ export const make = Effect.gen(function* () {
     if (isFirstDelete) {
       yield* deleteChildThreads(input);
     }
-    const committed = yield* commit({
-      type: "project.delete",
-      commandId: input.commandId,
-      projectId,
-    });
+    const committed = yield* commit(
+      {
+        type: "project.delete",
+        commandId: input.commandId,
+        projectId,
+      },
+      undefined,
+      { cloneCleanupDestination },
+    );
     if (committed) {
       yield* clearProjectSettingsOverrides(projectId);
     }
     yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
     // Deliver the receipt before the fallible response read. A committed deletion
     // must release the original clone even when the caller has to retry the read.
-    return { projectId, readProject: readCommitted(projectId), committed };
+    const readProject = Effect.gen(function* () {
+      const project = yield* readCommitted(projectId);
+      if (committed) return project;
+      const cleanup = yield* getCloneCleanup(projectId, input.commandId);
+      return cleanup === null ? project : { ...project, cloneCleanup: cleanup };
+    });
+    if (!committed || cloneCleanupDestination === undefined)
+      return { projectId, readProject, committed };
+    return {
+      projectId,
+      readProject,
+      committed,
+      // If settlement fails, the transaction's unknown outcome still asks the
+      // operator to inspect the checkout without ever granting a second discard.
+      settleCleanup: (status: ProjectCloneCleanup["status"] | null) =>
+        projects
+          .settleCloneCleanup(projectId, input.commandId, status)
+          .pipe(
+            Effect.catch(() =>
+              Effect.logWarning("Could not confirm partial clone cleanup.", { projectId }),
+            ),
+          ),
+    };
   });
 
   const enrichShell = (shell: OrchestrationProjectShell) =>
@@ -1129,6 +1185,7 @@ export const make = Effect.gen(function* () {
       return yield* (yield* deleteWithStatus(input)).readProject;
     }),
     deleteWithStatus,
+    getCloneCleanup,
     getById,
     getByWorkspaceRoot,
     workspaceScanDirectory,

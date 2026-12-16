@@ -1066,7 +1066,7 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
         }),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({
           discardAfter: (_, deletion) =>
-            deletion.pipe(Effect.flatMap((result) => result.readProject)),
+            deletion().pipe(Effect.flatMap((result) => result.readProject)),
         }),
       ),
     );
@@ -1148,6 +1148,13 @@ it.effect(
                   workspaceRoot: registered,
                   deletedAt: null,
                 }),
+              getCloneCleanup: (id) =>
+                Effect.sync(() => {
+                  calls.push(["report", id]);
+                  return registered === destinationPath
+                    ? { status: "removed" as const, destinationPath }
+                    : { status: "refused" as const };
+                }),
               deleteWithStatus: ({ projectId: id }) =>
                 Effect.sync(() => {
                   calls.push("delete");
@@ -1173,14 +1180,18 @@ it.effect(
         const responses = yield* toolkit
           .handle("t3_project_delete", { projectId, force: true })
           .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
+        const recovery = yield* toolkit
+          .handle("t3_project_cleanup_status", { projectId })
+          .pipe(Stream.unwrap, Stream.runCollect, Effect.provide(dependencies));
         if (mode === "full-access") {
+          expect(calls.pop()).toEqual(["report", projectId]);
           const result = responses.at(-1)?.result;
-          expect(result).toMatchObject({
-            cloneCleanup:
-              registered === destinationPath
-                ? { status: "removed", destinationPath }
-                : { status: "refused" },
-          });
+          const cloneCleanup =
+            registered === destinationPath
+              ? { status: "removed", destinationPath }
+              : { status: "refused" };
+          expect(recovery.at(-1)?.result).toEqual({ cloneCleanup });
+          expect(result).toMatchObject({ cloneCleanup });
           if (registered !== destinationPath)
             expect(result).not.toHaveProperty("cloneCleanup.destinationPath");
         }

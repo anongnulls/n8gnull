@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - Synchronous SHA-256 over bounded, verified file bytes.
+import * as NodeCrypto from "node:crypto";
 import {
   type IgnoreBudget,
   type IgnoreDecision,
@@ -16,17 +18,17 @@ const MAX_IGNORE_BYTES = 64 * 1024;
 // affected subtree and let callers report a truncated search.
 const unavailable: IgnoreFile = { unavailable: true, decide: () => "ignored" };
 
-export async function readWorkspaceIgnore(
+async function readRules(
   file: string,
   allowed: (file: string) => boolean,
-): Promise<IgnoreFile | undefined> {
+): Promise<Buffer | "oversized" | undefined> {
   if (!allowed(file)) return undefined;
   const handle = await openVerifiedFile(file).catch(() => undefined);
   if (!handle) return undefined;
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) return undefined;
-    if (stat.size > MAX_IGNORE_BYTES) return unavailable;
+    if (stat.size > MAX_IGNORE_BYTES) return "oversized";
     const buffer = Buffer.allocUnsafe(MAX_IGNORE_BYTES + 1);
     let offset = 0;
     while (offset < buffer.length) {
@@ -34,13 +36,36 @@ export async function readWorkspaceIgnore(
       if (bytesRead === 0) break;
       offset += bytesRead;
     }
-    if (offset > MAX_IGNORE_BYTES) return unavailable;
-    return parseIgnoreFile(buffer.toString("utf8", 0, offset));
+    if (offset > MAX_IGNORE_BYTES) return "oversized";
+    return buffer.subarray(0, offset);
   } catch {
     return undefined;
   } finally {
     await handle.close().catch(() => undefined);
   }
+}
+
+// Keep only a fixed-size digest per rule file for refresh validation.
+// Absence is an observation too: a new nested .ignore changes visibility.
+function fingerprint(bytes: Buffer | "oversized" | undefined) {
+  return Buffer.isBuffer(bytes)
+    ? NodeCrypto.createHash("sha256").update(bytes).digest("hex")
+    : bytes;
+}
+
+export async function readWorkspaceIgnore(file: string, allowed: (file: string) => boolean) {
+  const bytes = await readRules(file, allowed);
+  if (bytes === undefined) return undefined;
+  const rules = bytes === "oversized" ? unavailable : parseIgnoreFile(bytes.toString("utf8"));
+  return { ...rules, fingerprint: fingerprint(bytes) };
+}
+
+export async function workspaceIgnoreUnchanged(
+  file: string,
+  previous: string | undefined,
+  allowed: (file: string) => boolean,
+) {
+  return fingerprint(await readRules(file, allowed)) === previous;
 }
 
 /**

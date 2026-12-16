@@ -31,6 +31,7 @@ import {
   type DirectoryIgnore,
   decideByIgnoreFiles,
   readWorkspaceIgnore,
+  workspaceIgnoreUnchanged,
 } from "./WorkspaceIgnore.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
 import { IgnoreBudget } from "./IgnorePatterns.ts";
@@ -85,6 +86,11 @@ function* lineRanges(
   }
 }
 
+export interface FallbackScan {
+  readonly unchanged: (signal: AbortSignal) => Promise<boolean>;
+  readonly publish: () => void;
+}
+
 export class FallbackFileFinder {
   private readonly basePath: string;
   private files: FileItem[] = [];
@@ -113,10 +119,12 @@ export class FallbackFileFinder {
     this.gitIgnored = ignored;
   }
 
-  private async runScan(onPublish?: () => void): Promise<void> {
+  private async runScan(stage?: (scan: FallbackScan) => void): Promise<void> {
     if (this.destroyed) return;
     this.scanning = true;
     const budget = new IgnoreBudget();
+    const observations = new Map<string, string | undefined>();
+    const allowed = (file: string) => !this.excluded?.(file);
     let incomplete = false;
     const files: FileItem[] = [];
     const dirs: DirItem[] = [];
@@ -138,12 +146,11 @@ export class FallbackFileFinder {
       }
       // Read rules before processing siblings, regardless of readdir order.
       // Pruning here keeps ignored files out of both paging and content reads.
+      const ignorePath = NodePath.join(absDir, ".ignore");
       const local = entries.some((entry) => entry.name === ".ignore" && entry.isFile())
-        ? await readWorkspaceIgnore(
-            NodePath.join(absDir, ".ignore"),
-            (file) => !this.excluded?.(file),
-          )
+        ? await readWorkspaceIgnore(ignorePath, allowed)
         : undefined;
+      if (stage && allowed(ignorePath)) observations.set(ignorePath, local?.fingerprint);
       if (local?.unavailable) {
         incomplete = true;
         continue;
@@ -190,12 +197,30 @@ export class FallbackFileFinder {
       }
     }
 
-    if (!this.destroyed) {
-      onPublish?.();
+    const publish = () => {
+      if (this.destroyed) return;
       this.partial = incomplete || budget.incomplete || stack.length > 0;
       this.files = files;
       this.dirs = dirs;
       this.scanned = true;
+    };
+    if (stage) {
+      stage({
+        publish,
+        unchanged: async (signal) => {
+          for (const [file, previous] of observations) {
+            if (
+              signal.aborted ||
+              this.destroyed ||
+              !(await workspaceIgnoreUnchanged(file, previous, allowed))
+            )
+              return false;
+          }
+          return true;
+        },
+      });
+    } else {
+      publish();
     }
     this.scanning = false;
   }
@@ -222,8 +247,9 @@ export class FallbackFileFinder {
     });
   }
 
-  async scanFilesAsync(onPublish?: () => void): Promise<Result<void>> {
-    this.scanPromise = this.runScan(onPublish);
+  async scanFilesAsync(stage?: (scan: FallbackScan) => void): Promise<Result<void>> {
+    if (!this.scanned && this.scanPromise) await this.scanPromise;
+    this.scanPromise = this.runScan(stage);
     await this.scanPromise;
     return okResult(undefined);
   }

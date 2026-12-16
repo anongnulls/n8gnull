@@ -1,5 +1,7 @@
 import {
   type ApplicationProjectEvent,
+  type CommandId,
+  ProjectCloneCleanup,
   IsoDateTime,
   ModelSelection,
   type OrchestrationProjectShell,
@@ -51,6 +53,8 @@ export const ProjectRow = Schema.Struct({
 });
 export type ProjectRow = typeof ProjectRow.Type;
 
+const decodeCloneCleanup = Schema.decodeUnknownEffect(ProjectCloneCleanup);
+
 const ProjectDbRow = Schema.Struct({
   ...ProjectRow.fields,
   defaultModelSelection: Schema.NullOr(Schema.fromJsonString(ModelSelection)),
@@ -87,6 +91,21 @@ export class ProjectStoreV2 extends Context.Service<
   {
     /** Call inside the commit transaction. */
     readonly apply: (event: ApplicationProjectEvent) => Effect.Effect<void, ProjectStoreV2Error>;
+    /** Record possible leftover files atomically with a new project deletion. */
+    readonly beginCloneCleanup: (
+      projectId: ProjectId,
+      commandId: CommandId,
+      destinationPath: string,
+    ) => Effect.Effect<void, ProjectStoreV2Error>;
+    readonly settleCloneCleanup: (
+      projectId: ProjectId,
+      commandId: CommandId,
+      status: ProjectCloneCleanup["status"] | null,
+    ) => Effect.Effect<void, ProjectStoreV2Error>;
+    readonly getCloneCleanup: (
+      projectId: ProjectId,
+      commandId?: CommandId,
+    ) => Effect.Effect<ProjectCloneCleanup | null, ProjectStoreV2Error>;
     readonly get: (
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
@@ -323,6 +342,39 @@ export const make = Effect.gen(function* () {
 
   return ProjectStoreV2.of({
     apply,
+    beginCloneCleanup: Effect.fn("ProjectStoreV2.beginCloneCleanup")(
+      (projectId, commandId, destinationPath) =>
+        sql`
+        INSERT INTO project_clone_cleanup (project_id, command_id, status, show_root)
+        SELECT project_id, ${commandId}, 'unknown', workspace_root = ${destinationPath}
+        FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NOT NULL
+      `.pipe(Effect.asVoid, mapError("beginCloneCleanup")),
+    ),
+    settleCloneCleanup: Effect.fn("ProjectStoreV2.settleCloneCleanup")(
+      (projectId, commandId, status) =>
+        (status === null
+          ? sql`DELETE FROM project_clone_cleanup
+            WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`
+          : sql`UPDATE project_clone_cleanup SET status = ${status}
+            WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`
+        ).pipe(Effect.asVoid, mapError("settleCloneCleanup")),
+    ),
+    getCloneCleanup: Effect.fn("ProjectStoreV2.getCloneCleanup")((projectId, commandId) =>
+      sql<{ readonly status: string; readonly destinationPath: string | null }>`
+        SELECT c.status, CASE WHEN c.show_root = 1 THEN p.workspace_root END AS "destinationPath"
+        FROM project_clone_cleanup c JOIN projection_projects p USING (project_id)
+        WHERE c.project_id = ${projectId} AND p.deleted_at IS NOT NULL
+        ${commandId === undefined ? sql`` : sql`AND c.command_id = ${commandId}`}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.flatMap(([row]) =>
+          row === undefined
+            ? Effect.succeed(null)
+            : decodeCloneCleanup(row.destinationPath === null ? { status: row.status } : row),
+        ),
+        mapError("getCloneCleanup"),
+      ),
+    ),
     get,
     list,
     findActiveByWorkspaceRoot,

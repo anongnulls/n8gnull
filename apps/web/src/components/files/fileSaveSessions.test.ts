@@ -72,17 +72,29 @@ describe("file save sessions", () => {
     expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
   });
 
-  it("confirms a committed write and pauses autosave if the path changed", async () => {
+  it("keeps the original path pending on every surface when its folder changed", async () => {
     using h = setup();
     h.persist.mockResolvedValueOnce(
       AsyncResult.success({ relativePath: target.relativePath, pathChanged: true as const }),
     );
     const release = h.sessions.acquire(target, h.onPendingChange);
     h.sessions.change(target, "committed");
-    release();
+    h.state.unsaved = "committed";
     await vi.runAllTimersAsync();
-    expect(h.confirm).toHaveBeenCalledExactlyOnceWith(target, "committed");
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(h.confirm).not.toHaveBeenCalled();
+    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
+    const secondSurface = vi.fn();
+    const releaseSecond = h.sessions.acquire(target, secondSurface);
+    expect(secondSurface).toHaveBeenLastCalledWith("file.txt", true);
+    release();
+    releaseSecond();
+    h.state.writable = false;
+    const remount = vi.fn();
+    h.sessions.acquire(target, remount);
+    expect(remount).toHaveBeenLastCalledWith("file.txt", true);
+    h.state.writable = true;
+    for (const onWritable of h.state.onWritable) onWritable();
+    await vi.runAllTimersAsync();
     expect(h.reportPathChanged).toHaveBeenCalledOnce();
     expect(h.reportFailure).not.toHaveBeenCalled();
     expect(h.persist).toHaveBeenCalledOnce();
@@ -117,6 +129,7 @@ describe("file save sessions", () => {
     h.sessions.change(target, "newest");
     await vi.runAllTimersAsync();
     expect(h.writes()).toEqual([[target, "committed"]]);
+    expect(h.confirm).not.toHaveBeenCalled();
     expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
     expect(h.reportPathChanged).toHaveBeenCalledTimes(2);
     expect(h.reportFailure).not.toHaveBeenCalled();

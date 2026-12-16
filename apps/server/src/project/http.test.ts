@@ -4,6 +4,7 @@ import {
   type AuthEnvironmentScope,
   AuthFilesystemWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthSessionId,
   AuthTerminalOperateScope,
   EnvironmentAuthenticatedAuth,
@@ -19,42 +20,107 @@ import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
+import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
+import * as ProjectService from "./ProjectService.ts";
 import * as ProjectHttp from "./http.ts";
 import { partialClone } from "./testkit/partialClone.ts";
 
 class ProjectTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.projects) {}
+
+const projectHandler = Effect.fnUntraced(function* (
+  scopes: Set<AuthEnvironmentScope>,
+  services: Layer.Layer<
+    | ProjectStore.ProjectStoreV2
+    | ProjectCloneTracker.ProjectCloneTracker
+    | ProjectService.ProjectService
+    | ServerRuntimeStartup.ServerRuntimeStartup
+  >,
+) {
+  const routes = HttpApiBuilder.layer(ProjectTestApi).pipe(
+    Layer.provide(ProjectHttp.layer),
+    Layer.provide(services),
+    Layer.provide(
+      Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
+        effect.pipe(
+          Effect.provideService(EnvironmentAuthenticatedPrincipal, {
+            sessionId: AuthSessionId.make("test-session"),
+            subject: "test",
+            method: "bearer-access-token",
+            scopes,
+          }),
+        ),
+      ),
+    ),
+    Layer.provide(HttpPlatform.layer),
+    Layer.provide(Etag.layerWeak),
+    Layer.provide(NodeServices.layer),
+  );
+  const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+  yield* Effect.addFinalizer(() => Effect.promise(dispose));
+  return handler;
+});
+
+it.effect("requires operate access to read only the cleanup report by project ID", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scopes = new Set<AuthEnvironmentScope>([
+        AuthOrchestrationReadScope,
+        AuthFilesystemWriteScope,
+      ]);
+      const reads: string[] = [];
+      const handler = yield* projectHandler(
+        scopes,
+        Layer.mergeAll(
+          Layer.mock(ProjectStore.ProjectStoreV2)({}),
+          Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
+          Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({}),
+          Layer.mock(ProjectService.ProjectService)({
+            getCloneCleanup: (id) =>
+              Effect.sync(() => {
+                reads.push(id);
+                return id === "removed:id" ? { status: "unknown" as const } : null;
+              }),
+          }),
+        ),
+      );
+      const read = (id: string) =>
+        Effect.promise(() =>
+          handler(
+            new Request(
+              "http://localhost/api/projects/cleanup-status?projectId=" + encodeURIComponent(id),
+            ),
+          ),
+        );
+      expect((yield* read("removed:id")).status).toBe(403);
+      expect(reads).toEqual([]);
+      scopes.clear();
+      scopes.add(AuthOrchestrationOperateScope);
+      const report = yield* read("removed:id");
+      expect(report.status).toBe(200);
+      expect(report.headers.get("cache-control")).toBe("no-store");
+      expect(yield* Effect.promise(() => report.json())).toEqual({
+        cloneCleanup: { status: "unknown" },
+      });
+      const absent = yield* read("no-report");
+      expect(yield* Effect.promise(() => absent.json())).toEqual({ cloneCleanup: null });
+      expect(reads).toEqual(["removed:id", "no-report"]);
+    }),
+  ),
+);
 
 it.effect("passes each HTTP session's cleanup grant to project deletion", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { project, start, services, grants } = yield* partialClone("/external/repo");
       const scopes = new Set<AuthEnvironmentScope>([AuthOrchestrationOperateScope]);
-      const routes = HttpApiBuilder.layer(ProjectTestApi).pipe(
-        Layer.provide(ProjectHttp.layer),
-        Layer.provide(services),
-        Layer.provide(
-          Layer.mock(ProjectStore.ProjectStoreV2)({
-            listShells: () => Effect.succeed([project]),
-          }),
+      const handler = yield* projectHandler(
+        scopes,
+        Layer.merge(
+          services,
+          Layer.mock(ProjectStore.ProjectStoreV2)({ listShells: () => Effect.succeed([project]) }),
         ),
-        Layer.provide(
-          Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
-            effect.pipe(
-              Effect.provideService(EnvironmentAuthenticatedPrincipal, {
-                sessionId: AuthSessionId.make("test-session"),
-                subject: "test",
-                method: "bearer-access-token",
-                scopes,
-              }),
-            ),
-          ),
-        ),
-        Layer.provide(HttpPlatform.layer),
-        Layer.provide(Etag.layerWeak),
-        Layer.provide(NodeServices.layer),
       );
-      const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
-      yield* Effect.addFinalizer(() => Effect.promise(dispose));
       const remove = Effect.gen(function* () {
         yield* start;
         const response = yield* Effect.promise(() =>

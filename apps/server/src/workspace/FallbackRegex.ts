@@ -48,33 +48,41 @@ try {
   // Validate before wrapping: a misplaced parenthesis can become valid
   // inside a group. Keep the original diagnostic and literal fallback.
   const flags = caseSensitive ? "g" : "gi";
-  const original = new RegExp(pattern, flags);
-  if (!wholeWord) {
-    regex = original;
-  } else {
-    // At either edge reject only a position between two word characters.
-    // Zero-width assertions let the engine retry alternatives at that position.
-    const wrap = (word, body) => {
-      const edge = "(?!(?<=" + word + ")(?=" + word + "))";
-      return edge + "(?:" + body + ")" + edge;
-    };
-    try {
-      // ASCII punctuation escapes such as foo\-bar are valid in the
-      // legacy syntax. Spell them as hex escapes in a Unicode expression.
-      const unicode = pattern.replace(/\\([\x20-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])/g,
-        (_, char) => "\\x" + char.charCodeAt(0).toString(16));
-      regex = new RegExp(wrap("[\\p{Letter}\\p{Mark}\\p{Number}_]", unicode), flags + "u");
-    } catch {
-      // Preserve other legacy syntax. The caller also checks
-      // Unicode boundaries on every returned range.
-      regex = new RegExp(wrap("[a-zA-Z0-9_]", pattern), flags);
-    }
-  }
+  regex = new RegExp(pattern, flags);
 } catch (cause) {
   error = cause.message;
 }
+// The query uses legacy UTF-16 semantics. Unicode mode would also change
+// dots, escapes and case folding in the body. Instead classify the non-ASCII
+// word characters in verified text separately and express them as code units.
+// Only letters, marks and numbers are inserted, never regex syntax.
+const wordCharacter = /[\p{Letter}\p{Mark}\p{Number}]/u;
+const extraWords = new Set();
+let wrapped;
+function withWordEdges(text) {
+  const size = extraWords.size;
+  if (/[^\x00-\x7f]/.test(text)) {
+    for (const char of text) {
+      if (char.charCodeAt(0) > 127 && wordCharacter.test(char)) extraWords.add(char);
+    }
+  }
+  if (wrapped && size === extraWords.size) return wrapped;
+  let single = "[a-zA-Z0-9_";
+  const pairs = new Map();
+  for (const char of extraWords) {
+    if (char.length === 1) single += char;
+    else pairs.set(char[0], (pairs.get(char[0]) ?? "") + char[1]);
+  }
+  const parts = [single + "]"];
+  for (const [high, lows] of pairs) parts.push(high + "[" + lows + "]");
+  const word = "(?:" + parts.join("|") + ")";
+  // A zero-width assertion lets the engine retry at the same position.
+  const edge = "(?!(?<=" + word + ")(?=" + word + "))";
+  return wrapped = new RegExp(edge + "(?:" + regex.source + ")" + edge, regex.flags);
+}
 parentPort.on("message", (text) => {
   if (!regex) return parentPort.postMessage({ error });
+  const matcher = wholeWord ? withWordEdges(text) : regex;
   // Non-empty global matches cannot outnumber the UTF-16 code units.
   // Transfer flat triples instead of cloning an object for every hit.
   const offsets = new Uint32Array(text.length * 3);
@@ -82,7 +90,7 @@ parentPort.on("message", (text) => {
   let index = 0;
   for (const raw of text.split("\n")) {
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    for (const match of line.matchAll(regex)) {
+    for (const match of line.matchAll(matcher)) {
       if (!match[0].length) continue;
       offsets[count++] = index;
       offsets[count++] = match.index;

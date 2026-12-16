@@ -41,6 +41,11 @@ it("shows a cleanup failure alongside the cancelled clone", async () => {
 
 it.each([
   {
+    cleanup: { status: "unknown" },
+    title: "Project removed. Clone cleanup could not be confirmed.",
+    description: "Check the original checkout for leftover files.",
+  },
+  {
     cleanup: { status: "failed", destinationPath: "/checkout/demo" },
     title: "Project removed. Clone cleanup failed.",
     description: "Check the original checkout at /checkout/demo for leftover files.",

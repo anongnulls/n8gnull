@@ -15,7 +15,9 @@ export function reportCloneCleanup(cleanup: ProjectCloneCleanup | undefined) {
       title:
         cleanup.status === "refused"
           ? m(msg("Project removed. Clone cleanup was refused."))
-          : m(msg("Project removed. Clone cleanup failed.")),
+          : cleanup.status === "unknown"
+            ? m(msg("Project removed. Clone cleanup could not be confirmed."))
+            : m(msg("Project removed. Clone cleanup failed.")),
       description: destinationPath
         ? m(msg`Check the original checkout at ${{ destinationPath }} for leftover files.`)
         : m(msg("Check the original checkout for leftover files.")),

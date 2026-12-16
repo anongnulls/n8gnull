@@ -263,6 +263,7 @@ export interface EventSinkV2Shape {
     readonly event: UnsequencedProjectEvent;
     /** Runs before a new command commits, outside the transaction; a failure commits nothing. */
     readonly beforeCommit?: Effect.Effect<void, unknown>;
+    readonly cloneCleanupDestination?: string;
     /** A read-only filesystem check just before SQLite commits a new project root. */
     readonly verifyWorkspaceRoot?: Effect.Effect<void, unknown>;
   }) => Effect.Effect<
@@ -1002,6 +1003,13 @@ const layerBase: Layer.Layer<
           }
           const event = yield* eventStore.appendProjectEvent(input.event);
           yield* projectStore.apply(event);
+          if (event.type === "project.deleted" && input.cloneCleanupDestination !== undefined) {
+            yield* projectStore.beginCloneCleanup(
+              input.projectId,
+              input.commandId,
+              input.cloneCleanupDestination,
+            );
+          }
           const receipt = { ...reserved, resultSequence: event.sequence };
           yield* commandReceipts.upsert(receipt);
           return { receipt, event };

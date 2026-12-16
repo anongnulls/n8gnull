@@ -53,11 +53,14 @@ export class ProjectCloneTracker extends Context.Service<
     /** Check cleanup authority before deletion, then discard only the committed project's clone. */
     readonly discardAfter: <A extends { readonly workspaceRoot: string }, E>(
       projectId: ProjectId,
-      deletion: Effect.Effect<
+      deletion: (destinationPath?: string) => Effect.Effect<
         {
           readonly projectId: ProjectId;
           readonly readProject: Effect.Effect<A, E>;
           readonly committed: boolean;
+          readonly settleCleanup?: (
+            status: ProjectCloneCleanup["status"] | null,
+          ) => Effect.Effect<void>;
         },
         E
       >,
@@ -613,7 +616,7 @@ export const make = Effect.gen(function* () {
         const tracked = current.get(projectId);
         const previous = cleanupReports.get(commandId);
         if (!tracked || previous?.projectId === projectId) {
-          const receipt = yield* deletion;
+          const receipt = yield* deletion();
           return withReport(
             receipt.readProject,
             !receipt.committed &&
@@ -634,7 +637,9 @@ export const make = Effect.gen(function* () {
           (yield* Effect.isSuccess(
             repositories.verifyCloneDestination(destinationPath, destinationIdentity),
           ));
-        const receipt = yield* deletion;
+        const receipt = yield* deletion(
+          !tracked.cleaned && !tracked.checkoutComplete ? destinationPath : undefined,
+        );
         // A replay can return the same project ID after a different clone
         // has claimed it. Only the original commit owns the interrupted work.
         if (!receipt.committed || receipt.projectId !== projectId) return receipt.readProject;
@@ -678,6 +683,7 @@ export const make = Effect.gen(function* () {
         }
         yield* clearRetention(tracked.destinationScope);
         yield* remove(projectId, tracked.destinationScope);
+        if (receipt.settleCleanup) yield* receipt.settleCleanup(report?.status ?? null);
         return withReport(receipt.readProject, report);
       }).pipe(Effect.uninterruptible),
     ).pipe(Effect.flatten);

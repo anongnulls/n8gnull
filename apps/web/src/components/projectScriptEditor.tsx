@@ -1,3 +1,4 @@
+import { m as resolveMessage } from "~/i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import {
   AuthOrchestrationOperateScope,
@@ -28,7 +29,11 @@ import {
   decodeProjectScriptKeybindingRule,
 } from "~/lib/projectScriptKeybindings";
 import { keybindingFromKeyboardEvent } from "~/components/settings/KeybindingsSettings.logic";
-import { commandForProjectScript, nextProjectScriptId } from "~/projectScripts";
+import {
+  commandForProjectScript,
+  nextProjectScriptId,
+  scriptPreviewNavigationUrl,
+} from "~/projectScripts";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useComposerMenuState } from "./chat/useComposerMenuState";
 import {
@@ -128,25 +133,39 @@ export interface ProjectScriptEditorRequest {
   error?: string;
 }
 
+export function invalidScriptPreview(
+  input: NewProjectScriptInput,
+): ProjectScriptEditorRequest | null {
+  if (!input.previewUrl) return null;
+  const previewUrl = scriptPreviewNavigationUrl(input.previewUrl);
+  if (previewUrl === input.previewUrl) return null;
+  return {
+    scriptId: null,
+    initial: { ...input, previewUrl, autoOpenPreview: false },
+    error: resolveMessage(
+      msg("Enter an HTTP or HTTPS preview URL without a username or password."),
+    ),
+  };
+}
+
 export function editorRequestForScript(
   script: ProjectScript,
   keybindings: ResolvedKeybindingsConfig,
 ): ProjectScriptEditorRequest {
-  return {
-    scriptId: script.id,
-    initial: {
-      name: script.name,
-      command: script.command,
-      icon: script.icon,
-      runOnWorktreeCreate: script.runOnWorktreeCreate,
-      waitForSetup: script.runOnWorktreeCreate && script.async === false,
-      runOnSettle: script.runOnSettle ?? false,
-      stopOnSettle: script.stopOnSettle ?? false,
-      keybinding: keybindingValueForCommand(keybindings, commandForProjectScript(script.id)),
-      previewUrl: script.previewUrl ?? null,
-      autoOpenPreview: script.autoOpenPreview ?? false,
-    },
+  const initial: NewProjectScriptInput = {
+    name: script.name,
+    command: script.command,
+    icon: script.icon,
+    runOnWorktreeCreate: script.runOnWorktreeCreate,
+    waitForSetup: script.runOnWorktreeCreate && script.async === false,
+    runOnSettle: script.runOnSettle ?? false,
+    stopOnSettle: script.stopOnSettle ?? false,
+    keybinding: keybindingValueForCommand(keybindings, commandForProjectScript(script.id)),
+    previewUrl: script.previewUrl ?? null,
+    autoOpenPreview: script.autoOpenPreview ?? false,
   };
+  const invalid = invalidScriptPreview(initial);
+  return { initial, ...invalid, scriptId: script.id };
 }
 
 export function ProjectScriptEditorDialog({
@@ -415,6 +434,11 @@ function ProjectScriptEditorForm({
       return;
     }
 
+    const invalid = invalidScriptPreview(payload);
+    if (invalid) {
+      setValidationError(invalid.error ?? null);
+      return;
+    }
     const submission = {};
     pendingSubmissionRef.current = submission;
     setIsSaving(true);

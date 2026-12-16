@@ -294,6 +294,113 @@ it.effect("does not send a token to whatever took over a dead server's port", ()
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect.each(["lost", "truncated"] as const)(
+  "uses a single status GET by ID after a %s project removal reply",
+  (failure) =>
+    Effect.gen(function* () {
+      const { baseDir, project } = yield* makeProjectLookupFixture();
+      const snapshot = yield* readProjects(baseDir);
+      yield* persistServerRuntimeState({
+        path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3_773,
+        }),
+      });
+      const requests: string[] = [];
+      const fetch: typeof globalThis.fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        requests.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
+        if (init?.method === "POST") {
+          if (failure === "lost") throw new DOMException("Lost response", "NetworkError");
+          return new Response("{", { headers: { "content-type": "application/json" } });
+        }
+        return Response.json(
+          url.pathname === "/api/projects" ? snapshot : { cloneCleanup: { status: "unknown" } },
+        );
+      };
+      const error = yield* runCli([
+        "project",
+        "remove",
+        project.workspaceRoot,
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.flip);
+      assert.include(error.message, "cleanup-status");
+      assert.include(error.message, project.id);
+      assert.include(error.message, "Do not repeat");
+      const output = yield* runCli([
+        "project",
+        "cleanup-status",
+        project.id,
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        Effect.provideService(FetchHttpClient.Fetch, fetch),
+        Effect.andThen(TestConsole.logLines),
+        Effect.provide(Layer.fresh(TestConsole.layer)),
+      );
+      const message = String(output.at(-1));
+      assert.include(message, "unknown");
+      assert.include(message, "original checkout");
+      assert.notInclude(message, project.workspaceRoot);
+      assert.deepEqual(requests, [
+        "GET /api/projects",
+        "POST /api/projects/mutate",
+        `GET /api/projects/cleanup-status?projectId=${project.id}`,
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("reads cleanup status locally after removal without finding an active project", () =>
+  Effect.gen(function* () {
+    const { baseDir, project, workspaceRoot } = yield* makeProjectLookupFixture();
+    yield* runCli(["project", "remove", project.id, "--base-dir", baseDir]);
+    const output = yield* runCli([
+      "project",
+      "cleanup-status",
+      project.id,
+      "--base-dir",
+      baseDir,
+    ]).pipe(Effect.andThen(TestConsole.logLines), Effect.provide(Layer.fresh(TestConsole.layer)));
+    const message = String(output.at(-1));
+    assert.include(message, "No clone cleanup report");
+    assert.notInclude(message, workspaceRoot);
+    assert.isTrue(yield* (yield* FileSystem.FileSystem).exists(workspaceRoot));
+    assert.deepEqual((yield* readProjects(baseDir)).projects, []);
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect.each(["original", "moved"] as const)(
+  "recovers a persisted refusal locally after the checkout was %s",
+  (location) =>
+    Effect.gen(function* () {
+      const { baseDir, project, workspaceRoot } = yield* makeProjectLookupFixture();
+      yield* withProjectService(baseDir, (projects) =>
+        Effect.gen(function* () {
+          const receipt = yield* projects.deleteWithStatus(
+            { projectId: project.id, commandId: CommandId.make("cleanup-report") },
+            location === "original" ? workspaceRoot : workspaceRoot + "-hidden",
+          );
+          assert.isDefined(receipt.settleCleanup);
+          yield* receipt.settleCleanup!("refused");
+        }),
+      );
+      const output = yield* runCli([
+        "project",
+        "cleanup-status",
+        project.id,
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.andThen(TestConsole.logLines), Effect.provide(Layer.fresh(TestConsole.layer)));
+      const message = String(output.at(-1));
+      assert.include(message, "refused");
+      assert.include(message, location === "original" ? workspaceRoot : "the original checkout");
+      if (location === "moved") assert.notInclude(message, workspaceRoot);
+      assert.deepEqual((yield* readProjects(baseDir)).projects, []);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
 it.effect.each(["refused", "failed"] as const)(
   "warns after removal when clone cleanup was %s",
   (status) =>

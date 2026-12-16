@@ -127,7 +127,7 @@ export const mutateProjectWithClone = Effect.fn("mutateProjectWithClone")(functi
     return yield* projectMutationOperation(projects, mutation);
   return yield* clones.discardAfter(
     mutation.projectId,
-    projects.deleteWithStatus(deleteInput(mutation)),
+    (destinationPath) => projects.deleteWithStatus(deleteInput(mutation), destinationPath),
     mutation.commandId,
   );
 });

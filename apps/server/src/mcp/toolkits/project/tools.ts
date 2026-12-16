@@ -13,6 +13,7 @@ import {
   RuntimeMode,
   ProviderInteractionMode,
   Project,
+  ProjectCloneCleanup,
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectId,
@@ -105,10 +106,22 @@ const ProjectUpdateTool = Tool.make("t3_project_update", {
     defaultModelSelection: Schema.optional(Schema.NullOr(OrchestratorMcpModelSelection)),
   }),
 }).annotate(Tool.Destructive, true);
+const ProjectCleanupStatusTool = Tool.make("t3_project_cleanup_status", {
+  ...shared,
+  description:
+    "Recover a partial clone cleanup report by project ID after a lost deletion response. This never repeats cleanup. If refused, failed or unknown, inspect the original checkout manually. A null result means no report is available.",
+  parameters: Schema.Struct({
+    environmentId: OrchestratorMcpEnvironmentTarget,
+    projectId: ProjectId,
+  }),
+  success: Schema.Struct({ cloneCleanup: Schema.NullOr(ProjectCloneCleanup) }),
+})
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false);
 const ProjectDeleteTool = Tool.make("t3_project_delete", {
   ...shared,
   description:
-    "Delete one project. Nonempty needs `force: true`. Completed checkouts stay on disk. Check cloneCleanup for partial clones. If refused or failed, inspect the original checkout manually.",
+    "Delete one project. Nonempty needs `force: true`. Completed checkouts stay on disk. Check cloneCleanup for partial clones. If refused, failed or unknown, inspect the original checkout manually. After a lost reply use t3_project_cleanup_status with the same project ID.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: ProjectId,
@@ -229,5 +242,6 @@ export const ProjectToolkit = Toolkit.make(
   ProjectCreateTool,
   ProjectUpdateTool,
   ProjectDeleteTool,
+  ProjectCleanupStatusTool,
   ProjectCloneTool,
 );

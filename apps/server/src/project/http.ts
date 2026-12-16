@@ -1,10 +1,13 @@
 import {
   AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
   requiredScopesForProjectMutation,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as HttpEffect from "effect/http/HttpEffect";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
 import {
@@ -54,6 +57,25 @@ export const layer = HttpApiBuilder.group(
           return yield* projects.snapshot.pipe(
             Effect.catch((cause) => failEnvironmentInternal("project_snapshot_failed", cause)),
           );
+        }),
+      )
+      .handle(
+        "cleanupStatus",
+        Effect.fn("environment.projects.cleanupStatus")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationOperateScope);
+          yield* HttpEffect.appendPreResponseHandler((_request, response) =>
+            Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
+          );
+          // A deleted project no longer appears in the active workspace list.
+          const cloneCleanup = yield* projects
+            .getCloneCleanup(args.query.projectId)
+            .pipe(
+              Effect.catch((cause) =>
+                failEnvironmentInternal("project_cleanup_status_failed", cause),
+              ),
+            );
+          return { cloneCleanup };
         }),
       )
       .handle(
