@@ -639,7 +639,10 @@ export const make = Effect.gen(function* () {
       });
       // Successful discard records "removed" and releases the old claim
       // before verification, cancellation, or any fresh preparation can fail.
-      if (tracked.cleanup !== "removed") yield* discardPartial(tracked);
+      if (tracked.cleanup !== "removed")
+        yield* discardPartial(tracked).pipe(
+          Effect.catchIf(SourceControlRepositoryService.cleanupVerifiedEmpty, () => Effect.void),
+        );
       return yield* withPreparedClaim(
         { destinationPath, remoteUrl: cloneUrl, protocol },
         (prepared, scope) => resume(prepared.destinationIdentity, scope),

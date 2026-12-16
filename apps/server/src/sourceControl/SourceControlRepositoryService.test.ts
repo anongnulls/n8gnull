@@ -14,6 +14,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -589,6 +591,89 @@ it.effect.each(["occupied", "replaced", "indeterminate spawn"] as const)(
       );
       assert.isTrue(failed);
       assert.deepEqual(events, ["unknown"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["empty", "arrival", "timeout", "cancel"] as const)(
+  "allows a retry only after an uninterrupted, stable pre-launch inspection (%s)",
+  (phase) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const destinationPath = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "preflight-" }),
+      );
+      const note = path.join(destinationPath, "notes");
+      const inspecting = yield* Deferred.make<void>();
+      const gate = yield* Deferred.make<void>();
+      let failed = false;
+      let interrupted = false;
+      const events: string[] = [];
+      const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+        execute: (input) =>
+          Effect.gen(function* () {
+            failed = true;
+            yield* input.onProcessNotStarted ?? Effect.void;
+            return yield* new GitCommandError({
+              operation: input.operation,
+              command: "git",
+              cwd: input.cwd,
+              detail: "Git not installed.",
+            });
+          }),
+      };
+      const fileSystem = FileSystem.makeNoop({
+        realPath: fs.realPath,
+        makeDirectory: () => Effect.void,
+        readDirectory: (directory) =>
+          Effect.gen(function* () {
+            const names = yield* fs.readDirectory(directory);
+            if (!failed) return names;
+            if (phase === "arrival") yield* fs.writeFileString(note, "mine");
+            if (phase === "timeout" || phase === "cancel") {
+              yield* Deferred.succeed(inspecting, undefined);
+              yield* Deferred.await(gate).pipe(
+                Effect.onInterrupt(() =>
+                  Effect.sync(() => {
+                    interrupted = true;
+                  }),
+                ),
+              );
+            }
+            return names;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        const request = service.cloneRepository(
+          { destinationPath, remoteUrl: CLONE_URLS.url },
+          {
+            timeoutMs: phase === "cancel" ? null : 1000,
+            onCheckoutNotStarted: Effect.sync(() => void events.push("not started")),
+            onCheckoutUnconfirmed: Effect.sync(() => void events.push("unknown")),
+          },
+        );
+        const clone = yield* request.pipe(Effect.flip, Effect.forkChild);
+        if (phase === "timeout" || phase === "cancel") {
+          yield* Deferred.await(inspecting);
+          yield* TestClock.adjust(0);
+          if (phase === "timeout") yield* TestClock.adjust("1 second");
+          else {
+            yield* Fiber.interrupt(clone).pipe(Effect.forkChild({ startImmediately: true }));
+            yield* TestClock.adjust(0);
+          }
+          // Releasing this gate must not allow a late empty result to grant Retry.
+          yield* Deferred.succeed(gate, undefined);
+        }
+        if (phase === "cancel") yield* Fiber.await(clone);
+        else {
+          const error = yield* Fiber.join(clone);
+          if (phase === "timeout") assert.include(error.detail, "timed out");
+        }
+        assert.deepEqual(events, [phase === "empty" ? "not started" : "unknown"]);
+        assert.equal(interrupted, phase === "timeout" || phase === "cancel");
+        if (phase === "arrival") assert.equal(yield* fs.readFileString(note), "mine");
+      }).pipe(Effect.provide(layer({ git, fileSystem })));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

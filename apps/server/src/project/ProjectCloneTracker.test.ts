@@ -765,6 +765,65 @@ describe("ProjectCloneTracker", () => {
     },
   );
 
+  it.effect.each(["empty", "occupied"] as const)(
+    "rechecks the destination in the same Retry after a verified empty removal (%s)",
+    (state) => {
+      let prepares = 0;
+      let discards = 0;
+      let releases = 0;
+      const verifiedEmpty = Object.assign(
+        new SourceControlRepositoryError({
+          operation: "discardClone",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail: "The remover failed after emptying the checkout.",
+        }),
+        { destinationEmpty: true },
+      );
+      const harness = makeHarness({
+        prepareIdentity: () =>
+          Effect.suspend(() => {
+            prepares++;
+            if (prepares > 1 && state === "occupied") return Effect.fail(destinationError);
+            return Effect.succeed("pin-" + prepares);
+          }),
+        discard: () =>
+          Effect.suspend(() => {
+            discards++;
+            return Effect.fail(verifiedEmpty);
+          }),
+        release: () => {
+          releases++;
+        },
+        clone: (input, options) =>
+          Effect.gen(function* () {
+            if (prepares === 1) return yield* destinationError;
+            expect(options?.destinationIdentity).toBe("pin-2");
+            return { cwd: input.destinationPath, remoteUrl: input.remoteUrl!, repository: null };
+          }),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Effect.yieldNow;
+        const previous = yield* tracker.get(projectId);
+        if (state === "empty") {
+          expect(yield* tracker.retry(projectId)).toBe(true);
+          yield* Effect.yieldNow;
+          const current = yield* tracker.get(projectId);
+          expect(current?.phase).toBe("done");
+          expect(current?.attemptId).not.toBe(previous?.attemptId);
+        } else {
+          expect(yield* Effect.flip(tracker.retry(projectId))).toEqual(destinationError);
+          expect((yield* tracker.get(projectId))?.attemptId).toBe(previous?.attemptId);
+          yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
+        }
+        expect(prepares).toBe(2);
+        expect(discards).toBe(1);
+        expect(releases).toBe(2);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
   it.effect("retires the pin after retry cleanup even if fresh verification fails", () => {
     let releases = 0;
     let prepares = 0;

@@ -1,3 +1,4 @@
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -454,6 +455,14 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const inspectionError = (operation: "cloneRepository" | "discardClone") => (cause: unknown) =>
+    new CloneDestinationUnconfirmed({
+      operation,
+      provider: SourceControlProviderKind.make("unknown"),
+      detail: "The clone destination could not be inspected.",
+      cause,
+    });
+
   const acquireDestination = Effect.fnUntraced(function* (
     destination: string,
     operation: "cloneRepository" | "discardClone",
@@ -466,13 +475,7 @@ export const make = Effect.gen(function* () {
             destination,
             operation === "cloneRepository" && expected === undefined,
           ),
-        catch: (cause) =>
-          new CloneDestinationUnconfirmed({
-            operation,
-            provider: SourceControlProviderKind.make("unknown"),
-            detail: "The clone destination could not be inspected.",
-            cause,
-          }),
+        catch: inspectionError(operation),
       }),
       (pin) => Effect.promise(() => pin.close()),
     );
@@ -496,6 +499,28 @@ export const make = Effect.gen(function* () {
       Effect.flatMap((pin) => use(pin.directory, pin.cwdIdentity)),
       Effect.scoped,
     );
+
+  // Check the public name against the original pin on both sides of the
+  // listing. A directory can acquire data without changing identity.
+  const isVerifiedEmpty = Effect.fnUntraced(function* (
+    destination: string,
+    operation: "cloneRepository" | "discardClone",
+    identity: string,
+  ) {
+    const reopen = acquireDestination(destination, operation, identity);
+    const first = yield* reopen;
+    const before = yield* Effect.tryPromise({
+      try: first.revision,
+      catch: inspectionError(operation),
+    });
+    const entries = yield* fileSystem.readDirectory(first.directory, { recursive: false });
+    const last = yield* reopen;
+    const after = yield* Effect.tryPromise({
+      try: last.revision,
+      catch: inspectionError(operation),
+    });
+    return entries.length === 0 && before === after;
+  }, Effect.scoped);
 
   const verifyCloneDestination = Effect.fn("SourceControlRepositoryService.verifyCloneDestination")(
     function* (destinationPath: string, destinationIdentity: string) {
@@ -618,8 +643,7 @@ export const make = Effect.gen(function* () {
         detail: "Unsupported repository URL.",
       });
     }
-    let observedExit = false;
-    let notStarted = false;
+    let launch: "unknown" | "not-started" | "verified-empty" | "exited" = "unknown";
     const unconfirmed = options?.onCheckoutUnconfirmed ?? Effect.void;
     const complete = options?.onCheckoutComplete ?? Effect.void;
     const clone = withDestination(
@@ -642,11 +666,11 @@ export const make = Effect.gen(function* () {
             env,
             progress: { onStderrLine },
             onProcessNotStarted: Effect.sync(() => {
-              notStarted = true;
+              launch = "not-started";
             }),
             onProcessExit: (code) =>
               Effect.suspend(() => {
-                observedExit = true;
+                launch = "exited";
                 return code === 0 ? complete : Effect.void;
               }),
           })
@@ -666,24 +690,32 @@ export const make = Effect.gen(function* () {
             ),
           ),
     ).pipe(
+      // Inspection runs inside the existing clone deadline, before the
+      // uninterruptible exit notification. A blocked listing must not delay
+      // cancellation or grant a retry after the timeout.
+      Effect.tapError(() => {
+        if (
+          launch !== "not-started" ||
+          !(options?.onCheckoutNotStarted || options?.onCheckoutUnconfirmed)
+        )
+          return Effect.void;
+        return isVerifiedEmpty(destinationPath, "cloneRepository", destinationIdentity).pipe(
+          Effect.match({
+            onFailure: () => undefined,
+            onSuccess: (empty) => {
+              if (empty) launch = "verified-empty";
+            },
+          }),
+        );
+      }),
       // A process may have exited even if its output hasn't drained. Keep
       // uncertain outcomes blocked, including failure to acquire the pin.
       Effect.onExit((exit) => {
-        if (observedExit) return Effect.void;
+        if (launch === "exited") return Effect.void;
         if (Exit.isSuccess(exit)) return complete;
-        if (!notStarted) return unconfirmed;
-        // The preparation pin is still held. Read only the original directory
-        // and recheck its public name before allowing fresh preparation.
-        return withDestination(destinationPath, "cloneRepository", destinationIdentity, (cwd) =>
-          fileSystem.readDirectory(cwd, { recursive: false }),
-        ).pipe(
-          Effect.tap(() => verifyCloneDestination(destinationPath, destinationIdentity)),
-          Effect.matchEffect({
-            onFailure: () => unconfirmed,
-            onSuccess: (entries) =>
-              entries.length === 0 ? (options?.onCheckoutNotStarted ?? Effect.void) : unconfirmed,
-          }),
-        );
+        return launch === "verified-empty" && !Cause.hasInterrupts(exit.cause)
+          ? (options?.onCheckoutNotStarted ?? Effect.void)
+          : unconfirmed;
       }),
     );
     const watchedClone = onProgress
@@ -778,18 +810,9 @@ export const make = Effect.gen(function* () {
       });
     const inspect = (directory: string) =>
       fileSystem.readDirectory(directory).pipe(Effect.mapError(unconfirmed));
-    const reopen = acquireDestination(normalized, "discardClone", destinationIdentity);
-    // Bracket the final listing with independent opens against the original
-    // pin. Reject a changed name or metadata without retrying any deletion.
-    const verifyEmpty = Effect.scoped(
-      Effect.gen(function* () {
-        const first = yield* reopen;
-        const before = yield* Effect.tryPromise({ try: first.revision, catch: unconfirmed });
-        const remaining = yield* inspect(first.directory);
-        const last = yield* reopen;
-        const after = yield* Effect.tryPromise({ try: last.revision, catch: unconfirmed });
-        if (before !== after || remaining.length > 0) return yield* unconfirmed();
-      }),
+    const verifyEmpty = isVerifiedEmpty(normalized, "discardClone", destinationIdentity).pipe(
+      Effect.mapError(unconfirmed),
+      Effect.flatMap((empty) => (empty ? Effect.void : Effect.fail(unconfirmed()))),
     );
     // Always open the original directory before certifying cleanup. A missing
     // path could mean a move, even if the caller verified it just before commit.
