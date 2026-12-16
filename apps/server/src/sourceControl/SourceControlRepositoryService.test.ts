@@ -75,6 +75,7 @@ function layer(input: {
   readonly git?: Partial<GitVcsDriver.GitVcsDriver["Service"]>;
   readonly fileSystem?: FileSystem.FileSystem;
   readonly baseDir?: string;
+  readonly darwinExit?: ChildProcessSpawner.ChildProcessSpawner["Service"]["exitCode"];
 }) {
   const layerService = SourceControlRepositoryService.layer.pipe(
     Layer.provide(
@@ -109,13 +110,25 @@ function layer(input: {
     ),
   );
 
-  const runtime = input.fileSystem
+  const platformService = input.darwinExit
     ? layerService.pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(HostProcess.Platform, "darwin" as const),
+            Layer.mock(ChildProcessSpawner.ChildProcessSpawner)({ exitCode: input.darwinExit }),
+          ),
+        ),
+      )
+    : layerService;
+  const runtime = input.fileSystem
+    ? platformService.pipe(
         Layer.provide(Layer.succeed(FileSystem.FileSystem, input.fileSystem)),
         Layer.provideMerge(NodePath.layer),
         Layer.provide(NodeServices.layer),
       )
-    : layerService.pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+    : platformService.pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
   // Existing clone tests exercise the full-access client.
   return Layer.merge(
     runtime,
@@ -831,7 +844,18 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           commandId,
         );
         assert.deepEqual(outcomes, ["unknown"]);
-        assert.deepEqual(removed.cloneCleanup, { status: "unknown", destinationPath });
+        assert.deepEqual(removed.cloneCleanup, { status: "unknown" });
+        const replay = yield* tracker.discardAfter(
+          projectId,
+          () =>
+            Effect.succeed({
+              projectId,
+              committed: false,
+              readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+            }),
+          commandId,
+        );
+        assert.deepEqual(replay.cloneCleanup, { status: "unknown" });
         assert.equal(yield* fs.readFileString(path.join(moved, "partial")), "original");
         if (phase === "replaced")
           assert.equal(yield* fs.readFileString(path.join(destinationPath, "keep")), "successor");
@@ -840,41 +864,99 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
 );
 
-it.effect("does not claim removal or run another discard if files arrive during cleanup", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const destinationPath = yield* fs.realPath(
-      yield* fs.makeTempDirectoryScoped({ prefix: "clone-arrival-" }),
-    );
-    const added = path.join(destinationPath, "arrived");
-    let insert = false;
-    const fileSystem = FileSystem.makeNoop({
-      realPath: fs.realPath,
-      makeDirectory: () => Effect.void,
-      remove: fs.remove,
-      readDirectory: (directory) =>
-        Effect.gen(function* () {
-          const entries = yield* fs.readDirectory(directory);
-          if (insert) {
-            insert = false;
-            yield* fs.writeFileString(added, "mine");
-          }
-          return entries;
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "distinguishes Darwin cwd refusal and vanished cwd from ordinary cleanup failures",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({
+          directory: HostProcess.Platform.defaultValue() === "linux" ? "/dev/shm" : process.cwd(),
+          prefix: "darwin-cwd-",
         }),
-    });
-    yield* Effect.gen(function* () {
-      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      const { destinationIdentity } = yield* service.prepareClone({
-        destinationPath,
-        remoteUrl: CLONE_URLS.url,
+      );
+      for (const phase of ["refused", "failed", "missing", "spawn"]) {
+        const destinationPath = path.join(parent, phase);
+        const moved = destinationPath + "-moved";
+        let calls = 0;
+        const darwinExit = () =>
+          Effect.gen(function* () {
+            calls++;
+            if (phase === "missing") yield* fs.rename(destinationPath, moved);
+            if (phase === "missing" || phase === "spawn")
+              return yield* PlatformError.systemError({
+                _tag: "NotFound",
+                module: "ChildProcess",
+                method: "spawn",
+                pathOrDescriptor: destinationPath,
+              });
+            return ChildProcessSpawner.ExitCode(phase === "refused" ? 125 : 1);
+          });
+        yield* Effect.gen(function* () {
+          const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+          const { destinationIdentity } = yield* service.prepareClone({
+            destinationPath,
+            remoteUrl: CLONE_URLS.url,
+          });
+          yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+          const error = yield* Effect.flip(
+            service.discardClone(destinationPath, destinationIdentity),
+          );
+          assert.equal(calls, 1);
+          assert.equal(
+            SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+            phase === "refused" || phase === "missing" ? "unknown" : "failed",
+          );
+          assert.isTrue(
+            yield* fs.exists(path.join(phase === "missing" ? moved : destinationPath, ".git")),
+          );
+        }).pipe(Effect.provide(layer({ baseDir: path.join(parent, "state"), darwinExit })));
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([1, 2])(
+  "does not certify cleanup when files arrive during inspection %i",
+  (arrival) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const destinationPath = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "clone-arrival-" }),
+      );
+      const added = path.join(destinationPath, "arrived");
+      let remaining = 0;
+      const fileSystem = FileSystem.makeNoop({
+        realPath: fs.realPath,
+        makeDirectory: () => Effect.void,
+        remove: fs.remove,
+        readDirectory: (directory) =>
+          Effect.gen(function* () {
+            const entries = yield* fs.readDirectory(directory);
+            if (--remaining === 0) {
+              yield* fs.writeFileString(added, "mine");
+            }
+            return entries;
+          }),
       });
-      insert = true;
-      const error = yield* Effect.flip(service.discardClone(destinationPath, destinationIdentity));
-      assert.equal(SourceControlRepositoryService.cleanupFailureStatus(error, "failed"), "unknown");
-      assert.equal(yield* fs.readFileString(added), "mine");
-    }).pipe(Effect.provide(layer({ fileSystem })));
-  }).pipe(Effect.provide(NodeServices.layer)),
+      yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        const { destinationIdentity } = yield* service.prepareClone({
+          destinationPath,
+          remoteUrl: CLONE_URLS.url,
+        });
+        remaining = arrival;
+        const error = yield* Effect.flip(
+          service.discardClone(destinationPath, destinationIdentity),
+        );
+        assert.equal(
+          SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+          "unknown",
+        );
+        assert.equal(yield* fs.readFileString(added), "mine");
+      }).pipe(Effect.provide(layer({ fileSystem })));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("discards only a directory git wrote to", () =>

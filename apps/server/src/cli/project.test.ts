@@ -304,8 +304,8 @@ const brokenBody = (status = 200) =>
     { status, headers: { "content-type": "application/json" } },
   );
 
-it.effect.each(["lost", "truncated", "broken body"] as const)(
-  "uses a single status GET by ID after a %s project removal reply",
+it.effect.each(["lost", "truncated", "broken body", "internal error"] as const)(
+  "uses a single status GET by ID after project removal returns %s",
   (failure) =>
     Effect.gen(function* () {
       const { baseDir, project } = yield* makeProjectLookupFixture();
@@ -324,10 +324,24 @@ it.effect.each(["lost", "truncated", "broken body"] as const)(
         if (init?.method === "POST") {
           if (failure === "lost") throw new DOMException("Lost response", "NetworkError");
           if (failure === "broken body") return brokenBody();
+          if (failure === "internal error")
+            return Response.json(
+              {
+                _tag: "EnvironmentInternalError",
+                code: "internal_error",
+                reason: "project_mutation_failed",
+                traceId: "trace-delete-read",
+              },
+              { status: 500 },
+            );
           return new Response("{", { headers: { "content-type": "application/json" } });
         }
         return Response.json(
-          url.pathname === "/api/projects" ? snapshot : { cloneCleanup: { status: "unknown" } },
+          url.pathname === "/api/projects"
+            ? snapshot
+            : failure === "lost"
+              ? { projectState: "present", cloneCleanup: null }
+              : { projectState: "deleted", cloneCleanup: { status: "unknown" } },
         );
       };
       const error = yield* runCli([
@@ -340,6 +354,7 @@ it.effect.each(["lost", "truncated", "broken body"] as const)(
       assert.include(error.message, "cleanup-status");
       assert.include(error.message, project.id);
       assert.include(error.message, "Do not repeat");
+      if (failure === "internal error") assert.include(error.message, "trace-delete-read");
       const output = yield* runCli([
         "project",
         "cleanup-status",
@@ -352,8 +367,13 @@ it.effect.each(["lost", "truncated", "broken body"] as const)(
         Effect.provide(Layer.fresh(TestConsole.layer)),
       );
       const message = String(output.at(-1));
-      assert.include(message, "unknown");
-      assert.include(message, "original checkout");
+      if (failure === "lost") {
+        assert.include(message, "still exists");
+        assert.include(message, project.id);
+      } else {
+        assert.include(message, "unknown");
+        assert.include(message, "original checkout");
+      }
       assert.notInclude(message, project.workspaceRoot);
       assert.deepEqual(requests, [
         "GET /api/projects",
@@ -409,6 +429,7 @@ it.effect("reads cleanup status locally after removal without finding an active 
     ]).pipe(Effect.andThen(TestConsole.logLines), Effect.provide(Layer.fresh(TestConsole.layer)));
     const message = String(output.at(-1));
     assert.include(message, "No clone cleanup report");
+    assert.include(message, "was removed");
     assert.notInclude(message, workspaceRoot);
     assert.isTrue(yield* (yield* FileSystem.FileSystem).exists(workspaceRoot));
     assert.deepEqual((yield* readProjects(baseDir)).projects, []);
@@ -465,7 +486,8 @@ it.effect.each(["refused", "failed", "unknown"] as const)(
               deletedAt: project.updatedAt,
               cloneCleanup: {
                 status,
-                ...(status === "refused" ? { destinationPath: project.workspaceRoot } : {}),
+                // Even a stale server response must not direct an operator to a successor.
+                ...(status === "failed" ? {} : { destinationPath: project.workspaceRoot }),
               },
             })
           : Response.json(snapshot);
@@ -481,7 +503,7 @@ it.effect.each(["refused", "failed", "unknown"] as const)(
         message,
         status === "refused" ? project.workspaceRoot : "the original checkout",
       );
-      if (status === "failed") assert.notInclude(message, project.workspaceRoot);
+      if (status !== "refused") assert.notInclude(message, project.workspaceRoot);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

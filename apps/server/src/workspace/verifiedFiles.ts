@@ -116,11 +116,23 @@ export function isMissingOrDisallowedDirectory(cause: unknown): boolean {
   return cause.code === "ENOENT" || cause.code === "ENOTDIR" || cause.code === "ELOOP";
 }
 
+// Do not use atime, which the directory listing itself may update.
+function directoryRevision(stat: NodeFS.BigIntStats) {
+  return `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}:${stat.nlink}`;
+}
+
 /** Retain this pin until the last identity comparison. An open directory
  * prevents inode reuse even when libuv substitutes ctime for birthtime. */
 export async function openPinnedDirectory(canonicalPath: string, create = false) {
   checkCanonical(canonicalPath);
-  if (platform === "win32") return openPinnedWindowsDirectory(canonicalPath, create);
+  if (platform === "win32") {
+    const pin = await openPinnedWindowsDirectory(canonicalPath, create);
+    // The Windows pin prevents renames of the entire directory chain.
+    return {
+      ...pin,
+      revision: async () => directoryRevision(await NodeFSP.stat(pin.directory, { bigint: true })),
+    };
+  }
   const handle = await openVerifiedDirectory(canonicalPath, create);
   try {
     const { dev, ino } = await handle.stat({ bigint: true });
@@ -129,6 +141,7 @@ export async function openPinnedDirectory(canonicalPath: string, create = false)
       directory: platform === "linux" ? `/proc/self/fd/${handle.fd}` : canonicalPath,
       identity,
       cwdIdentity: identity,
+      revision: async () => directoryRevision(await handle.stat({ bigint: true })),
       close: () => handle.close(),
     };
   } catch (error) {

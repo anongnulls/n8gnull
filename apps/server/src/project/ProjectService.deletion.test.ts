@@ -210,7 +210,10 @@ it.effect.each(["removed", "refused", "failed"] as const)(
           projectId,
         };
         const deletion = mutateProjectWithClone(service, tracker, command);
-        assert.isNull(yield* service.getCloneCleanup(projectId));
+        assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+          projectState: "present",
+          cloneCleanup: null,
+        });
         assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
         assert.isNull(yield* tracker.get(projectId));
         const expectedEvents = status === "refused" ? ["release"] : ["discard", "release"];
@@ -223,12 +226,18 @@ it.effect.each(["removed", "refused", "failed"] as const)(
         assert.equal((yield* tracker.get(projectId))?.phase, "running");
         const restarted = yield* ProjectService.make;
         const emptyTracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
-        assert.deepEqual(yield* restarted.getCloneCleanup(projectId), expected);
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: expected,
+        });
         assert.deepEqual(
           (yield* mutateProjectWithClone(restarted, emptyTracker, command)).cloneCleanup,
           expected,
         );
-        assert.isNull(yield* store.getCloneCleanup(projectId, CommandId.make("different")));
+        assert.deepEqual(yield* store.getCleanupStatus(projectId, CommandId.make("different")), {
+          projectState: "deleted",
+          cloneCleanup: null,
+        });
         assert.deepEqual(events, expectedEvents);
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),
@@ -251,7 +260,10 @@ it.effect(
         assert.isTrue(receipt.committed);
         // Simulate process loss before the tracker can report a result.
         const restarted = yield* ProjectService.make;
-        assert.deepEqual(yield* restarted.getCloneCleanup(projectId), { status: "unknown" });
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "unknown" },
+        });
         assert.deepEqual((yield* restarted.delete({ projectId, commandId })).cloneCleanup, {
           status: "unknown",
         });
@@ -260,10 +272,16 @@ it.effect(
         ]);
         const store = yield* ProjectStore.ProjectStoreV2;
         yield* store.settleCloneCleanup(projectId, CommandId.make("different"), "removed");
-        assert.deepEqual(yield* restarted.getCloneCleanup(projectId), { status: "unknown" });
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "unknown" },
+        });
         yield* store.settleCloneCleanup(projectId, commandId, "refused");
         yield* store.settleCloneCleanup(projectId, commandId, "removed");
-        assert.deepEqual(yield* restarted.getCloneCleanup(projectId), { status: "refused" });
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "refused" },
+        });
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),
 );
@@ -280,11 +298,18 @@ it.effect(
         const service = yield* ProjectService.make;
         yield* sql`CREATE TRIGGER reject_marker BEFORE INSERT ON project_clone_cleanup
         BEGIN SELECT RAISE(ABORT, 'marker unavailable'); END`;
-        const deletion = service.deleteWithStatus(command, "/partial");
+        assert.deepEqual(yield* service.getCleanupStatus(ProjectId.make("missing")), {
+          projectState: "missing",
+          cloneCleanup: null,
+        });
+        const deletion = service.deleteWithStatus(command, `/work/${projectId}`);
         assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
         const store = yield* ProjectStore.ProjectStoreV2;
         assert.isTrue(Option.isSome(yield* store.get(projectId)));
-        assert.isNull(yield* service.getCloneCleanup(projectId));
+        assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+          projectState: "present",
+          cloneCleanup: null,
+        });
         yield* sql`DROP TRIGGER reject_marker`;
         const receipt = yield* deletion;
         assert.isTrue(receipt.committed);
@@ -292,7 +317,10 @@ it.effect(
         BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END`;
         assert.isDefined(receipt.settleCleanup);
         yield* receipt.settleCleanup!("refused");
-        assert.deepEqual(yield* service.getCloneCleanup(projectId), { status: "unknown" });
+        assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "unknown" },
+        });
         const replay = yield* deletion;
         assert.isFalse(replay.committed);
         assert.isUndefined(replay.settleCleanup);

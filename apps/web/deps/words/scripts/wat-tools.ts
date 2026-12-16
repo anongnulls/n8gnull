@@ -331,8 +331,10 @@ export function replaceForm(
   let m;
   while ((m = open.exec(code)) !== null) {
     if (m[0].startsWith('"')) continue;
-    let depth = 0,
-      i = m.index,
+    // The opening parenthesis is already consumed. A literal head can itself
+    // contain parentheses, so only balance delimiters in the operands.
+    let depth = 1,
+      i = open.lastIndex,
       inStr = false,
       inComment = false;
     for (; i < code.length; i++) {

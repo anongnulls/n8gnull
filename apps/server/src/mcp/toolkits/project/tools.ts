@@ -13,7 +13,7 @@ import {
   RuntimeMode,
   ProviderInteractionMode,
   Project,
-  ProjectCloneCleanup,
+  ProjectCleanupStatus,
   ProjectCreatePayload,
   ProjectUpdatePayload,
   ProjectId,
@@ -109,12 +109,12 @@ const ProjectUpdateTool = Tool.make("t3_project_update", {
 const ProjectCleanupStatusTool = Tool.make("t3_project_cleanup_status", {
   ...shared,
   description:
-    "Recover a partial clone cleanup report by project ID after a lost deletion response. This never repeats cleanup. If refused, failed or unknown, inspect the original checkout manually. A null result means no report is available.",
+    "Check whether a project is present, deleted or missing by ID after a lost response. This never repeats cleanup. If refused, failed or unknown, inspect the original checkout manually. A null cloneCleanup means no cleanup report is available.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: ProjectId,
   }),
-  success: Schema.Struct({ cloneCleanup: Schema.NullOr(ProjectCloneCleanup) }),
+  success: ProjectCleanupStatus,
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);

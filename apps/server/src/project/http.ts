@@ -68,14 +68,13 @@ export const layer = HttpApiBuilder.group(
             Effect.succeed(HttpServerResponse.setHeader(response, "cache-control", "no-store")),
           );
           // A deleted project no longer appears in the active workspace list.
-          const cloneCleanup = yield* projects
-            .getCloneCleanup(args.query.projectId)
+          return yield* projects
+            .getCleanupStatus(args.query.projectId)
             .pipe(
               Effect.catch((cause) =>
                 failEnvironmentInternal("project_cleanup_status_failed", cause),
               ),
             );
-          return { cloneCleanup };
         }),
       )
       .handle(

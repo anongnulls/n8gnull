@@ -1148,12 +1148,16 @@ it.effect(
                   workspaceRoot: registered,
                   deletedAt: null,
                 }),
-              getCloneCleanup: (id) =>
+              getCleanupStatus: (id) =>
                 Effect.sync(() => {
                   calls.push(["report", id]);
-                  return registered === destinationPath
-                    ? { status: "removed" as const, destinationPath }
-                    : { status: "refused" as const };
+                  return {
+                    projectState: "deleted" as const,
+                    cloneCleanup:
+                      registered === destinationPath
+                        ? { status: "removed" as const, destinationPath }
+                        : { status: "refused" as const },
+                  };
                 }),
               deleteWithStatus: ({ projectId: id }) =>
                 Effect.sync(() => {
@@ -1190,7 +1194,7 @@ it.effect(
             registered === destinationPath
               ? { status: "removed", destinationPath }
               : { status: "refused" };
-          expect(recovery.at(-1)?.result).toEqual({ cloneCleanup });
+          expect(recovery.at(-1)?.result).toEqual({ projectState: "deleted", cloneCleanup });
           expect(result).toMatchObject({ cloneCleanup });
           if (registered !== destinationPath)
             expect(result).not.toHaveProperty("cloneCleanup.destinationPath");

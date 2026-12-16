@@ -597,7 +597,7 @@ export const make = Effect.gen(function* () {
             ...project,
             cloneCleanup: {
               status: report.status,
-              ...(project.workspaceRoot === report.destinationPath
+              ...(report.status !== "unknown" && project.workspaceRoot === report.destinationPath
                 ? { destinationPath: project.workspaceRoot }
                 : {}),
             },

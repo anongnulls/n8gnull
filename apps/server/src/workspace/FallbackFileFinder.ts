@@ -35,7 +35,7 @@ import {
 } from "./WorkspaceIgnore.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
 import { IgnoreBudget } from "./IgnorePatterns.ts";
-import { FallbackRegex } from "./FallbackRegex.ts";
+import { escapeRegExp, FallbackRegex } from "./FallbackRegex.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 
 const SKIP_DIRS = new Set([".git", "node_modules", ".next", ".turbo", ".cache", "dist", "build"]);
@@ -86,8 +86,32 @@ function* lineRanges(
   }
 }
 
+// Git and .ignore may exchange a rule and return to their original contents
+// between reads. Track the directory too, so creating then removing a rule
+// file changes the observation even when both endpoint reads see absence.
+async function ruleRevision(directory: string, rules: readonly string[]) {
+  const identity = (stat: NodeFS.BigIntStats) =>
+    [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(":");
+  const parts = [identity(await NodeFSP.stat(directory, { bigint: true }))];
+  for (const name of rules) {
+    const stat = await NodeFSP.lstat(NodePath.join(directory, name), { bigint: true }).catch(
+      () => undefined,
+    );
+    parts.push(stat ? identity(stat) : "unavailable");
+  }
+  return parts.join("/");
+}
+
+interface ObservedDirectory {
+  readonly directory: string;
+  readonly rules: readonly string[];
+  readonly revision: string;
+  readonly fingerprint: string | undefined;
+}
+
 interface FallbackScan {
   readonly hasGitMarker: boolean;
+  readonly nestedRepositories: readonly string[];
   readonly unchanged: (signal: AbortSignal) => Promise<boolean>;
   readonly publish: (ignored: (relativePath: string) => boolean) => void;
 }
@@ -101,7 +125,8 @@ export class FallbackFileFinder {
   private gitIgnored?: (relativePath: string) => boolean;
 
   private scanned = false;
-  private readonly ready = Promise.withResolvers<Result<boolean>>();
+  private readonly waiters = new Set<(result: Result<boolean>) => void>();
+  private initialFailure: string | undefined;
   private destroyed = false;
 
   private readonly excluded: ((canonicalPath: string) => boolean) | undefined;
@@ -119,15 +144,22 @@ export class FallbackFileFinder {
     return this.scanned;
   }
 
+  private settleReady(result: Result<boolean>) {
+    this.initialFailure = result.ok ? undefined : result.error;
+    for (const complete of this.waiters) complete(result);
+    this.waiters.clear();
+  }
+
   failInitialScan(reason: string) {
-    this.ready.resolve({ ok: false, error: reason });
+    this.settleReady({ ok: false, error: reason });
   }
 
   // Every scan is staged. Only the index can validate Git exclusions
   // and install them alongside the matching paths.
   private async runScan(): Promise<FallbackScan> {
     const budget = new IgnoreBudget();
-    const observations = new Map<string, string | undefined>();
+    const observations: ObservedDirectory[] = [];
+    const nestedRepositories: string[] = [];
     const allowed = (file: string) => !this.excluded?.(file);
     let incomplete = false;
     let hasGitMarker = false;
@@ -141,11 +173,25 @@ export class FallbackFileFinder {
       const { directory: relDir, inherited } = stack.pop()!;
       const absDir = relDir === "" ? this.basePath : NodePath.join(this.basePath, relDir);
       let entries: NodeFS.Dirent[];
+      let rules: string[];
+      let revision: string;
       try {
         if (this.excluded?.(absDir)) continue;
-        entries = await withVerifiedDirectory(absDir, (directory) =>
-          NodeFSP.readdir(directory, { withFileTypes: true }),
-        );
+        ({ entries, rules, revision } = await withVerifiedDirectory(absDir, async (directory) => {
+          const children = await NodeFSP.readdir(directory, { withFileTypes: true });
+          const names = children
+            .map((child) => child.name)
+            .filter(
+              (name) =>
+                (name === ".ignore" || name === ".gitignore") &&
+                allowed(NodePath.join(absDir, name)),
+            );
+          return {
+            entries: children,
+            rules: names,
+            revision: await ruleRevision(directory, names),
+          };
+        }));
       } catch (cause) {
         // A failed root listing cannot establish whether Git or .ignore
         // controls the snapshot. Never replace a known-good scan with it.
@@ -153,14 +199,22 @@ export class FallbackFileFinder {
         incomplete = true;
         continue;
       }
-      if (relDir === "") hasGitMarker = entries.some((entry) => entry.name === ".git");
+      const marker = entries.find((entry) => entry.name === ".git");
+      if (marker) {
+        if (!allowed(NodePath.join(absDir, marker.name)) || marker.isSymbolicLink()) {
+          incomplete = true;
+          continue;
+        }
+        if (relDir) nestedRepositories.push(relDir);
+        else hasGitMarker = true;
+      }
       // Read rules before processing siblings, regardless of readdir order.
       // Pruning here keeps ignored files out of both paging and content reads.
       const ignorePath = NodePath.join(absDir, ".ignore");
       const local = entries.some((entry) => entry.name === ".ignore")
         ? await readWorkspaceIgnore(ignorePath, allowed)
         : undefined;
-      if (allowed(ignorePath)) observations.set(ignorePath, local?.fingerprint);
+      observations.push({ directory: absDir, rules, revision, fingerprint: local?.fingerprint });
       if (local?.unavailable) {
         incomplete = true;
         continue;
@@ -172,7 +226,7 @@ export class FallbackFileFinder {
           break scan;
         }
         const name = entry.name;
-        if (this.excluded?.(NodePath.join(absDir, name))) continue;
+        if (name === ".git" || this.excluded?.(NodePath.join(absDir, name))) continue;
         const rel = relDir === "" ? name : `${relDir}/${name}`;
         const decision = decideByIgnoreFiles(rel, entry.isDirectory(), ignoreFiles, budget);
         if (budget.incomplete) break scan;
@@ -209,6 +263,7 @@ export class FallbackFileFinder {
 
     return {
       hasGitMarker,
+      nestedRepositories: nestedRepositories.sort(),
       publish: (ignored) => {
         if (this.destroyed) return;
         this.gitIgnored = ignored;
@@ -216,16 +271,17 @@ export class FallbackFileFinder {
         this.files = files;
         this.dirs = dirs;
         this.scanned = true;
-        this.ready.resolve(okResult(true));
+        this.settleReady(okResult(true));
       },
       unchanged: async (signal) => {
-        for (const [file, previous] of observations) {
-          if (
-            signal.aborted ||
-            this.destroyed ||
-            !(await workspaceIgnoreUnchanged(file, previous, allowed))
-          )
-            return false;
+        for (const { directory, rules, revision, fingerprint } of observations) {
+          if (signal.aborted || this.destroyed || !allowed(directory)) return false;
+          const file = NodePath.join(directory, ".ignore");
+          if (!(await workspaceIgnoreUnchanged(file, fingerprint, allowed))) return false;
+          const current = await withVerifiedDirectory(directory, (pinned) =>
+            ruleRevision(pinned, rules),
+          ).catch(() => undefined);
+          if (current !== revision) return false;
         }
         return true;
       },
@@ -234,12 +290,17 @@ export class FallbackFileFinder {
 
   async waitForIndexReady(timeoutMs = 15_000): Promise<Result<boolean>> {
     if (this.scanned) return okResult(true);
+    if (this.initialFailure !== undefined) return { ok: false, error: this.initialFailure };
     return new Promise<Result<boolean>>((resolve) => {
-      const timeout = setTimeout(() => resolve(okResult(false)), timeoutMs).unref();
-      void this.ready.promise.then((result) => {
+      const complete = (result: Result<boolean>) => {
         clearTimeout(timeout);
         resolve(result);
-      });
+      };
+      const timeout = setTimeout(() => {
+        this.waiters.delete(complete);
+        resolve(okResult(false));
+      }, timeoutMs).unref();
+      this.waiters.add(complete);
     });
   }
 
@@ -403,7 +464,7 @@ export class FallbackFileFinder {
     const maxPerFile = options?.maxMatchesPerFile ?? 200;
     const caseSensitive =
       options?.caseSensitive ?? (options?.smartCase === false || /[A-Z]/.test(query));
-    const literal = new RegExp(RegExp.escape(query), caseSensitive ? "gu" : "giu");
+    const literal = new RegExp(escapeRegExp(query), caseSensitive ? "gu" : "giu");
     const worker =
       options?.mode === "regex"
         ? FallbackRegex.create(query, caseSensitive, !!options.wholeWord)
@@ -555,6 +616,7 @@ export class FallbackFileFinder {
 
   destroy(): void {
     this.destroyed = true;
+    this.scanned = false;
     this.failInitialScan("Index destroyed.");
     this.files = [];
     this.dirs = [];

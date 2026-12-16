@@ -41,8 +41,9 @@ import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 import { serverInternalPaths } from "../auth/serverInternalPaths.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
-import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
+import { openPinnedDirectory, openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
+import { escapeRegExp } from "./FallbackRegex.ts";
 import { FallbackFileFinder, createFallbackFileFinder } from "./FallbackFileFinder.ts";
 import { IgnoreBudget, type IgnoreFile } from "./IgnorePatterns.ts";
 import { decideByIgnoreFiles, readWorkspaceIgnore } from "./WorkspaceIgnore.ts";
@@ -540,10 +541,6 @@ const readRawLinesForMatches = Effect.fn("WorkspaceSearchIndex.readRawLinesForMa
   });
 });
 
-function escapeRegExp(input: string): string {
-  return input.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
-}
-
 // Git before 2.55 reports wrong `--column` values for every match after a line's first, so
 // later matches are found by their text, searching on from the end of the previous one.
 function locateRegexMatches(
@@ -758,11 +755,41 @@ function mergeSymlinkMatches(
   };
 }
 
+// A failed Git command does not distinguish an ordinary directory from a
+// workspace inside an inaccessible repository. Require Git's discovery
+// diagnostic, never just a missing marker at the workspace root.
+const outsideWorkTree = (result: VcsProcess.VcsProcessOutput | undefined) =>
+  result?.exitCode === 128 &&
+  !result.stderrTruncated &&
+  /^fatal: not a git repository \(or any (?:of the parent directories|parent up to mount point )/.test(
+    result.stderr,
+  );
+
+const confirmOutsideWorkTree = Effect.fn("WorkspaceSearchIndex.confirmOutsideWorkTree")(function* (
+  vcsProcess: VcsProcess.VcsProcess["Service"],
+  cwd: string,
+  spawnCwd?: string,
+) {
+  const result = yield* vcsProcess
+    .run({
+      operation: "WorkspaceSearchIndex.confirmOutsideWorkTree",
+      command: "git",
+      args: ["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-work-tree"],
+      cwd,
+      ...(spawnCwd ? { spawnCwd } : {}),
+      allowNonZeroExit: true,
+      timeoutMs: 10_000,
+    })
+    .pipe(Effect.orElseSucceed(() => undefined));
+  return outsideWorkTree(result);
+});
+
 // fff applies .gitignore files only; Git also ignores paths from .git/info/exclude and the global excludes file.
 const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths")(function* (
   vcsProcess: VcsProcess.VcsProcess["Service"],
   cwd: string,
   hostIsWindows: boolean,
+  spawnCwd?: string,
 ) {
   const result = yield* vcsProcess
     .run({
@@ -779,13 +806,20 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
         "-z",
       ],
       cwd,
+      ...(spawnCwd ? { spawnCwd } : {}),
       allowNonZeroExit: true,
       timeoutMs: 10_000,
       maxOutputBytes: 16 * 1024 * 1024,
     })
     .pipe(Effect.orElseSucceed(() => undefined));
-  if (!result || result.exitCode !== 0) return { status: "unavailable", paths: [] } as const;
-  if (result.stdoutTruncated) return { status: "truncated", paths: [] } as const;
+  if (!result || result.exitCode !== 0) {
+    if (outsideWorkTree(result) || (yield* confirmOutsideWorkTree(vcsProcess, cwd, spawnCwd))) {
+      return { status: "outside", paths: [] } as const;
+    }
+    return { status: "unavailable", paths: [] } as const;
+  }
+  if (result.stdoutTruncated || result.stdoutInvalidUtf8)
+    return { status: "truncated", paths: [] } as const;
   // Folders keep their trailing `/`.
   const paths = result.stdout
     .split("\0")
@@ -936,35 +970,56 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   // Like ripgrep and fff, a `.ignore` that re-includes a path overrules Git's ignore rules for it.
   // Git grep's standard excludes skip such a path, so content searches grep it in a second pass.
   let reincludedPaths: ReadonlyArray<string> = [];
-  const loadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.loadIgnoredPaths")(function* () {
+  const loadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.loadIgnoredPaths")(function* (
+    nested: readonly string[] = [],
+  ) {
     const budget = new IgnoreBudget();
     const decide = makeIgnoreFileDecider(budget);
     const ignored = new Set<string>();
     const reincluded: string[] = [];
-    const git = yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows);
-    for (const entry of git.paths) {
-      const relativePath = trimDirectorySeparator(entry);
-      if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
-        ignored.add(relativePath);
-      } else {
-        reincluded.push(relativePath);
+    let status: Effect.Success<ReturnType<typeof listGitIgnoredPaths>>["status"] = "unavailable";
+    for (const repository of ["", ...nested]) {
+      const repositoryCwd = path.join(root, repository);
+      const git =
+        repository === ""
+          ? yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)
+          : allowed(repositoryCwd)
+            ? yield* Effect.acquireUseRelease(
+                Effect.tryPromise({
+                  try: () => openPinnedDirectory(repositoryCwd),
+                  catch: (cause) =>
+                    new WorkspaceSearchIndexRefreshFailed({
+                      cwd,
+                      reason: "Could not verify a nested repository.",
+                      cause,
+                    }),
+                }),
+                (pin) =>
+                  listGitIgnoredPaths(vcsProcess, repositoryCwd, hostIsWindows, pin.directory),
+                (pin) => Effect.promise(() => pin.close().catch(() => undefined)),
+              ).pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
+      if (!git || (repository !== "" && git.status !== "ready")) {
+        status = "unavailable";
+        break;
+      }
+      if (!repository) status = git.status;
+      for (const entry of git.paths) {
+        const relativePath = joinEntryPath(repository, trimDirectorySeparator(entry));
+        if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
+          ignored.add(relativePath);
+        } else {
+          reincluded.push(relativePath);
+        }
       }
     }
-    return {
-      ignored,
-      reincluded,
-      incomplete: budget.incomplete || git.status === "truncated",
-      status: git.status,
-    };
+    return { ignored, reincluded, incomplete: budget.incomplete || status === "truncated", status };
   });
   type GitExclusions = Effect.Success<ReturnType<typeof loadIgnoredPaths>>;
   let gitStatus: GitExclusions["status"] = "unavailable";
-  // A non-Git workspace has no Git listing. Once Git has supplied its
-  // rules, a failed or partial listing cannot replace them with an empty set.
   const sameExclusions = (left: GitExclusions, right: GitExclusions) =>
     left.status === right.status &&
-    left.status !== "truncated" &&
-    (left.status === "ready" || gitStatus === "unavailable") &&
+    (left.status === "ready" || left.status === "outside") &&
     left.incomplete === right.incomplete &&
     left.ignored.size === right.ignored.size &&
     left.ignored.isSubsetOf(right.ignored) &&
@@ -983,9 +1038,11 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
   // Bracket every fallback scan, including the first one, with Git observations.
   // A rule can move between Git and .ignore while either is being read.
+  let validatedRepositories: readonly string[] = [];
   const scanWithValidation = Effect.fn("WorkspaceSearchIndex.scanWithValidation")(function* () {
+    let nested = validatedRepositories;
     for (let attempt = 0; attempt < 3; attempt++) {
-      const before = fallback ? yield* loadIgnoredPaths() : undefined;
+      const before = fallback ? yield* loadIgnoredPaths(nested) : undefined;
       const result = yield* Effect.tryPromise({
         try: async () => finder.scanFilesAsync(),
         catch: (cause) =>
@@ -999,14 +1056,24 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         return yield* new WorkspaceSearchIndexRefreshFailed({ cwd, reason: result.error });
       if (!before) return;
       const staged = result.value;
-      const after = yield* loadIgnoredPaths();
+      if (!staged) continue;
+      // A new or removed repository changes ownership of the paths below it.
+      // Restart so every repository is observed on both sides of the scan.
+      if (
+        nested.length !== staged.nestedRepositories.length ||
+        nested.some((directory, i) => directory !== staged.nestedRepositories[i])
+      ) {
+        nested = staged.nestedRepositories;
+        continue;
+      }
+      const after = yield* loadIgnoredPaths(nested);
       // Two failed Git commands cannot verify a repository, even on first load.
       if (
-        staged &&
         (!staged.hasGitMarker || after.status === "ready") &&
         sameExclusions(before, after) &&
         (yield* Effect.promise(staged.unchanged))
       ) {
+        validatedRepositories = nested;
         installIgnoredPaths(after);
         staged.publish((relative) => isIgnoredPath(after.ignored, relative, hostIsWindows));
         return;
@@ -1379,21 +1446,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     // Exit 1 means nothing matched.
     if (result?.exitCode === 1) return [];
     if (result?.exitCode !== 0 || result.stdoutTruncated) {
-      // Outside git no rules apply (git exits before reading stdin, so the cause is lost).
-      // Any other failure hides the repository's links rather than leaking ones it ignores.
-      const insideRepository = yield* vcsProcess
-        .run({
-          operation: "WorkspaceSearchIndex.listGitIgnored",
-          command: "git",
-          args: ["rev-parse", "--git-dir"],
-          cwd: repositoryCwd,
-          timeoutMs: 10_000,
-        })
-        .pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
-      return insideRepository ? entries.map((entry) => entry.path) : [];
+      if (yield* confirmOutsideWorkTree(vcsProcess, repositoryCwd)) return [];
+      return entries.map((entry) => entry.path);
     }
     return result.stdout
       .split("\0")

@@ -5,6 +5,7 @@ import {
   ProjectId,
   type Project,
   type ProjectCloneCleanup,
+  type ProjectCleanupStatus,
   type ProjectCreatePayload,
   type ProjectTrackedFolder,
   type ProjectUpdatePayload,
@@ -174,9 +175,9 @@ export class ProjectService extends Context.Service<
       verifyDestination: Effect.Effect<void, SourceControlRepositoryError>,
     ) => Effect.Effect<string, ProjectServiceError | SourceControlRepositoryError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
-    readonly getCloneCleanup: (
+    readonly getCleanupStatus: (
       projectId: ProjectId,
-    ) => Effect.Effect<ProjectCloneCleanup | null, ProjectOperationError>;
+    ) => Effect.Effect<ProjectCleanupStatus, ProjectOperationError>;
     /** Only a newly committed deletion may cancel a live clone. */
     readonly deleteWithStatus: (
       input: ProjectDeleteInput,
@@ -1043,9 +1044,9 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const getCloneCleanup = (projectId: ProjectId, commandId?: CommandId) =>
+  const getCleanupStatus = (projectId: ProjectId, commandId?: CommandId) =>
     projects
-      .getCloneCleanup(projectId, commandId)
+      .getCleanupStatus(projectId, commandId)
       .pipe(
         Effect.mapError(
           (cause) => new ProjectOperationError({ operation: "read-project", projectId, cause }),
@@ -1084,7 +1085,7 @@ export const make = Effect.gen(function* () {
     const readProject = Effect.gen(function* () {
       const project = yield* readCommitted(projectId);
       if (committed) return project;
-      const cleanup = yield* getCloneCleanup(projectId, input.commandId);
+      const { cloneCleanup: cleanup } = yield* getCleanupStatus(projectId, input.commandId);
       return cleanup === null ? project : { ...project, cloneCleanup: cleanup };
     });
     if (!committed || cloneCleanupDestination === undefined)
@@ -1185,7 +1186,7 @@ export const make = Effect.gen(function* () {
       return yield* (yield* deleteWithStatus(input)).readProject;
     }),
     deleteWithStatus,
-    getCloneCleanup,
+    getCleanupStatus,
     getById,
     getByWorkspaceRoot,
     workspaceScanDirectory,

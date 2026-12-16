@@ -1,6 +1,11 @@
 // @effect-diagnostics globalTimers:off
 import * as NodeWorkerThreads from "node:worker_threads";
 
+// Also used by standalone literal searches on Node 22.
+export function escapeRegExp(input: string): string {
+  return input.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+}
+
 // Keep this script self-contained in the packaged server. Patterns are data,
 // never interpolated into the program. The worker receives only verified text.
 const source = String.raw`

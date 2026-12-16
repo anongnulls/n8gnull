@@ -7,6 +7,7 @@ import {
   PROJECT_TRACKED_FOLDERS_MAX,
   type Project,
   type ProjectCloneCleanup,
+  type ProjectCleanupStatus,
   type ProjectMutation,
   type ProjectSnapshot,
   ProjectId,
@@ -59,7 +60,7 @@ type ProjectMutationContext = {
   ) => Effect.Effect<Project, Error, FileSystem.FileSystem | HttpClient.HttpClient | Path.Path>;
 };
 
-const quoteCheckout = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
+const quoteForDisplay = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 const isNoReply = Schema.is(RunningServer.RunningServerNoReplyError);
@@ -115,6 +116,7 @@ export class ProjectResponseLostError extends Schema.TaggedError<ProjectResponse
   {
     operation: Schema.Literals(["remove", "cleanup-status"]),
     projectId: ProjectId,
+    traceId: Schema.optionalKey(Schema.String),
     cause: Schema.Defect(),
   },
 ) {
@@ -122,7 +124,8 @@ export class ProjectResponseLostError extends Schema.TaggedError<ProjectResponse
     if (this.operation === "cleanup-status") {
       return "No cleanup status was received. You can repeat this read-only lookup.";
     }
-    return `Project removal was not confirmed. Do not repeat removal. Run n8gnull project cleanup-status <project-id> with project ID ${JSON.stringify(this.projectId)} and the same --base-dir if specified.`;
+    const trace = this.traceId ? ` Server trace ${JSON.stringify(this.traceId)}.` : "";
+    return `Project removal was not confirmed.${trace} Do not repeat removal. Run n8gnull project cleanup-status <project-id> with project ID ${JSON.stringify(this.projectId)} and the same --base-dir if specified.`;
   }
 }
 
@@ -425,8 +428,7 @@ const findActiveProjectTarget = Effect.fn("findActiveProjectTarget")(function* (
   } satisfies ProjectMutationTarget;
 });
 
-const describeCleanup = Effect.fnUntraced(function* (cleanup: ProjectCloneCleanup | null) {
-  if (!cleanup) return "No clone cleanup report was found. This does not confirm project removal.";
+const describeCleanup = Effect.fnUntraced(function* (cleanup: ProjectCloneCleanup) {
   if (cleanup.status === "removed") return "Partial clone files were removed.";
   const outcome =
     cleanup.status === "refused"
@@ -434,12 +436,31 @@ const describeCleanup = Effect.fnUntraced(function* (cleanup: ProjectCloneCleanu
       : cleanup.status === "unknown"
         ? "status is unknown"
         : "failed";
-  const checkout = cleanup.destinationPath
-    ? yield* quoteCheckout(cleanup.destinationPath).pipe(
-        Effect.orElseSucceed(() => "the original checkout"),
-      )
-    : "the original checkout";
+  const checkout =
+    cleanup.status !== "unknown" && cleanup.destinationPath
+      ? yield* quoteForDisplay(cleanup.destinationPath).pipe(
+          Effect.orElseSucceed(() => "the original checkout"),
+        )
+      : "the original checkout";
   return `Partial clone cleanup ${outcome}. Inspect ${checkout} manually.`;
+});
+
+const describeCleanupStatus = Effect.fnUntraced(function* (
+  id: ProjectId,
+  result: ProjectCleanupStatus,
+) {
+  const name = yield* quoteForDisplay(id);
+  if (result.projectState === "present") {
+    return `Project ${name} still exists. Check this ID again if removal is still in progress.`;
+  }
+  if (result.projectState === "missing") {
+    return `Project ID ${name} was not found. Check the ID and --base-dir. Removal cannot be confirmed.`;
+  }
+  const report =
+    result.cloneCleanup === null
+      ? "No clone cleanup report was found."
+      : yield* describeCleanup(result.cloneCleanup);
+  return `Project ${name} was removed. ${report}`;
 });
 
 type ProjectMutationHandler = (
@@ -478,7 +499,12 @@ const runProjectCommand = Effect.fn("runProjectCommand")(function* (
       }
       return pendingRemoval === undefined
         ? undefined
-        : new ProjectResponseLostError({ operation: "remove", projectId: pendingRemoval, cause });
+        : new ProjectResponseLostError({
+            operation: "remove",
+            projectId: pendingRemoval,
+            ...(isEnvironmentHttpCommonError(cause) ? { traceId: cause.traceId } : {}),
+            cause,
+          });
     };
     const output = yield* RunningServer.changeState({
       scopes:
@@ -488,11 +514,11 @@ const runProjectCommand = Effect.fn("runProjectCommand")(function* (
       viaServer: Effect.fn("project.viaServer")(
         function* (client) {
           if (operation.kind === "cleanup-status") {
-            const { cloneCleanup } = yield* client.projects.cleanupStatus({
+            const result = yield* client.projects.cleanupStatus({
               headers: {},
               query: { projectId: operation.projectId },
             });
-            return yield* describeCleanup(cloneCleanup);
+            return yield* describeCleanupStatus(operation.projectId, result);
           }
           return yield* operation.run({
             snapshot: yield* client.projects.snapshot({ headers: {} }),
@@ -502,18 +528,29 @@ const runProjectCommand = Effect.fn("runProjectCommand")(function* (
             },
           });
         },
-        Effect.mapError(
-          (cause) =>
-            (unreadableSuccess(cause) ? unconfirmed(cause) : undefined) ??
-            projectCommandErrorFromServerAnswer(cause),
-        ),
+        Effect.mapError((cause) => {
+          // A declared internal error can follow a committed deletion if reading
+          // its result failed. Validation and snapshot errors remain definitive.
+          const readbackFailed =
+            pendingRemoval !== undefined &&
+            isEnvironmentHttpCommonError(cause) &&
+            cause.code === "internal_error";
+          if (readbackFailed || unreadableSuccess(cause)) {
+            const recovery = unconfirmed(cause);
+            if (recovery) return recovery;
+          }
+          return projectCommandErrorFromServerAnswer(cause);
+        }),
       ),
       locally: Effect.promise(() => import("../orchestration-v2/runtimeLayer.ts")).pipe(
         Effect.flatMap(({ layerProjectService }) =>
           Effect.gen(function* () {
             const projects = yield* ProjectService.ProjectService;
             if (operation.kind === "cleanup-status") {
-              return yield* describeCleanup(yield* projects.getCloneCleanup(operation.projectId));
+              return yield* describeCleanupStatus(
+                operation.projectId,
+                yield* projects.getCleanupStatus(operation.projectId),
+              );
             }
             return yield* operation.run({
               snapshot: yield* projects.snapshot,
@@ -556,7 +593,9 @@ const projectCleanupStatusCommand = Command.make("cleanup-status", {
     Argument.withDescription("ID of the removed project."),
   ),
 }).pipe(
-  Command.withDescription("Read the last clone cleanup report without repeating project removal."),
+  Command.withDescription(
+    "Check project removal and clone cleanup by ID without repeating removal.",
+  ),
   Command.withHandler((flags) => {
     const id = flags.projectId.trim();
     if (!id)

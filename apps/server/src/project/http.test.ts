@@ -76,10 +76,15 @@ it.effect("requires operate access to read only the cleanup report by project ID
           Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
           Layer.mock(ServerRuntimeStartup.ServerRuntimeStartup)({}),
           Layer.mock(ProjectService.ProjectService)({
-            getCloneCleanup: (id) =>
+            getCleanupStatus: (id) =>
               Effect.sync(() => {
                 reads.push(id);
-                return id === "removed:id" ? { status: "unknown" as const } : null;
+                return id === "removed:id"
+                  ? {
+                      projectState: "deleted" as const,
+                      cloneCleanup: { status: "unknown" as const },
+                    }
+                  : { projectState: "present" as const, cloneCleanup: null };
               }),
           }),
         ),
@@ -100,10 +105,14 @@ it.effect("requires operate access to read only the cleanup report by project ID
       expect(report.status).toBe(200);
       expect(report.headers.get("cache-control")).toBe("no-store");
       expect(yield* Effect.promise(() => report.json())).toEqual({
+        projectState: "deleted",
         cloneCleanup: { status: "unknown" },
       });
       const absent = yield* read("no-report");
-      expect(yield* Effect.promise(() => absent.json())).toEqual({ cloneCleanup: null });
+      expect(yield* Effect.promise(() => absent.json())).toEqual({
+        projectState: "present",
+        cloneCleanup: null,
+      });
       expect(reads).toEqual(["removed:id", "no-report"]);
     }),
   ),

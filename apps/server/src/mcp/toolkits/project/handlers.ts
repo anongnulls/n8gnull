@@ -822,11 +822,9 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       const caller = yield* readCaller();
       yield* assertCallerProjectScope(caller, input.projectId);
       const projects = yield* Project.ProjectService;
-      return {
-        cloneCleanup: yield* projects
-          .getCloneCleanup(input.projectId)
-          .pipe(Effect.mapError(projectFailure)),
-      };
+      return yield* projects
+        .getCleanupStatus(input.projectId)
+        .pipe(Effect.mapError(projectFailure));
     }),
   ),
   t3_project_delete: McpToolAccess.writesEnvironment((input, check) =>

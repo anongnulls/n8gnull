@@ -102,7 +102,7 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadTranscript,
 } from "./orchestrationV2.ts";
-import { Project, ProjectCloneCleanup, ProjectMutation, ProjectSnapshot } from "./project.ts";
+import { Project, ProjectCleanupStatus, ProjectMutation, ProjectSnapshot } from "./project.ts";
 import {
   PullRequestDiffInput,
   PullRequestDiffResult,
@@ -878,7 +878,7 @@ class EnvironmentProjectsHttpApi extends HttpApiGroup.make("projects")
     HttpApiEndpoint.get("cleanupStatus", "/api/projects/cleanup-status", {
       headers: OptionalBearerHeaders,
       query: Schema.Struct({ projectId: ProjectId }),
-      success: Schema.Struct({ cloneCleanup: Schema.NullOr(ProjectCloneCleanup) }),
+      success: ProjectCleanupStatus,
       error: EnvironmentProjectSnapshotErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )

@@ -1535,3 +1535,234 @@ it.live("keeps the previous validated snapshot when the root cannot be listed", 
     expect((yield* index.search("visible", 1)).entries).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
+
+it.live("removes timed-out readiness waiters and drains pending calls on failure or disposal", () =>
+  Effect.promise(async () => {
+    const finder = new FallbackFileFinder("unused");
+    try {
+      const waiting = finder.waitForIndexReady();
+      const elapsed = await Promise.all([finder.waitForIndexReady(1), finder.waitForIndexReady(1)]);
+      expect(elapsed).toEqual([
+        { ok: true, value: false },
+        { ok: true, value: false },
+      ]);
+      expect(finder["waiters"].size).toBe(1);
+      finder.failInitialScan("unavailable");
+      expect(await waiting).toEqual({ ok: false, error: "unavailable" });
+      expect(await finder.waitForIndexReady()).toEqual({ ok: false, error: "unavailable" });
+      expect(finder["waiters"].size).toBe(0);
+    } finally {
+      finder.destroy();
+    }
+    const closing = new FallbackFileFinder("unused");
+    const pending = closing.waitForIndexReady();
+    closing.destroy();
+    expect((await pending).ok).toBe(false);
+    expect(closing["waiters"].size).toBe(0);
+  }),
+);
+
+it.live("escapes a standalone literal without changing a regex query", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "example.txt"), "a.b\naxb\nc+d[");
+    const finder = yield* makeTestFinder(cwd);
+    yield* Effect.promise(async () => {
+      const plain = await finder.grepAsync("a.b");
+      const regex = await finder.grepAsync("a.b", { mode: "regex", timeBudgetMs: 5000 });
+      const invalid = await finder.grepAsync("c+d[", { mode: "regex", timeBudgetMs: 5000 });
+      expect(plain).toMatchObject({ ok: true, value: { items: [{ lineContent: "a.b" }] } });
+      expect(regex).toMatchObject({
+        ok: true,
+        value: { items: [{ lineContent: "a.b" }, { lineContent: "axb" }] },
+      });
+      expect(invalid).toMatchObject({
+        ok: true,
+        value: { items: [{ lineContent: "c+d[" }], regexFallbackError: expect.any(String) },
+      });
+    });
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each([true, false])(
+  "isolates nested Git exclusions before paging and content reads (outer Git: %s)",
+  (outerGit) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      const write = (name: string, contents: string) =>
+        fs.writeFileString(path.join(root, name), contents);
+      for (const dir of ["", "inner", "inner/deep", "sibling"]) {
+        const cwd = path.join(root, dir);
+        if (dir) yield* fs.makeDirectory(cwd);
+        if (dir || outerGit)
+          yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+        yield* fs.writeFileString(path.join(cwd, "sample.txt"), "needle");
+      }
+      yield* fs.makeDirectory(path.join(root, "inner", "hidden"));
+      yield* write("inner/hidden/child.txt", "needle");
+      yield* write("inner/.gitignore", "sample.txt\nhidden/\nreinclude.txt\n");
+      yield* write("inner/.ignore", "!reinclude.txt\n");
+      yield* write("inner/reinclude.txt", "needle");
+      yield* write("inner/deep/.gitignore", "sample.txt\n");
+      const opened = vi.spyOn(verifiedFiles, "openVerifiedFile");
+      let fail = false;
+      const index = yield* WorkspaceSearchIndex.make(root, "paths", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              vcs
+                .run(input)
+                .pipe(
+                  Effect.map((out) =>
+                    fail &&
+                    input.args.includes("ls-files") &&
+                    input.cwd === path.join(root, "inner")
+                      ? { ...out, stdoutTruncated: true }
+                      : out,
+                  ),
+                ),
+          }),
+        ),
+      );
+      const expected = ["inner/reinclude.txt", "sample.txt", "sibling/sample.txt"];
+      const search = () =>
+        index.searchContents({
+          query: "needle",
+          limit: 3,
+          wholeWord: false,
+          caseSensitive: true,
+          useRegex: false,
+        });
+      const result = yield* search();
+      expect(result.matches.map((item) => item.path).toSorted()).toEqual(expected);
+      expect(result.truncated).toBe(false);
+      const names = yield* index.search("*.txt", 3, "file");
+      expect(names.entries.map((item) => item.path).toSorted()).toEqual(expected);
+      expect(names.truncated).toBe(false);
+      const listed = (yield* index.list()).entries.map((item) => item.path);
+      for (const hidden of [
+        "inner/sample.txt",
+        "inner/deep/sample.txt",
+        "inner/hidden/child.txt",
+      ]) {
+        expect(listed).not.toContain(hidden);
+        expect(opened).not.toHaveBeenCalledWith(path.join(root, hidden));
+      }
+      fail = true;
+      expect((yield* Effect.exit(index.refresh()))._tag).toBe("Failure");
+      expect((yield* search()).matches.map((item) => item.path).toSorted()).toEqual(expected);
+      fail = false;
+      yield* write("inner/.gitignore", "hidden/\nreinclude.txt\n");
+      yield* index.refresh();
+      expect(
+        (yield* index.search("sample.txt", 4, "file")).entries.map((item) => item.path).toSorted(),
+      ).toEqual(["inner/sample.txt", "sample.txt", "sibling/sample.txt"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each([true, false])(
+  "requires evidence of non-Git status after a failed Git listing (Git parent: %s)",
+  (gitParent) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      const cwd = path.join(root, "work");
+      yield* fs.makeDirectory(cwd);
+      if (gitParent)
+        yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd: root });
+      yield* fs.writeFileString(path.join(root, ".gitignore"), "hidden.txt\n");
+      yield* fs.writeFileString(path.join(cwd, "hidden.txt"), "needle");
+      const index = yield* WorkspaceSearchIndex.make(cwd, "content", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              vcs
+                .run(input)
+                .pipe(
+                  Effect.map((out) =>
+                    input.args.includes("ls-files")
+                      ? { ...out, exitCode: ChildProcessSpawner.ExitCode(1), stderr: "" }
+                      : out,
+                  ),
+                ),
+          }),
+        ),
+      );
+      const search = index.searchContents({
+        query: "needle",
+        limit: 1,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      });
+      if (gitParent) {
+        expect((yield* Effect.exit(search))._tag).toBe("Failure");
+      } else {
+        expect((yield* search).matches.map((item) => item.path)).toEqual(["hidden.txt"]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each([true, false])(
+  "rejects mixed observations during a rule round trip (delete: %s)",
+  (remove) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      const write = (name: string, contents: string) =>
+        fs.writeFileString(path.join(cwd, name), contents).pipe(Effect.orDie);
+      const toGit = Effect.gen(function* () {
+        yield* write(".gitignore", "notes.txt");
+        if (remove) yield* fs.remove(path.join(cwd, ".ignore")).pipe(Effect.orDie);
+        else yield* write(".ignore", "");
+      });
+      yield* write(".ignore", "notes.txt");
+      yield* write("notes.txt", "needle");
+      let changing = false;
+      let reads = 0;
+      const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              Effect.gen(function* () {
+                if (!changing || !input.args.includes("ls-files")) return yield* vcs.run(input);
+                reads++;
+                if (reads === 2) {
+                  yield* write(".ignore", "notes.txt");
+                  yield* write(".gitignore", "");
+                }
+                const out = yield* vcs.run(input);
+                if (reads <= 2) yield* toGit;
+                return out;
+              }),
+          }),
+        ),
+      );
+      changing = true;
+      yield* index.refresh();
+      expect((yield* index.search("notes", 1)).entries).toEqual([]);
+      expect(
+        (yield* index.searchContents({
+          query: "needle",
+          limit: 1,
+          wholeWord: false,
+          caseSensitive: true,
+          useRegex: false,
+        })).matches,
+      ).toEqual([]);
+      expect(reads).toBeGreaterThan(2);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);

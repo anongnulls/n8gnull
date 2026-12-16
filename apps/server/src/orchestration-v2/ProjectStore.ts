@@ -1,7 +1,8 @@
 import {
   type ApplicationProjectEvent,
   type CommandId,
-  ProjectCloneCleanup,
+  type ProjectCloneCleanup,
+  ProjectCleanupStatus,
   IsoDateTime,
   ModelSelection,
   type OrchestrationProjectShell,
@@ -53,7 +54,7 @@ export const ProjectRow = Schema.Struct({
 });
 export type ProjectRow = typeof ProjectRow.Type;
 
-const decodeCloneCleanup = Schema.decodeUnknownEffect(ProjectCloneCleanup);
+const decodeCleanupStatus = Schema.decodeUnknownEffect(ProjectCleanupStatus);
 
 const ProjectDbRow = Schema.Struct({
   ...ProjectRow.fields,
@@ -102,10 +103,10 @@ export class ProjectStoreV2 extends Context.Service<
       commandId: CommandId,
       status: ProjectCloneCleanup["status"] | null,
     ) => Effect.Effect<void, ProjectStoreV2Error>;
-    readonly getCloneCleanup: (
+    readonly getCleanupStatus: (
       projectId: ProjectId,
       commandId?: CommandId,
-    ) => Effect.Effect<ProjectCloneCleanup | null, ProjectStoreV2Error>;
+    ) => Effect.Effect<ProjectCleanupStatus, ProjectStoreV2Error>;
     readonly get: (
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
@@ -359,20 +360,36 @@ export const make = Effect.gen(function* () {
             WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`
         ).pipe(Effect.asVoid, mapError("settleCloneCleanup")),
     ),
-    getCloneCleanup: Effect.fn("ProjectStoreV2.getCloneCleanup")((projectId, commandId) =>
-      sql<{ readonly status: string; readonly destinationPath: string | null }>`
-        SELECT c.status, CASE WHEN c.show_root = 1 THEN p.workspace_root END AS "destinationPath"
-        FROM project_clone_cleanup c JOIN projection_projects p USING (project_id)
-        WHERE c.project_id = ${projectId} AND p.deleted_at IS NOT NULL
-        ${commandId === undefined ? sql`` : sql`AND c.command_id = ${commandId}`}
+    getCleanupStatus: Effect.fn("ProjectStoreV2.getCleanupStatus")((projectId, commandId) =>
+      sql<{
+        readonly projectState: string;
+        readonly status: string | null;
+        readonly destinationPath: string | null;
+      }>`
+        SELECT CASE WHEN p.deleted_at IS NULL THEN 'present' ELSE 'deleted' END AS "projectState",
+               c.status,
+               CASE WHEN c.status <> 'unknown' AND c.show_root = 1 THEN p.workspace_root END AS "destinationPath"
+        FROM projection_projects p
+        LEFT JOIN project_clone_cleanup c ON p.project_id = c.project_id AND p.deleted_at IS NOT NULL
+          ${commandId === undefined ? sql`` : sql`AND c.command_id = ${commandId}`}
+        WHERE p.project_id = ${projectId}
       `.pipe(
         NodeSqliteClient.readOnly,
         Effect.flatMap(([row]) =>
-          row === undefined
-            ? Effect.succeed(null)
-            : decodeCloneCleanup(row.destinationPath === null ? { status: row.status } : row),
+          decodeCleanupStatus({
+            projectState: row?.projectState ?? "missing",
+            cloneCleanup:
+              row?.status == null
+                ? null
+                : {
+                    status: row.status,
+                    ...(row.destinationPath === null
+                      ? {}
+                      : { destinationPath: row.destinationPath }),
+                  },
+          }),
         ),
-        mapError("getCloneCleanup"),
+        mapError("getCleanupStatus"),
       ),
     ),
     get,

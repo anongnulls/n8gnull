@@ -185,6 +185,12 @@ export const ProjectCloneCleanup = Schema.Struct({
 });
 export type ProjectCloneCleanup = typeof ProjectCloneCleanup.Type;
 
+export const ProjectCleanupStatus = Schema.Struct({
+  projectState: Schema.Literals(["present", "deleted", "missing"]),
+  cloneCleanup: Schema.NullOr(ProjectCloneCleanup),
+});
+export type ProjectCleanupStatus = typeof ProjectCleanupStatus.Type;
+
 export const Project = Schema.Struct({
   id: ProjectId,
   title: TrimmedNonEmptyString,
