@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { parseIgnoreFile } from "./IgnorePatterns.ts";
+import { IgnoreBudget, parseIgnoreFile } from "./IgnorePatterns.ts";
 
 const decide = (contents: string, path: string, isFolder = false) =>
   parseIgnoreFile(contents).decide(path, isFolder);
@@ -55,5 +55,26 @@ describe("parseIgnoreFile", () => {
     expect(decide(pattern, `${"a".repeat(200)}c`)).toBeUndefined();
     expect(decide(pattern.repeat(50), `${"a".repeat(1_000)}c`)).toBeUndefined();
     expect(decide(pattern, `${"a".repeat(200)}b`)).toBe("ignored");
+  });
+});
+
+describe("IgnoreBudget", () => {
+  it("charges the UTF-8 bytes of the path and pattern before allowing a negation", () => {
+    const rules = parseIgnoreFile("!ø");
+    const budget = new IgnoreBudget();
+    expect(budget.spend(16 * 1024 * 1024 - 9)).toBe(true);
+    expect(rules.decide("ø", false, budget)).toBe("included");
+    expect(budget.incomplete).toBe(false);
+    expect(rules.decide("ø", false, budget)).toBe("ignored");
+    expect(budget.incomplete).toBe(true);
+  });
+
+  it("charges the cost of skipping folder-only rules and fails closed before earlier exceptions", () => {
+    const rules = parseIgnoreFile("!file\nfolder/");
+    const budget = new IgnoreBudget();
+    budget.spend(16 * 1024 * 1024 - 25);
+    expect(rules.decide("file", false, budget)).toBe("ignored");
+    expect(budget.incomplete).toBe(true);
+    expect(rules.decide("file", false, new IgnoreBudget())).toBe("included");
   });
 });

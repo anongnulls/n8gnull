@@ -116,6 +116,18 @@ describe("thread links", () => {
     expect(links).toEqual(["[Project] Set up API key"]);
   });
 
+  it.each(["\n", "\r\n", "\r"])(
+    "codeSpanLines respects paragraph boundaries with %j",
+    (newline) => {
+      const link = "<t3-thread://v2/local/t1>";
+      const markdown = (middle: string) => ["`open", middle, link + "`"].join(newline);
+      expect(threadLinkRefs(markdown("still # inside"), local)).toEqual([]);
+      for (const boundary of ["", "## Heading", "- item", "> quoted", "---", "==="]) {
+        expect(threadLinkRefs(markdown(boundary), local), boundary).toEqual([ref("local", "t1")]);
+      }
+    },
+  );
+
   it("leaves links inside code spans and fences as written", () => {
     const markdown = [
       "Live [old](t3-thread://v1/t1), literal `[old](t3-thread://v1/t1)`.",

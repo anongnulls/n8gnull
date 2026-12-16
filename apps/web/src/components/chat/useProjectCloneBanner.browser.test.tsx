@@ -10,9 +10,11 @@ import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
+import "~/index.css";
 
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { render } from "../../../test/render";
+import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { ToastProvider } from "../ui/toast";
 import { ComposerBannerStack } from "./ComposerBannerStack";
 import { useProjectCloneBanner } from "./useProjectCloneBanner";
@@ -43,7 +45,12 @@ function Banner() {
     projectId: ProjectId.make("demo"),
     environmentId: EnvironmentId.make("test"),
   });
-  return <ComposerBannerStack items={projectCloneBannerItem ? [projectCloneBannerItem] : []} />;
+  return (
+    <>
+      <ComposerBannerStack items={projectCloneBannerItem ? [projectCloneBannerItem] : []} />
+      <ConfirmDialogHost />
+    </>
+  );
 }
 
 it("shows a cleanup failure alongside the cancelled clone", async () => {
@@ -52,6 +59,29 @@ it("shows a cleanup failure alongside the cancelled clone", async () => {
   await expect
     .element(screen.getByText("Cleanup could not remove the partial checkout."))
     .toBeVisible();
+});
+
+it("warns before removing a partial clone and respects cancellation", async () => {
+  vi.clearAllMocks();
+  const draftId = seedDraft();
+  await using screen = await render(<Banner />);
+  await screen.getByRole("button", { name: "Remove project" }).click();
+  const dialog = page.getByRole("alertdialog");
+  await expect
+    .element(
+      dialog.getByText(
+        "Removal may delete all files in an unfinished clone. Completed checkouts stay on disk.",
+        { exact: false },
+      ),
+    )
+    .toBeVisible();
+  await expect.element(dialog.getByText("Path: /workspace/demo", { exact: false })).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(removal.command).not.toHaveBeenCalled();
+  expect(removal.release).not.toHaveBeenCalled();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
+    "keep unless removed",
+  );
 });
 
 it.each([
@@ -86,6 +116,7 @@ it.each([
       </ToastProvider>,
     );
     await screen.getByRole("button", { name: "Remove project" }).click();
+    await page.getByRole("button", { name: "Confirm" }).click();
     await vi.waitFor(() => expect(removal.release).toHaveBeenCalledOnce());
     await expect.element(page.getByText(title)).toBeVisible();
     await expect.element(page.getByText(description, { exact: true })).toBeVisible();
@@ -134,6 +165,7 @@ it("recovers a committed removal with refused cleanup without deleting twice", a
     </ToastProvider>,
   );
   await screen.getByRole("button", { name: "Remove project" }).click();
+  await page.getByRole("button", { name: "Confirm" }).click();
   await vi.waitFor(() => expect(removal.release).toHaveBeenCalledOnce());
   expect(removal.status).toHaveBeenCalledExactlyOnceWith({
     environmentId: "test",
@@ -156,6 +188,7 @@ it("keeps the draft and warns when removal cannot be confirmed", async () => {
     </ToastProvider>,
   );
   await screen.getByRole("button", { name: "Remove project" }).click();
+  await page.getByRole("button", { name: "Confirm" }).click();
   await vi.waitFor(() => expect(removal.status).toHaveBeenCalledOnce());
   await expect.element(page.getByText("Could not confirm project removal")).toBeVisible();
   expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
@@ -183,6 +216,7 @@ it("does not recover a denied mutation from an earlier cleanup record", async ()
     </ToastProvider>,
   );
   await screen.getByRole("button", { name: "Remove project" }).click();
+  await page.getByRole("button", { name: "Confirm" }).click();
   await expect.element(page.getByText("Failed to remove project")).toBeVisible();
   expect(removal.status).not.toHaveBeenCalled();
   expect(removal.release).not.toHaveBeenCalled();

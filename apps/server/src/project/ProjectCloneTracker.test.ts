@@ -622,6 +622,49 @@ describe("ProjectCloneTracker", () => {
     },
   );
 
+  it.effect.each(["cancel", "retry"] as const)(
+    "stops discarding after %s discovers an unconfirmed checkout",
+    (action) => {
+      let discards = 0;
+      let releases = 0;
+      const unconfirmed = Object.assign(
+        new SourceControlRepositoryError({
+          operation: "discardClone",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail: "The clone destination could not be verified during cleanup.",
+        }),
+        { destinationUnconfirmed: true },
+      );
+      const harness = makeHarness({
+        clone: () => (action === "cancel" ? Effect.never : Effect.fail(destinationError)),
+        discard: () =>
+          Effect.suspend(() => (++discards === 1 ? Effect.fail(unconfirmed) : Effect.void)),
+        release: () => {
+          releases++;
+        },
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Effect.yieldNow;
+        if (action === "cancel") expect(yield* tracker.cancel(projectId)).toBe(true);
+        else expect(yield* Effect.flip(tracker.retry(projectId))).toEqual(unconfirmed);
+        expect(releases).toBe(1);
+        expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain(
+          "original checkout",
+        );
+        const removed = yield* tracker.discardAfter(
+          projectId,
+          () => Effect.succeed(receipt()),
+          deleteId,
+        );
+        expect(removed.cloneCleanup).toEqual({ status: "unknown" });
+        expect(discards).toBe(1);
+        expect(releases).toBe(1);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
   it.effect("reports failed cleanup independently from cancellation", () => {
     const harness = makeHarness({
       clone: () => Effect.never,

@@ -1075,7 +1075,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     for (let attempt = 0; attempt < 3; attempt++) {
       const before = fallback ? yield* loadIgnoredPaths(nested, unavailable) : undefined;
       const result = yield* Effect.tryPromise({
-        try: async () => finder.scanFilesAsync(),
+        try: async () =>
+          fallback && before
+            ? fallback.scanFilesAsync({ ignored: before.ignored, unavailable })
+            : finder.scanFilesAsync(),
         catch: (cause) =>
           new WorkspaceSearchIndexRefreshFailed({
             cwd,
@@ -1497,7 +1500,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           });
       }),
     );
-    return matches ?? entries.map((entry) => entry.path);
+    return {
+      paths: matches ?? entries.map((entry) => entry.path),
+      incomplete: matches === undefined,
+    };
   });
 
   const scanSymlinkEntries = Effect.fn("WorkspaceSearchIndex.scanSymlinkEntries")(function* () {
@@ -1539,13 +1545,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           (repository) => isWithin(entry.path, repository) && entry.path !== repository,
         ) ?? "",
     );
-    const ignored = new Set(
-      (yield* Effect.forEach(
-        entriesByRepository,
-        ([repository, entries]) => listGitIgnored(repository, entries),
-        { concurrency: 4 },
-      )).flat(),
+    const checks = yield* Effect.forEach(
+      entriesByRepository,
+      ([repository, entries]) => listGitIgnored(repository, entries),
+      { concurrency: 4 },
     );
+    const ignored = new Set(checks.flatMap((check) => check.paths));
     return {
       entries: candidates.filter((entry) =>
         decisions.get(entry.path) === undefined
@@ -1554,7 +1559,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       ),
       linkPaths,
       indexComplete,
-      incomplete: budget.incomplete || ignoreFiles.some(({ file }) => file.unavailable),
+      incomplete:
+        budget.incomplete ||
+        ignoreFiles.some(({ file }) => file.unavailable) ||
+        checks.some((check) => check.incomplete),
     };
   });
 
@@ -1612,7 +1620,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       knownLinkPaths = result.linkPaths;
       // Without a watcher, or before fff has seen every folder, the result is kept only briefly.
       lastSymlinkScanExpiresAt =
-        watched && result.indexComplete
+        watched && result.indexComplete && !result.incomplete
           ? undefined
           : (yield* Clock.currentTimeMillis) + UNWATCHED_SCAN_TTL_MS;
       return result;

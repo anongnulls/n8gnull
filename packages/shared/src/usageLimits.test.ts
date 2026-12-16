@@ -18,6 +18,7 @@ import {
   collectLimitPools,
   elapsedShare,
   exhaustedUsageWindow,
+  hubRoutes,
   paceOf,
   paceRemainingPercent,
   usageLimitDisplayPercent,
@@ -215,6 +216,23 @@ describe("pools", () => {
     checkedAt,
   };
   const laptop = { entry: { target: { label: "Laptop" } } };
+
+  it("hubRoutes strips a final thinking suffix only when a hub lists the base model", () => {
+    const models = ["model", "model(high)", "model(v2)", "other(high)"];
+    const accounts = models.map((id) => ({
+      id,
+      driver: claude,
+      models: [id],
+      usageLimits: { checkedAt, windows: [] },
+    }));
+    const routed = (model: string) =>
+      accounts
+        .filter(hubRoutes([{ ...source, accounts }], claude, model))
+        .map((account) => account.id);
+    expect(routed("model(high)[1M]")).toEqual(["model"]);
+    expect(routed("model(v2)(high)")).toEqual(["model(v2)"]);
+    expect(routed("other(high)")).toEqual(["other(high)"]);
+  });
 
   it("merges one account reported natively on two environments and by a hub into one entry", () => {
     const native = provider({

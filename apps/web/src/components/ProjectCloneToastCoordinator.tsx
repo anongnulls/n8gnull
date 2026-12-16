@@ -217,7 +217,10 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
           secondaryActionProps: {
             children: m(msg("Remove project")),
             onClick: () => {
-              void removeClonedProject({ environmentId, projectId: clone.projectId });
+              void removeClonedProject(
+                { environmentId, projectId: clone.projectId },
+                clone.destinationPath,
+              );
             },
           },
         },

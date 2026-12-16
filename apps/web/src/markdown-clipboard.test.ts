@@ -204,6 +204,19 @@ describe("serializeRenderedMarkdownFragment", () => {
     expect(paragraph.children.map(inline)).toEqual([["text", value]]);
   });
 
+  it.each([
+    ["* * *", "\\* \\* \\*"],
+    ["_ _ _", "\\_ \\_ \\_"],
+    ["~~~", "\\~\\~\\~"],
+    ["\\***", "\\\\\\*\\*\\*"],
+  ])("escapes rule markers in copied prose while preserving backslashes: %s", (rule, escaped) => {
+    const value = "before\n" + rule + "\nafter";
+    const container = new FakeElement("DIV").append(new FakeText(value));
+    const copied = serializeRenderedMarkdownFragment(asNode(container));
+    expect(copied).toBe("before\n" + escaped + "\nafter");
+    expect(textOf(readUserBack(copied))).toBe(value);
+  });
+
   it("escapes literal block starts across containers without escaping real blocks or verbatim spans", () => {
     const el = (tag: string, ...children: Array<FakeElement | string>) =>
       new FakeElement(tag).append(

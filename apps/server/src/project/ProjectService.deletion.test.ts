@@ -16,7 +16,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -271,17 +274,70 @@ it.effect(
           { project_id: projectId, command_id: commandId, status: "unknown", show_root: 0 },
         ]);
         const store = yield* ProjectStore.ProjectStoreV2;
-        yield* store.settleCloneCleanup(projectId, CommandId.make("different"), "removed");
+        assert.isTrue(
+          yield* Effect.isFailure(
+            store.settleCloneCleanup(projectId, CommandId.make("different"), "removed"),
+          ),
+        );
         assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
           projectState: "deleted",
           cloneCleanup: { status: "unknown" },
         });
         yield* store.settleCloneCleanup(projectId, commandId, "refused");
-        yield* store.settleCloneCleanup(projectId, commandId, "removed");
+        assert.isTrue(
+          yield* Effect.isFailure(store.settleCloneCleanup(projectId, commandId, "removed")),
+        );
         assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
           projectState: "deleted",
           cloneCleanup: { status: "refused" },
         });
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect.each(["removed", "delete"] as const)(
+  "detects a silently skipped %s cleanup settlement and allows idempotent confirmation",
+  (mode) =>
+    Effect.gen(function* () {
+      const status = mode === "delete" ? null : mode;
+      const projectId = ProjectId.make("settlement");
+      const commandId = CommandId.make("settlement-command");
+      yield* seedProject(projectId);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ProjectService.make;
+        const receipt = yield* service.deleteWithStatus({ projectId, commandId }, "/partial");
+        assert.isDefined(receipt.settleCleanup);
+        if (status === null)
+          yield* sql`CREATE TRIGGER skip_write BEFORE DELETE ON project_clone_cleanup
+            BEGIN SELECT RAISE(IGNORE); END`;
+        else
+          yield* sql`CREATE TRIGGER skip_write BEFORE UPDATE ON project_clone_cleanup
+            BEGIN SELECT RAISE(IGNORE); END`;
+        const logs: string[] = [];
+        const settle = receipt.settleCleanup!(status).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(String(message));
+              }),
+            ]),
+          ),
+        );
+        yield* settle;
+        assert.lengthOf(logs, 1);
+        assert.include(logs[0]!, "Could not confirm partial clone cleanup.");
+        assert.deepEqual((yield* service.getCleanupStatus(projectId)).cloneCleanup, {
+          status: "unknown",
+        });
+        yield* sql`DROP TRIGGER skip_write`;
+        yield* settle;
+        yield* settle;
+        assert.lengthOf(logs, 1);
+        assert.deepEqual(
+          (yield* service.getCleanupStatus(projectId)).cloneCleanup,
+          status === null ? null : { status },
+        );
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),
 );
@@ -293,6 +349,8 @@ it.effect(
       const projectId = ProjectId.make("atomic-cleanup");
       const command = { projectId, commandId: CommandId.make("atomic-delete"), force: true };
       const threadIds = [ThreadId.make("atomic-first"), ThreadId.make("atomic-second")] as const;
+      const barrierProject = ProjectId.make("barrier");
+      yield* seedProject(barrierProject);
       yield* seedProject(projectId);
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
@@ -302,6 +360,28 @@ it.effect(
         yield* eventSink.write({
           events: threadIds.map((id) => nativeThreadCreated(projectId, id)),
         });
+        // A creation on another project marks the end of each batch in the
+        // live stream, so the rollback assertion doesn't depend on a timer.
+        const created = yield* Queue.unbounded<ThreadId>();
+        const deleted: Array<{ threadId: ThreadId; projectState: string }> = [];
+        yield* eventSink.stream({ afterSequence: yield* eventSink.latestSequence() }).pipe(
+          Stream.runForEach(({ event }) =>
+            Effect.gen(function* () {
+              if (event.type === "thread.created") yield* Queue.offer(created, event.threadId);
+              if (event.type === "thread.deleted") {
+                const { projectState } = yield* service.getCleanupStatus(projectId);
+                deleted.push({ threadId: event.threadId, projectState });
+              }
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const flush = Effect.fnUntraced(function* (name: string) {
+          const id = ThreadId.make(name);
+          yield* eventSink.write({ events: [nativeThreadCreated(barrierProject, id)] });
+          assert.equal(yield* Queue.take(created), id);
+        });
+        yield* flush("subscribed");
         const readDeletions = sql`SELECT event_type FROM orchestration_events
           WHERE event_type IN ('thread.deleted', 'project.deleted') ORDER BY sequence`;
         const readCleanup = sql`SELECT thread_id FROM orchestration_v2_effect_outbox
@@ -339,9 +419,14 @@ it.effect(
         assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
         assert.deepEqual(yield* readDeletions, []);
         assert.deepEqual(yield* readCleanup, []);
+        yield* flush("rolled-back");
+        assert.deepEqual(deleted, []);
         yield* sql`DROP TRIGGER reject_second_child`;
         const receipt = yield* deletion;
         assert.isTrue(receipt.committed);
+        yield* flush("committed");
+        const expected = threadIds.map((threadId) => ({ threadId, projectState: "deleted" }));
+        assert.sameDeepMembers(deleted, expected);
         for (const id of threadIds) {
           assert.isNotNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
         }
@@ -364,6 +449,8 @@ it.effect(
         assert.isUndefined(replay.settleCleanup);
         assert.lengthOf(yield* readCleanup, 8);
         assert.lengthOf(yield* readDeletions, 3);
+        yield* flush("replayed");
+        assert.sameDeepMembers(deleted, expected);
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),
 );

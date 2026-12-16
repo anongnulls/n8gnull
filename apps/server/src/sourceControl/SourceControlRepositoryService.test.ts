@@ -876,13 +876,15 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           prefix: "darwin-cwd-",
         }),
       );
-      for (const phase of ["refused", "failed", "missing", "spawn", "moved"]) {
+      for (const phase of ["refused", "failed", "missing", "spawn", "moved", "arrived"]) {
         const destinationPath = path.join(parent, phase);
         const moved = destinationPath + "-moved";
         let calls = 0;
         const darwinExit = () =>
           Effect.gen(function* () {
             calls++;
+            if (phase === "arrived")
+              yield* fs.writeFileString(path.join(destinationPath, "arrived"), "mine");
             if (phase === "missing" || phase === "moved") yield* fs.rename(destinationPath, moved);
             if (phase === "missing" || phase === "spawn")
               return yield* PlatformError.systemError({
@@ -906,8 +908,10 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           assert.equal(calls, 1);
           assert.equal(
             SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
-            phase === "refused" || phase === "missing" || phase === "moved" ? "unknown" : "failed",
+            phase === "failed" || phase === "spawn" ? "failed" : "unknown",
           );
+          if (phase === "arrived")
+            assert.equal(yield* fs.readFileString(path.join(destinationPath, "arrived")), "mine");
           assert.isTrue(
             yield* fs.exists(
               path.join(phase === "missing" || phase === "moved" ? moved : destinationPath, ".git"),
@@ -916,6 +920,69 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         }).pipe(Effect.provide(layer({ baseDir: path.join(parent, "state"), darwinExit })));
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "rechecks the listing after a failed entry removal and preserves new files",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "discard-failure-" }),
+      );
+      for (const phase of ["unchanged", "arrived", "unreadable", "during", "recreated"]) {
+        const destinationPath = path.join(parent, phase);
+        const added = path.join(destinationPath, "arrived");
+        let calls = 0;
+        const denied = (method: string) =>
+          PlatformError.systemError({
+            _tag: "PermissionDenied",
+            module: "FileSystem",
+            method,
+            pathOrDescriptor: destinationPath,
+          });
+        const fileSystem = FileSystem.makeNoop({
+          realPath: fs.realPath,
+          makeDirectory: () => Effect.void,
+          readDirectory: (directory) =>
+            Effect.gen(function* () {
+              if (calls > 0 && phase === "unreadable") return yield* denied("readDirectory");
+              const entries = yield* fs.readDirectory(directory);
+              if (calls > 0 && phase === "during") yield* fs.writeFileString(added, "mine");
+              return entries;
+            }),
+          remove: (file) =>
+            Effect.gen(function* () {
+              calls++;
+              if (phase === "recreated" && calls === 1) return yield* fs.remove(file);
+              if (phase === "arrived" || phase === "recreated")
+                yield* fs.writeFileString(added, "mine");
+              return yield* denied("remove");
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+          const { destinationIdentity } = yield* service.prepareClone({
+            destinationPath,
+            remoteUrl: CLONE_URLS.url,
+          });
+          yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+          if (phase === "recreated") yield* fs.writeFileString(added, "old");
+          const error = yield* Effect.flip(
+            service.discardClone(destinationPath, destinationIdentity),
+          );
+          assert.equal(
+            SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+            phase === "unchanged" ? "failed" : "unknown",
+            phase,
+          );
+          assert.equal(calls, phase === "recreated" ? 2 : 1);
+          if (phase === "arrived" || phase === "during" || phase === "recreated")
+            assert.equal(yield* fs.readFileString(added), "mine");
+        }).pipe(Effect.provide(layer({ fileSystem })));
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(

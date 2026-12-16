@@ -114,6 +114,11 @@ interface ObservedDirectory {
   readonly fingerprint: string | undefined;
 }
 
+interface ScanExclusions {
+  readonly ignored: ReadonlySet<string>;
+  readonly unavailable: ReadonlySet<string>;
+}
+
 interface FallbackScan {
   readonly hasGitMarker: boolean;
   readonly nestedRepositories: readonly string[];
@@ -161,7 +166,7 @@ export class FallbackFileFinder {
 
   // Every scan is staged. Only the index can validate Git exclusions
   // and install them alongside the matching paths.
-  private async runScan(): Promise<FallbackScan | undefined> {
+  private async runScan(exclusions?: ScanExclusions): Promise<FallbackScan | undefined> {
     const budget = new IgnoreBudget();
     const observations: ObservedDirectory[] = [];
     const nestedRepositories: string[] = [];
@@ -228,19 +233,26 @@ export class FallbackFileFinder {
         ? await readWorkspaceIgnore(ignorePath, allowed)
         : undefined;
       observations.push({ directory: absDir, rules, revision, fingerprint: local?.fingerprint });
+      // An unavailable checkout is visited only to re-observe its marker.
+      // Its descendants must not consume the file or pattern budget.
+      if (exclusions?.ignored.has(relDir)) continue;
       if (local?.unavailable) {
         incomplete = true;
         continue;
       }
       const ignoreFiles = local ? [{ directory: relDir, file: local }, ...inherited] : inherited;
       for (const entry of entries) {
-        if (files.length >= MAX_SCAN_FILES) {
-          incomplete = true;
-          break scan;
-        }
         const name = entry.name;
         if (name === ".git" || this.excluded?.(NodePath.join(absDir, name))) continue;
         const rel = relDir === "" ? name : `${relDir}/${name}`;
+        // The pre-scan set already accounts for .ignore re-inclusions. Prune
+        // before pattern matching, stat or counting any of these paths.
+        if (exclusions?.ignored.has(rel)) {
+          if (entry.isDirectory() && exclusions.unavailable.has(rel)) {
+            stack.push({ directory: rel, inherited: [] });
+          }
+          continue;
+        }
         const decision = decideByIgnoreFiles(rel, entry.isDirectory(), ignoreFiles, budget);
         if (budget.incomplete) break scan;
         if (decision === "ignored") continue;
@@ -250,6 +262,10 @@ export class FallbackFileFinder {
           dirs.push({ relativePath: dirRel, dirName: `${name}/`, maxAccessFrecency: 0 });
           stack.push({ directory: rel, inherited: ignoreFiles });
         } else if (entry.isFile()) {
+          if (files.length >= MAX_SCAN_FILES) {
+            incomplete = true;
+            break scan;
+          }
           let size = 0;
           let modified = 0;
           try {
@@ -326,10 +342,10 @@ export class FallbackFileFinder {
     });
   }
 
-  async scanFilesAsync(): Promise<Result<FallbackScan | undefined>> {
+  async scanFilesAsync(exclusions?: ScanExclusions): Promise<Result<FallbackScan | undefined>> {
     this.scanning = true;
     try {
-      return okResult(await this.runScan());
+      return okResult(await this.runScan(exclusions));
     } finally {
       this.scanning = false;
     }

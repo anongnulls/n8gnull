@@ -1,3 +1,5 @@
+import { projectRemovalFileNotice } from "@t3tools/client-runtime/state/projects";
+import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { useRouter } from "@tanstack/react-router";
 import type { ScopedProjectRef } from "@t3tools/contracts";
 import { msg } from "gt-react";
@@ -9,6 +11,7 @@ import { waitForProjectRemoval } from "../state/entities";
 import { projectEnvironment } from "../state/projects";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useConfirmProjectRemoval } from "../components/projectRemovalToast";
+import { readLocalApi } from "../localApi";
 import { m } from "../i18n/messages";
 
 export function useRemoveClonedProject() {
@@ -16,7 +19,20 @@ export function useRemoveClonedProject() {
   const confirmRemoval = useConfirmProjectRemoval();
   const deleteProject = useAtomCommand(projectEnvironment.delete, { reportFailure: false });
 
-  return async (projectRef: ScopedProjectRef) => {
+  return async (projectRef: ScopedProjectRef, destinationPath: string) => {
+    const api = readLocalApi();
+    if (!api) return false;
+    const message = [
+      m(msg("Remove project?")),
+      m(msg`Path: ${{ path: destinationPath }}`),
+      m(projectRemovalFileNotice),
+      m(msg("This action cannot be undone.")),
+    ].join("\n");
+    const confirmed = await settlePromise(() =>
+      api.dialogs.confirm(message, { variant: "destructive" }),
+    );
+    if (confirmed._tag === "Failure" || !confirmed.value) return false;
+
     const result = await deleteProject({
       environmentId: projectRef.environmentId,
       // Leave deletion unforced so a thread created since the failed clone cannot be silently deleted.

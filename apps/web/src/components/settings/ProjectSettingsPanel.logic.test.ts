@@ -134,7 +134,7 @@ describe("project removal confirmation", () => {
     });
     expect(plan.projectThreads).toHaveLength(3);
     expect(plan.confirmationMessage).toBe(
-      'Remove checkout "Repo" and delete its 1 thread?\nPath: /work/repo\nEnvironment: Local\nThose threads and any archived threads are deleted from n8gnull. Provider sessions are kept.\nOther entries in this grouped project are unaffected.\nThis action cannot be undone.',
+      'Remove checkout "Repo" and delete its 1 thread?\nPath: /work/repo\nEnvironment: Local\nThose threads and any archived threads are deleted from n8gnull. Provider sessions are kept.\nOther entries in this grouped project are unaffected.\nRemoval may delete all files in an unfinished clone. Completed checkouts stay on disk.\nThis action cannot be undone.',
     );
   });
 });

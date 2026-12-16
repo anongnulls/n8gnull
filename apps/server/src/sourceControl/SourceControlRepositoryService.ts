@@ -93,9 +93,9 @@ class CloneDestinationUnconfirmed extends SourceControlRepositoryError {
   readonly destinationUnconfirmed = true;
 }
 
-export const cleanupFailureStatus = (
+export const cleanupFailureStatus = <Fallback extends "failed" | "refused">(
   error: SourceControlRepositoryError,
-  fallback: "failed" | "refused",
+  fallback: Fallback,
 ) =>
   "destinationUnconfirmed" in error && error.destinationUnconfirmed === true ? "unknown" : fallback;
 
@@ -733,6 +733,21 @@ export const make = Effect.gen(function* () {
     const inspect = (directory: string) =>
       fileSystem.readDirectory(directory).pipe(Effect.mapError(unconfirmed));
     const reopen = acquireDestination(normalized, "discardClone", destinationIdentity);
+    // Bracket the final listing with independent opens against the original
+    // pin. Reject a changed name or metadata without retrying any deletion.
+    const verifyRemaining = (allowed: ReadonlySet<string>) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const first = yield* reopen;
+          const before = yield* Effect.tryPromise({ try: first.revision, catch: unconfirmed });
+          const remaining = yield* inspect(first.directory);
+          const last = yield* reopen;
+          const after = yield* Effect.tryPromise({ try: last.revision, catch: unconfirmed });
+          if (before !== after || remaining.some((name) => !allowed.has(name)))
+            return yield* unconfirmed();
+        }),
+      );
+    const pending = new Set<string>();
     // Always open the original directory before certifying cleanup. A missing
     // path could mean a move, even if the caller verified it just before commit.
     yield* withDestination(
@@ -742,6 +757,7 @@ export const make = Effect.gen(function* () {
       (directory, cwdIdentity) =>
         Effect.gen(function* () {
           const entries = yield* inspect(directory);
+          for (const entry of entries) pending.add(entry);
           if (entries.length > 0 && !entries.includes(".git")) {
             return yield* new SourceControlRepositoryError({
               operation: "discardClone",
@@ -776,6 +792,7 @@ export const make = Effect.gen(function* () {
                   provider: SourceControlProviderKind.make("unknown"),
                   detail: "The partial clone could not be removed.",
                 });
+              for (const name of batch) pending.delete(name);
             });
             const batchSize = 128;
             for (let i = 0; i < contents.length; i += batchSize) {
@@ -784,28 +801,23 @@ export const make = Effect.gen(function* () {
             return yield* removeBatch([".git"]);
           }
           // Never unlink the checked directory and recreate it through an unchecked parent.
-          const removeEntry = (entry: string) =>
-            fileSystem.remove(path.join(directory, entry), { recursive: true, force: true });
+          const removeEntry = Effect.fnUntraced(function* (entry: string) {
+            yield* fileSystem.remove(path.join(directory, entry), { recursive: true, force: true });
+            pending.delete(entry);
+          });
           yield* Effect.forEach(contents, removeEntry, { discard: true });
           yield* removeEntry(".git");
         }),
     ).pipe(
-      // A child may fail after chdir or a removal may fail after the checkout
-      // moved. Only report failure at this path if the original pin still matches.
-      Effect.tapError(() => Effect.scoped(reopen)),
+      // A failed attempt can leave a subset of the original entries. Never
+      // retry removal when an entry arrived or a previous name reappeared.
+      Effect.tapError((cause) =>
+        isSourceControlRepositoryError(cause) && cleanupFailureStatus(cause, "failed") === "unknown"
+          ? Effect.void
+          : verifyRemaining(pending),
+      ),
     );
-    // Bracket the final listing with independent opens against the original
-    // pin. Reject a changed name or metadata without retrying any deletion.
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        const first = yield* reopen;
-        const before = yield* Effect.tryPromise({ try: first.revision, catch: unconfirmed });
-        const remaining = yield* inspect(first.directory);
-        const last = yield* reopen;
-        const after = yield* Effect.tryPromise({ try: last.revision, catch: unconfirmed });
-        if (remaining.length > 0 || before !== after) return yield* unconfirmed();
-      }),
-    );
+    yield* verifyRemaining(new Set());
   });
 
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(

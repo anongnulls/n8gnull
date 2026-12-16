@@ -361,12 +361,25 @@ export const make = Effect.gen(function* () {
     ),
     settleCloneCleanup: Effect.fn("ProjectStoreV2.settleCloneCleanup")(
       (projectId, commandId, status) =>
-        (status === null
-          ? sql`DELETE FROM project_clone_cleanup
-            WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`
-          : sql`UPDATE project_clone_cleanup SET status = ${status}
-            WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`
-        ).pipe(Effect.asVoid, mapError("settleCloneCleanup")),
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              if (status === null)
+                yield* sql`DELETE FROM project_clone_cleanup
+                  WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`;
+              else
+                yield* sql`UPDATE project_clone_cleanup SET status = ${status}
+                  WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`;
+              // A skipped write is safe only when the requested result already holds.
+              const [row] = yield* sql<{ readonly status: string }>`
+                SELECT status FROM project_clone_cleanup
+                WHERE project_id = ${projectId} AND command_id = ${commandId}
+              `;
+              if ((row?.status ?? null) !== status)
+                return yield* Effect.fail("Cleanup settlement was not recorded.");
+            }),
+          )
+          .pipe(mapError("settleCloneCleanup")),
     ),
     getCleanupStatus: Effect.fn("ProjectStoreV2.getCleanupStatus")((projectId, commandId) =>
       sql<{

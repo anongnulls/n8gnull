@@ -4,6 +4,10 @@ import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { mFallback, msg, plural, part } from "gt-i18n";
 import type { M } from "gt-i18n";
 
+export const projectRemovalFileNotice = msg(
+  "Removal may delete all files in an unfinished clone. Completed checkouts stay on disk.",
+);
+
 export function planProjectRemoval<
   Thread extends Pick<EnvironmentThreadShell, "environmentId" | "projectId" | "lineage">,
 >(
@@ -80,9 +84,10 @@ export function planProjectRemoval<
             msg("Any archived threads are deleted from n8gnull. Provider sessions are kept."),
           ),
         ]),
-    isWholeGroup && !hasOtherMembers
-      ? resolve(msg("This removes only the project entries, not the files on disk."))
-      : resolve(msg("Other entries in this grouped project are unaffected.")),
+    ...(isWholeGroup && !hasOtherMembers
+      ? []
+      : [resolve(msg("Other entries in this grouped project are unaffected."))]),
+    resolve(projectRemovalFileNotice),
     resolve(msg("This action cannot be undone.")),
   ].join("\n");
 

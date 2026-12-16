@@ -31,6 +31,21 @@ describe("parseGrepOutput", () => {
     ).toEqual([{ fileName: "/tmp/a:12:b.txt", line: 2, preview: "needle second" }]);
   });
 
+  it("parseInlineMatch takes the first numeric separator after a path character", () => {
+    expect(parseGrepOutput("a:b:12:keep:34:rest", ".")).toEqual([
+      { fileName: "a:b", line: 12, preview: "keep:34:rest" },
+    ]);
+    for (const invalid of [
+      ":12:text",
+      " a:12:text",
+      "a:12:left\rright",
+      "a:12:left\u2028right",
+      "a:12:left\u2029right",
+    ]) {
+      expect(parseGrepOutput(invalid, ".")).toBeUndefined();
+    }
+  });
+
   it("reads ripgrep's inline and heading forms", () => {
     expect(parseGrepOutput("src/a.ts:4:const a = 1;\nC:\\w\\b.ts:9:b: 2", ".")).toEqual([
       { fileName: "src/a.ts", line: 4, preview: "const a = 1;" },

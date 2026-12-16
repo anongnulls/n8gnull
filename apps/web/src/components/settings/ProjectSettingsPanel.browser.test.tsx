@@ -27,8 +27,11 @@ import * as Cause from "effect/Cause";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
+import "~/index.css";
 
 import { act, render, type Screen } from "../../../test/render";
+import { requestConfirmDialog } from "../../confirmDialog";
+import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import type { Project } from "../../types";
 
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
@@ -53,7 +56,7 @@ const state = vi.hoisted(() => ({
       >
     >(),
   cleanupStatus: vi.fn(),
-  confirm: vi.fn<() => Promise<boolean>>(),
+  confirm: vi.fn<(message: string) => Promise<boolean>>(),
   releaseUploads: vi.fn(),
   clearDraft: vi.fn(),
   toast: vi.fn(),
@@ -266,6 +269,7 @@ async function mountPanel(search: Omit<SettingsScopeSearch, "project"> = {}) {
     await render(
       <RegistryContext.Provider value={appAtomRegistry}>
         <RouterProvider router={router} />
+        <ConfirmDialogHost />
       </RegistryContext.Provider>,
       { router: false },
     ),
@@ -340,6 +344,37 @@ async function expectProjectAccessDeniedToast(title: string) {
 }
 
 describe("project organization", () => {
+  it.each(["group", "checkout", "machine", "project"])(
+    "discloses possible file cleanup before removing a %s",
+    async (target) => {
+      setup();
+      if (target === "project") state.projects = state.projects.slice(0, 1);
+      state.confirm.mockImplementationOnce(
+        async (message) => requestConfirmDialog(message) ?? false,
+      );
+      await using screen = await mountPanel(target === "machine" ? { machine: primaryId } : {});
+      const warning =
+        "Removal may delete all files in an unfinished clone. Completed checkouts stay on disk.";
+      await expect.element(screen.getByText(warning, { exact: false })).toBeVisible();
+      const button =
+        target === "group"
+          ? removeAll(screen)
+          : target === "checkout"
+            ? removeCheckout(screen, "/work/primary")
+            : screen.getByRole("button", {
+                name: target === "machine" ? "Remove checkout" : "Remove project",
+                exact: true,
+              });
+      await userEvent.click(button);
+      const dialog = page.getByRole("alertdialog");
+      await expect.element(dialog.getByText(warning, { exact: false })).toBeVisible();
+      expect(dialog.element().textContent).not.toContain("not the files on disk");
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      expect(state.delete).not.toHaveBeenCalled();
+      expect(state.clearDraft).not.toHaveBeenCalled();
+    },
+  );
+
   it("archives the checkout on every machine while one machine is picked", async () => {
     setup();
     await using _screen = await mountPanel({ machine: primaryId });

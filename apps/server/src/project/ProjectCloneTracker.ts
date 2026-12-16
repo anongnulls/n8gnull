@@ -107,8 +107,8 @@ interface TrackedClone {
   readonly snapshot: ProjectCloneSnapshot;
   /** A completed checkout must survive even when its final pathname check fails. */
   readonly checkoutComplete?: boolean;
-  /** Successful cancellation releases its pin. Never discard via its stale identity. */
-  readonly cleaned?: boolean;
+  /** Once released, the old identity can never authorize another discard. */
+  readonly cleanup?: "removed" | "unknown" | null;
   readonly fiber: Fiber.Fiber<unknown, unknown> | null;
   readonly hooks: ProjectCloneHooks;
   readonly input: {
@@ -488,6 +488,25 @@ export const make = Effect.gen(function* () {
   const get: ProjectCloneTracker["Service"]["get"] = (projectId) =>
     Ref.get(clones).pipe(Effect.map((current) => current.get(projectId)?.snapshot ?? null));
 
+  const releaseDestination = (tracked: TrackedClone, cleanup: "removed" | "unknown") =>
+    modify(tracked.snapshot.projectId, (entry) => ({ ...entry, cleanup })).pipe(
+      Effect.andThen(Scope.close(tracked.destinationScope, Exit.void)),
+    );
+
+  // A file that arrived during failed cleanup can coexist with .git. Even
+  // if the directory itself still matches, the next action must leave it alone.
+  const discardPartial = (tracked: TrackedClone) =>
+    repositories
+      .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
+      .pipe(
+        Effect.tapError((error) =>
+          SourceControlRepositoryService.cleanupFailureStatus(error, "failed") === "unknown"
+            ? releaseDestination(tracked, "unknown")
+            : Effect.void,
+        ),
+        Effect.uninterruptible,
+      );
+
   const cancel: ProjectCloneTracker["Service"]["cancel"] = Effect.fn("ProjectCloneTracker.cancel")(
     function* (projectId) {
       const current = yield* Ref.get(clones);
@@ -500,22 +519,17 @@ export const make = Effect.gen(function* () {
           const after = (yield* Ref.get(clones)).get(projectId);
           if (!after || after.checkoutComplete) return;
           if (after.snapshot.phase === "running") yield* finish(projectId, "cancelled", null);
-          yield* repositories
-            .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
-            .pipe(
-              Effect.matchEffect({
-                onFailure: () =>
-                  finish(
-                    projectId,
-                    "cancelled",
-                    "Clone cancelled, but cleanup could not remove the partial checkout.",
-                  ),
-                onSuccess: () =>
-                  modify(projectId, (entry) => ({ ...entry, cleaned: true })).pipe(
-                    Effect.andThen(Scope.close(tracked.destinationScope, Exit.void)),
-                  ),
-              }),
-            );
+          yield* discardPartial(tracked).pipe(
+            Effect.matchEffect({
+              onFailure: () =>
+                finish(
+                  projectId,
+                  "cancelled",
+                  "Clone cancelled, but cleanup could not remove the partial checkout.",
+                ),
+              onSuccess: () => releaseDestination(tracked, "removed"),
+            }),
+          );
         }),
       );
       return true;
@@ -532,12 +546,13 @@ export const make = Effect.gen(function* () {
       ) {
         return false;
       }
-      if (tracked.checkoutComplete) {
+      if (tracked.checkoutComplete || tracked.cleanup === "unknown") {
         return yield* new SourceControlRepositoryError({
           operation: "cloneRepository",
           provider: SourceControlProviderKind.make("unknown"),
-          detail:
-            "The clone completed but the destination changed. Check the original checkout before starting a new clone.",
+          detail: tracked.checkoutComplete
+            ? "The clone completed but the destination changed. Check the original checkout before starting a new clone."
+            : "Cleanup could not verify the destination. Check the original checkout before starting a new clone.",
         });
       }
       const { destinationPath, destinationIdentity, cloneUrl, protocol } = tracked.input;
@@ -547,7 +562,7 @@ export const make = Effect.gen(function* () {
         const startedAt = yield* nowIso;
         yield* modify(projectId, (entry) => ({
           ...entry,
-          cleaned: false,
+          cleanup: null,
           destinationScope: scope,
           input: { ...entry.input, destinationIdentity: identity },
           snapshot: {
@@ -565,7 +580,7 @@ export const make = Effect.gen(function* () {
         yield* launch(projectId);
         return true;
       });
-      if (tracked.cleaned) {
+      if (tracked.cleanup === "removed") {
         // The user may have moved or repopulated this directory after Cancel.
         // Prepare under this caller's grant and refuse non-empty destinations.
         return yield* withPreparedClaim(
@@ -573,7 +588,7 @@ export const make = Effect.gen(function* () {
           (prepared, scope) => resume(prepared.destinationIdentity, scope),
         );
       }
-      yield* repositories.discardClone(destinationPath, destinationIdentity);
+      yield* discardPartial(tracked);
       return yield* Effect.uninterruptible(resume(destinationIdentity, tracked.destinationScope));
     },
   );
@@ -630,16 +645,20 @@ export const make = Effect.gen(function* () {
         // The session grant may be derived from the very project being removed.
         // Capture only a successful check of this exact path and identity under
         // the action lock, and never broaden a refused grant after deletion.
-        const partial = !tracked.cleaned && !tracked.checkoutComplete;
-        const blocked = partial
-          ? yield* repositories.verifyCloneDestination(destinationPath, destinationIdentity).pipe(
+        const partial = tracked.cleanup !== "removed" && !tracked.checkoutComplete;
+        let blocked: "unknown" | "refused" | null = "refused";
+        if (tracked.cleanup === "unknown") blocked = "unknown";
+        else if (partial) {
+          blocked = yield* repositories
+            .verifyCloneDestination(destinationPath, destinationIdentity)
+            .pipe(
               Effect.match({
                 onSuccess: () => null,
                 onFailure: (error) =>
                   SourceControlRepositoryService.cleanupFailureStatus(error, "refused"),
               }),
-            )
-          : ("refused" as const);
+            );
+        }
         const receipt = yield* deletion(partial ? destinationPath : undefined);
         // A replay can return the same project ID after a different clone
         // has claimed it. Only the original commit owns the interrupted work.
@@ -649,7 +668,7 @@ export const make = Effect.gen(function* () {
         const after = (yield* Ref.get(clones)).get(projectId);
         let report: CleanupReport | undefined;
         // A completed checkout's retention timer can also expire during deletion.
-        if (after && !after.cleaned && !after.checkoutComplete) {
+        if (after && after.cleanup !== "removed" && !after.checkoutComplete) {
           // discardClone reopens and checks the identity again before removal.
           const status =
             blocked ??

@@ -6,7 +6,10 @@ import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+import {
+  planProjectRemoval,
+  projectRemovalFileNotice,
+} from "@t3tools/client-runtime/state/projects";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import {
   checkProjectAccess,
@@ -273,6 +276,7 @@ function ProjectDetail({
   hasOtherMembers: boolean;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const navigate = useNavigate({ from: "/settings" });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
@@ -712,18 +716,19 @@ function ProjectDetail({
                   ? gt`Remove this project everywhere`
                   : gt`Remove project`
             }
-            description={
+            description={[
               hasOtherMembers
-                ? gt`Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched.`
+                ? gt`Deletes the selected machine's checkout entries and their threads. Other machines are unaffected.`
                 : group.memberProjects.length > 1
                   ? gt`${plural(
                       { count: group.memberProjects.length },
                       {
-                        other: part`Deletes all ${{ count: group.memberProjects.length }} checkout entries and their threads on every machine. Files on disk are not touched.`,
+                        other: part`Deletes all ${{ count: group.memberProjects.length }} checkout entries and their threads on every machine.`,
                       },
                     )}`
-                  : gt`Deletes the project entry and its threads. Files on disk are not touched.`
-            }
+                  : gt`Deletes the project entry and its threads.`,
+              m(projectRemovalFileNotice),
+            ].join(" ")}
             control={
               <Button
                 size="sm"

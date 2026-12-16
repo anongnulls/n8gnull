@@ -1908,3 +1908,116 @@ it.live.each([true, false])(
       expect(reads).toBeGreaterThan(2);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
+
+it.live.each(["ignored", "unavailable"] as const)(
+  "preserves the fallback walk budget for eligible siblings beside an %s subtree",
+  (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      const write = (file: string, contents: string) =>
+        fs.writeFileString(path.join(cwd, file), contents);
+      yield* fs.makeDirectory(path.join(cwd, "generated"));
+      yield* fs.makeDirectory(path.join(cwd, "healthy"));
+      yield* write(
+        ".gitignore",
+        mode === "ignored" ? "generated/\nkeep.txt\nhidden.txt" : "keep.txt\nhidden.txt",
+      );
+      yield* write(".ignore", "!keep.txt");
+      yield* write("keep.txt", "needle");
+      yield* write("hidden.txt", "needle");
+      yield* write("healthy/sibling.txt", "needle");
+      yield* write("generated/data.txt", "needle");
+      if (mode === "unavailable") yield* write("generated/.git", "gitdir: ../missing\n");
+      // A single unreachable directory can consume the whole pattern budget.
+      // It should never be read when its Git exclusion is already known.
+      yield* fs.makeDirectory(path.join(cwd, "generated", "deep"));
+      yield* write("generated/deep/.ignore", "x".repeat(65_537));
+      const scans = vi.spyOn(FallbackFileFinder.prototype, "scanFilesAsync");
+      const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+      const finder = scans.mock.contexts[0];
+      if (!(finder instanceof FallbackFileFinder))
+        return yield* Effect.die("Missing fallback finder");
+      const opened = vi.spyOn(verifiedFiles, "openVerifiedFile");
+      yield* index.refresh();
+      const progress = yield* Effect.promise(() => finder.getScanProgressAsync());
+      // .ignore, .gitignore, keep.txt and healthy/sibling.txt only.
+      expect(progress).toMatchObject({ ok: true, value: { scannedFilesCount: 4 } });
+      expect(opened).not.toHaveBeenCalledWith(path.join(cwd, "generated", "deep", ".ignore"));
+      const expected = ["healthy/sibling.txt", "keep.txt"];
+      const search = yield* index.search("*.txt", 3, "file");
+      expect(search.entries.map((entry) => entry.path).toSorted()).toEqual(expected);
+      expect(search.truncated).toBe(mode === "unavailable");
+      const list = yield* index.list();
+      expect(list.entries.some((entry) => entry.path.startsWith("generated"))).toBe(false);
+      expect(list.truncated).toBe(mode === "unavailable");
+      const grep = yield* index.searchContents({
+        query: "needle",
+        limit: 3,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      });
+      expect(grep.matches.map((entry) => entry.path).toSorted()).toEqual(expected);
+      expect(grep.truncated).toBe(mode === "unavailable");
+      yield* fs.remove(path.join(cwd, "generated", "deep"), { recursive: true });
+      if (mode === "unavailable") yield* fs.remove(path.join(cwd, "generated", ".git"));
+      else yield* write(".gitignore", "keep.txt\nhidden.txt");
+      yield* index.refresh();
+      expect(yield* index.search("data.txt", 1, "file")).toEqual({
+        entries: [{ path: "generated/data.txt", kind: "file" }],
+        truncated: false,
+      });
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "withholds unverified links, reports a partial listing and recovers on refresh",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      yield* fs.writeFileString(path.join(cwd, "target.txt"), "needle");
+      yield* fs.symlink("target.txt", path.join(cwd, "link.txt"));
+      let refuse = true;
+      const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              vcs
+                .run(input)
+                .pipe(
+                  Effect.map((out) =>
+                    refuse && input.args.includes("check-ignore")
+                      ? { ...out, exitCode: ChildProcessSpawner.ExitCode(CHECKED_CWD_REFUSED) }
+                      : out,
+                  ),
+                ),
+          }),
+        ),
+      );
+      expect(yield* index.list()).toEqual({
+        entries: [{ path: "target.txt", kind: "file" }],
+        truncated: true,
+      });
+      expect(yield* index.search("link", 1, "file")).toEqual({ entries: [], truncated: true });
+      refuse = false;
+      yield* index.refresh();
+      // A slow rescan can serve the previous partial result until it completes.
+      const recovered = yield* index
+        .search("link", 1, "file")
+        .pipe(Effect.repeat({ while: (result) => result.truncated, times: 100 }));
+      expect(recovered).toEqual({
+        entries: [{ path: "link.txt", kind: "file" }],
+        truncated: false,
+      });
+      expect((yield* index.list()).truncated).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
