@@ -110,10 +110,11 @@ function readOpeningTag(svg: string, start: number, offset: number, name: string
     pattern.lastIndex = offset;
     const match = pattern.exec(svg);
     if (!match) {
-      const terminator = /\s*\/?>/y;
-      terminator.lastIndex = offset;
-      if (!terminator.test(svg)) return;
-      const end = terminator.lastIndex;
+      let end = offset;
+      while (end < svg.length && /\s/.test(svg.charAt(end))) end++;
+      if (svg.charAt(end) === "/") end++;
+      if (svg.charAt(end) !== ">") return;
+      end++;
       return { value, end, without: svg.slice(start, from) + svg.slice(to, end) };
     }
     if (match[1]?.toLowerCase() === name) {

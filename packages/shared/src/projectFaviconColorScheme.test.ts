@@ -62,6 +62,19 @@ describe("resolveSvgColorScheme", () => {
     );
   });
 
+  it("handles long whitespace before SVG terminators and refuses incomplete tags", () => {
+    const gap = "\t".repeat(65_536);
+    const rest = "<style>svg{color:red}</style></svg>";
+    const root = "<svg" + gap + ">";
+    expect(resolveSvgColorScheme(root + rest, "light")).toBe('<svg color="red"' + gap + ">" + rest);
+    const mixed = root + "<style" + gap + "/>" + rest;
+    expect(resolveSvgColorScheme(mixed, "light")).toContain('<svg color="red"');
+    for (const tail of ["", "/", "/ ", "/ >", "x>"]) {
+      const malformed = "<svg" + gap + tail + rest;
+      expect(resolveSvgColorScheme(malformed, "light")).toBe(malformed);
+    }
+  });
+
   it("reads a quoted greater-than sign on both the root and a style", () => {
     const root = '<svg data-info="a>b">';
     const style =
