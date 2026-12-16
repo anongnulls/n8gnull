@@ -5,7 +5,6 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -761,20 +760,15 @@ export const make = Effect.gen(function* () {
                 "-rf",
                 ...batch.map((name) => "./" + name),
               ]);
-              const code = yield* spawner
-                .exitCode(
-                  ChildProcess.make(cleanup.command, cleanup.args, {
-                    cwd: directory,
-                    env: {},
-                    stdin: "ignore",
-                    stdout: "ignore",
-                    stderr: "ignore",
-                  }),
-                )
-                .pipe(
-                  // A failed chdir never runs the child identity check.
-                  Effect.tapError(() => Effect.scoped(reopen)),
-                );
+              const code = yield* spawner.exitCode(
+                ChildProcess.make(cleanup.command, cleanup.args, {
+                  cwd: directory,
+                  env: {},
+                  stdin: "ignore",
+                  stdout: "ignore",
+                  stderr: "ignore",
+                }),
+              );
               if (code === CHECKED_CWD_REFUSED) return yield* unconfirmed();
               if (code !== 0)
                 return yield* new SourceControlRepositoryError({
@@ -791,12 +785,14 @@ export const make = Effect.gen(function* () {
           }
           // Never unlink the checked directory and recreate it through an unchecked parent.
           const removeEntry = (entry: string) =>
-            fileSystem
-              .remove(path.join(directory, entry), { recursive: true, force: true })
-              .pipe(Effect.retry({ schedule: Schedule.spaced("200 millis"), times: 5 }));
+            fileSystem.remove(path.join(directory, entry), { recursive: true, force: true });
           yield* Effect.forEach(contents, removeEntry, { discard: true });
           yield* removeEntry(".git");
         }),
+    ).pipe(
+      // A child may fail after chdir or a removal may fail after the checkout
+      // moved. Only report failure at this path if the original pin still matches.
+      Effect.tapError(() => Effect.scoped(reopen)),
     );
     // Bracket the final listing with independent opens against the original
     // pin. Reject a changed name or metadata without retrying any deletion.

@@ -1,8 +1,17 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  EnvironmentAuthorizationError,
+  AuthOrchestrationOperateScope,
+  ProjectId,
+  ProjectMutationError,
+  CommandId,
+} from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
+import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { render } from "../../../test/render";
 import { ToastProvider } from "../ui/toast";
 import { ComposerBannerStack } from "./ComposerBannerStack";
@@ -15,12 +24,18 @@ vi.mock("../../state/projectClones", () => ({
     error: "Cleanup could not remove the partial checkout.",
   }),
 }));
-const removal = vi.hoisted(() => ({ command: vi.fn(), release: vi.fn() }));
+const removal = vi.hoisted(() => ({ command: vi.fn(), release: vi.fn(), status: vi.fn() }));
 vi.mock("../../state/entities", () => ({ waitForProjectRemoval: async () => true }));
-vi.mock("../../state/projects", () => ({ projectEnvironment: { delete: "delete" } }));
+vi.mock("../../state/projects", () => ({
+  projectEnvironment: { delete: "delete" },
+  projectCleanupStatus: "cleanupStatus",
+}));
 vi.mock("../../lib/composerDraftUploads", () => ({ releaseProjectDraftUploads: removal.release }));
 vi.mock("../../lib/addProjectToMachine", () => ({ useProjectFileCopy: () => null }));
-vi.mock("../../state/use-atom-command", () => ({ useAtomCommand: () => removal.command }));
+vi.mock("../../state/use-atom-command", () => ({
+  useAtomCommand: (command: string) =>
+    command === "cleanupStatus" ? removal.status : removal.command,
+}));
 vi.mock("../../state/sourceControl", () => ({ sourceControlEnvironment: {} }));
 
 function Banner() {
@@ -81,3 +96,94 @@ it.each([
     });
   },
 );
+
+function seedDraft() {
+  const draftId = DraftId.make("removal-draft");
+  const projectRef = {
+    environmentId: EnvironmentId.make("test"),
+    projectId: ProjectId.make("demo"),
+  };
+  const store = useComposerDraftStore.getState();
+  store.setProjectDraftThreadId(projectRef, draftId);
+  store.setPrompt(draftId, "keep unless removed");
+  return draftId;
+}
+
+it("recovers a committed removal with refused cleanup without deleting twice", async () => {
+  vi.clearAllMocks();
+  const draftId = seedDraft();
+  removal.command.mockResolvedValue(
+    AsyncResult.failure(
+      Cause.fail(
+        new ProjectMutationError({
+          commandId: CommandId.make("remove"),
+          message: "Failed to mutate project.",
+        }),
+      ),
+    ),
+  );
+  removal.status.mockResolvedValue(
+    AsyncResult.success({
+      projectState: "deleted",
+      cloneCleanup: { status: "refused", destinationPath: "/checkout/demo" },
+    }),
+  );
+  await using screen = await render(
+    <ToastProvider>
+      <Banner />
+    </ToastProvider>,
+  );
+  await screen.getByRole("button", { name: "Remove project" }).click();
+  await vi.waitFor(() => expect(removal.release).toHaveBeenCalledOnce());
+  expect(removal.status).toHaveBeenCalledExactlyOnceWith({
+    environmentId: "test",
+    input: { projectId: "demo" },
+  });
+  expect(removal.command).toHaveBeenCalledOnce();
+  await expect.element(page.getByText("Project removed. Clone cleanup was refused.")).toBeVisible();
+  expect(useComposerDraftStore.getState().getDraftSession(draftId)).toBeNull();
+  await expect.element(page.getByText("Failed to remove project")).not.toBeInTheDocument();
+});
+
+it("keeps the draft and warns when removal cannot be confirmed", async () => {
+  vi.clearAllMocks();
+  const draftId = seedDraft();
+  removal.command.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("Reply lost"))));
+  removal.status.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("Offline"))));
+  await using screen = await render(
+    <ToastProvider>
+      <Banner />
+    </ToastProvider>,
+  );
+  await screen.getByRole("button", { name: "Remove project" }).click();
+  await vi.waitFor(() => expect(removal.status).toHaveBeenCalledOnce());
+  await expect.element(page.getByText("Could not confirm project removal")).toBeVisible();
+  expect(useComposerDraftStore.getState().getComposerDraft(draftId)?.prompt).toBe(
+    "keep unless removed",
+  );
+  expect(removal.release).not.toHaveBeenCalled();
+  expect(removal.command).toHaveBeenCalledOnce();
+});
+
+it("does not recover a denied mutation from an earlier cleanup record", async () => {
+  vi.clearAllMocks();
+  removal.command.mockResolvedValue(
+    AsyncResult.failure(
+      Cause.fail(
+        new EnvironmentAuthorizationError({
+          requiredScope: AuthOrchestrationOperateScope,
+          message: "Denied",
+        }),
+      ),
+    ),
+  );
+  await using screen = await render(
+    <ToastProvider>
+      <Banner />
+    </ToastProvider>,
+  );
+  await screen.getByRole("button", { name: "Remove project" }).click();
+  await expect.element(page.getByText("Failed to remove project")).toBeVisible();
+  expect(removal.status).not.toHaveBeenCalled();
+  expect(removal.release).not.toHaveBeenCalled();
+});

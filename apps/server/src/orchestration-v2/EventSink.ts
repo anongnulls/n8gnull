@@ -108,6 +108,12 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
       : [event.threadId],
   );
 
+/** The caller already holds the deletion lock and these thread locks. */
+export interface ProjectDeletionCascade {
+  readonly threadIds: ReadonlyArray<ThreadId>;
+  readonly run: Effect.Effect<void, unknown>;
+}
+
 export interface EventSinkV2Shape {
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
   readonly consumeProviderEvents: <A extends { readonly type: string }, E, R, E2, R2>(
@@ -264,6 +270,7 @@ export interface EventSinkV2Shape {
     /** Runs before a new command commits, outside the transaction; a failure commits nothing. */
     readonly beforeCommit?: Effect.Effect<void, unknown>;
     readonly cloneCleanupDestination?: string;
+    readonly deletionCascade?: ProjectDeletionCascade;
     /** A read-only filesystem check just before SQLite commits a new project root. */
     readonly verifyWorkspaceRoot?: Effect.Effect<void, unknown>;
   }) => Effect.Effect<
@@ -1001,6 +1008,22 @@ const layerBase: Layer.Layer<
           if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
           }
+          // A replay never reaches the child commands. Their events and outbox
+          // rows must commit and publish together with the cleanup marker.
+          if (
+            input.event.type === "project.deleted" &&
+            input.cloneCleanupDestination !== undefined
+          ) {
+            if (input.deletionCascade) yield* input.deletionCascade.run;
+            // Another thread could have joined between the snapshot and the
+            // write transaction. Never silently omit it or extend the cascade.
+            const remaining = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE project_id = ${input.projectId} AND deleted_at IS NULL LIMIT 1
+            `;
+            if (remaining.length > 0)
+              return yield* Effect.fail("Project threads changed during removal.");
+          }
           const event = yield* eventStore.appendProjectEvent(input.event);
           yield* projectStore.apply(event);
           if (event.type === "project.deleted" && input.cloneCleanupDestination !== undefined) {
@@ -1029,8 +1052,15 @@ const layerBase: Layer.Layer<
 
     const commitProjectCommandEffect = Effect.fn("orchestrationV2.EventSink.commitProjectCommand")(
       function* (input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0]) {
-        const { beforeCommit } = input;
-        if (beforeCommit === undefined) return yield* commitProjectEvent(input);
+        const { beforeCommit, deletionCascade } = input;
+        const commit =
+          deletionCascade === undefined
+            ? commitProjectEvent(input)
+            : coordinator.barrier(
+                withProviderBatch(commitProjectEvent(input)),
+                deletionCascade.threadIds,
+              );
+        if (beforeCommit === undefined) return yield* commit;
         return yield* beforeCommitLane.withPermit(
           Effect.gen(function* () {
             const existing = yield* commandReceipts.getProjectByCommandId(input.commandId);
@@ -1039,7 +1069,7 @@ const layerBase: Layer.Layer<
               return yield* usedByThreadCommand(input.commandId);
             }
             yield* beforeCommit;
-            return yield* commitProjectEvent(input);
+            return yield* commit;
           }),
         );
       },

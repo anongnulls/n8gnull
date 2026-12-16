@@ -10,7 +10,6 @@ import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import {
   checkProjectAccess,
-  reportProjectFailure,
   useProjectGroupUpdate,
   type ProjectGroupUpdate,
 } from "../../hooks/useProjectGroupUpdate";
@@ -37,7 +36,7 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environmen
 import { useThreadShells, waitForProjectRemoval } from "../../state/entities";
 import { refreshProjectFaviconUrl } from "../../state/assets";
 import { projectEnvironment } from "../../state/projects";
-import { reportCloneCleanup } from "../projectRemovalToast";
+import { useConfirmProjectRemoval } from "../projectRemovalToast";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -289,6 +288,7 @@ function ProjectDetail({
       (member) => environmentById.get(member.environmentId)?.serverConfig != null,
     ) ?? group.memberProjects[0]!;
   const threads = useThreadShells();
+  const confirmRemoval = useConfirmProjectRemoval();
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
@@ -401,12 +401,15 @@ function ProjectDetail({
           force: true,
         },
       });
-      if (result._tag === "Failure") {
-        reportProjectFailure(gt`Failed to remove "${{ title: member.title }}"`, result);
-        return;
-      }
-      reportCloneCleanup(result.value.cloneCleanup);
       const projectRef = scopeProjectRef(member.environmentId, member.id);
+      if (
+        !(await confirmRemoval(
+          projectRef,
+          result,
+          gt`Failed to remove "${{ title: member.title }}"`,
+        ))
+      )
+        return;
       await waitForProjectRemoval(projectRef);
       releaseProjectDraftUploads(
         projectRef,

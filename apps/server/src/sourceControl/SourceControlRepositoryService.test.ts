@@ -876,14 +876,14 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           prefix: "darwin-cwd-",
         }),
       );
-      for (const phase of ["refused", "failed", "missing", "spawn"]) {
+      for (const phase of ["refused", "failed", "missing", "spawn", "moved"]) {
         const destinationPath = path.join(parent, phase);
         const moved = destinationPath + "-moved";
         let calls = 0;
         const darwinExit = () =>
           Effect.gen(function* () {
             calls++;
-            if (phase === "missing") yield* fs.rename(destinationPath, moved);
+            if (phase === "missing" || phase === "moved") yield* fs.rename(destinationPath, moved);
             if (phase === "missing" || phase === "spawn")
               return yield* PlatformError.systemError({
                 _tag: "NotFound",
@@ -906,14 +906,68 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           assert.equal(calls, 1);
           assert.equal(
             SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
-            phase === "refused" || phase === "missing" ? "unknown" : "failed",
+            phase === "refused" || phase === "missing" || phase === "moved" ? "unknown" : "failed",
           );
           assert.isTrue(
-            yield* fs.exists(path.join(phase === "missing" ? moved : destinationPath, ".git")),
+            yield* fs.exists(
+              path.join(phase === "missing" || phase === "moved" ? moved : destinationPath, ".git"),
+            ),
           );
         }).pipe(Effect.provide(layer({ baseDir: path.join(parent, "state"), darwinExit })));
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "rechecks the destination after a failed entry removal without touching a successor",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "discard-failure-" }),
+      );
+      const destinationPath = path.join(parent, "checkout");
+      const moved = path.join(parent, "moved");
+      let calls = 0;
+      const fileSystem = FileSystem.makeNoop({
+        realPath: fs.realPath,
+        makeDirectory: () => Effect.void,
+        readDirectory: fs.readDirectory,
+        remove: () =>
+          Effect.gen(function* () {
+            if (++calls === 1) {
+              yield* fs.rename(destinationPath, moved);
+              yield* fs.makeDirectory(path.join(destinationPath, ".git"), { recursive: true });
+              yield* fs.writeFileString(path.join(destinationPath, "keep"), "successor");
+            }
+            return yield* PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "FileSystem",
+              method: "remove",
+              pathOrDescriptor: destinationPath,
+            });
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        const { destinationIdentity } = yield* service.prepareClone({
+          destinationPath,
+          remoteUrl: CLONE_URLS.url,
+        });
+        yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+        const error = yield* Effect.flip(
+          service.discardClone(destinationPath, destinationIdentity),
+        );
+        assert.equal(
+          SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+          "unknown",
+        );
+        assert.equal(calls, 1);
+        assert.isTrue(yield* fs.exists(path.join(moved, ".git")));
+        assert.equal(yield* fs.readFileString(path.join(destinationPath, "keep")), "successor");
+      }).pipe(Effect.provide(layer({ fileSystem })));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each([1, 2])(

@@ -349,7 +349,15 @@ export const make = Effect.gen(function* () {
         INSERT INTO project_clone_cleanup (project_id, command_id, status, show_root)
         SELECT project_id, ${commandId}, 'unknown', workspace_root = ${destinationPath}
         FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NOT NULL
-      `.pipe(Effect.asVoid, mapError("beginCloneCleanup")),
+        RETURNING project_id
+      `.pipe(
+          Effect.filterOrFail(
+            (rows) => rows.length === 1,
+            () => "Cleanup marker was not recorded.",
+          ),
+          Effect.asVoid,
+          mapError("beginCloneCleanup"),
+        ),
     ),
     settleCloneCleanup: Effect.fn("ProjectStoreV2.settleCloneCleanup")(
       (projectId, commandId, status) =>

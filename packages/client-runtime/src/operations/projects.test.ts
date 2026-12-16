@@ -123,6 +123,25 @@ describe("add project shared logic", () => {
     expect(getCloneDirectoryName("github.com:owner/repo.git?ref=main")).toBe("repo");
   });
 
+  it.each(["git@forge.example:2222", "git@team@forge.example:2222", "forge.example:2222"])(
+    "keeps a numeric SCP repository below the selected parent for %s",
+    (remote) => {
+      expect(getCloneDirectoryName(remote)).toBe("2222");
+      expect(getCloneDestinationPath("/projects", getCloneDirectoryPath(remote, false))).toBe(
+        "/projects/2222",
+      );
+    },
+  );
+
+  it("distinguishes an SSH port from a numeric repository path", () => {
+    expect(getCloneDirectoryName("g@forge.example:")).toBe("");
+    expect(getCloneDirectoryName("ssh://git@forge.example:2222")).toBe("");
+    expect(getCloneDirectoryName("ssh://git@forge.example:2222/")).toBe("");
+    expect(getCloneDirectoryName("ssh://git@forge.example/2222")).toBe("2222");
+    expect(getCloneDirectoryName("git@forge.example:2222/team/repo.git")).toBe("repo");
+    expect(getCloneDirectoryName("local/dir@forge.example:2222")).toBe("2222");
+  });
+
   it("lays clone folders out like ghq only when asked, and only when the URL is safe", () => {
     expect(getCloneDirectoryPath("git@github.com:owner/repo.git", false)).toBe("repo");
     expect(getCloneDirectoryPath("git@github.com:owner/repo.git", true)).toBe(

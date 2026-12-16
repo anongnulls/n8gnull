@@ -25,7 +25,11 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentProject } from "./models.ts";
-import { createProjectEnvironmentAtoms } from "./projectCommands.ts";
+import { layerRemoteHttpClient } from "../rpc/http.ts";
+import {
+  createProjectEnvironmentAtoms,
+  createProjectCleanupStatusCommand,
+} from "./projectCommands.ts";
 const decodeReadFileResult = Schema.decodeUnknownSync(ProjectReadFileResult);
 const ENVIRONMENT_ID = EnvironmentId.make("environment-1");
 vi.mock("./session.ts", () => ({
@@ -49,12 +53,24 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
     missing: false,
     contents: "old",
   };
+  const target = new BearerConnectionTarget({
+    environmentId: ENVIRONMENT_ID,
+    label: "Test",
+    connectionId: "test",
+  });
+  const calls: { url: string; init?: RequestInit | undefined }[] = [];
   const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
-    target: new BearerConnectionTarget({
-      environmentId: ENVIRONMENT_ID,
-      label: "Test",
-      connectionId: "test",
-    }),
+    target,
+    prepared: yield* SubscriptionRef.make(
+      Option.some({
+        target,
+        environmentId: ENVIRONMENT_ID,
+        label: "Test",
+        httpBaseUrl: "https://example.test",
+        socketUrl: "wss://example.test/ws",
+        httpAuthorization: null,
+      }),
+    ),
     session: yield* SubscriptionRef.make(
       Option.some({
         client: {
@@ -106,6 +122,10 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   } as EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
   const runtime = Atom.runtime(
     Layer.mergeAll(
+      layerRemoteHttpClient(async (url, init) => {
+        calls.push({ url: String(url), init });
+        return Response.json({ projectState: "deleted", cloneCleanup: { status: "refused" } });
+      }),
       Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
         run: (_environmentId, effect) =>
           Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
@@ -144,8 +164,34 @@ const makeHarness = Effect.fn("TestProjectCommands.makeHarness")(function* () {
   const openScratch = Effect.exit(
     commands.openScratch.run(registry, { environmentId: ENVIRONMENT_ID, input: {} }),
   );
-  return { registry, storedProject, openScratch, commands, metadataRequests, readResponse };
+  const cleanupStatus = createProjectCleanupStatusCommand(runtime);
+  return {
+    registry,
+    storedProject,
+    openScratch,
+    commands,
+    metadataRequests,
+    readResponse,
+    cleanupStatus,
+    calls,
+  };
 });
+
+it.effect("recovers cleanup with one uncached authenticated GET for the exact project", () =>
+  Effect.gen(function* () {
+    const h = yield* makeHarness();
+    const status = yield* h.cleanupStatus.run(h.registry, {
+      environmentId: ENVIRONMENT_ID,
+      input: { projectId: PROJECT_ID },
+    });
+    expect(status).toEqual({ projectState: "deleted", cloneCleanup: { status: "refused" } });
+    expect(h.calls).toHaveLength(1);
+    expect(h.calls[0]).toMatchObject({
+      url: "https://example.test/api/projects/cleanup-status?projectId=scratch",
+      init: { method: "GET", cache: "no-store", redirect: "error", credentials: "include" },
+    });
+  }),
+);
 
 describe("readFile", () => {
   it.effect("reads the file afresh when it is reopened after another client changed it", () =>

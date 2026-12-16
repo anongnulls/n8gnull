@@ -39,6 +39,7 @@ import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/share
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
 import { serverInternalPaths } from "../auth/serverInternalPaths.ts";
+import { CHECKED_CWD_REFUSED } from "../process/checkedCwd.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { openPinnedDirectory, openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
@@ -765,10 +766,12 @@ const outsideWorkTree = (result: VcsProcess.VcsProcessOutput | undefined) =>
     result.stderr,
   );
 
+type GitDirectory = Pick<VcsProcess.VcsProcessInput, "spawnCwd" | "cwdIdentity">;
+
 const confirmOutsideWorkTree = Effect.fn("WorkspaceSearchIndex.confirmOutsideWorkTree")(function* (
   vcsProcess: VcsProcess.VcsProcess["Service"],
   cwd: string,
-  spawnCwd?: string,
+  pin: GitDirectory,
 ) {
   const result = yield* vcsProcess
     .run({
@@ -776,7 +779,7 @@ const confirmOutsideWorkTree = Effect.fn("WorkspaceSearchIndex.confirmOutsideWor
       command: "git",
       args: ["-c", "core.fsmonitor=false", "rev-parse", "--is-inside-work-tree"],
       cwd,
-      ...(spawnCwd ? { spawnCwd } : {}),
+      ...pin,
       allowNonZeroExit: true,
       timeoutMs: 10_000,
     })
@@ -789,7 +792,7 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
   vcsProcess: VcsProcess.VcsProcess["Service"],
   cwd: string,
   hostIsWindows: boolean,
-  spawnCwd?: string,
+  pin: GitDirectory,
 ) {
   const result = yield* vcsProcess
     .run({
@@ -806,14 +809,17 @@ const listGitIgnoredPaths = Effect.fn("WorkspaceSearchIndex.listGitIgnoredPaths"
         "-z",
       ],
       cwd,
-      ...(spawnCwd ? { spawnCwd } : {}),
+      ...pin,
       allowNonZeroExit: true,
       timeoutMs: 10_000,
       maxOutputBytes: 16 * 1024 * 1024,
     })
     .pipe(Effect.orElseSucceed(() => undefined));
   if (!result || result.exitCode !== 0) {
-    if (outsideWorkTree(result) || (yield* confirmOutsideWorkTree(vcsProcess, cwd, spawnCwd))) {
+    if (
+      result?.exitCode !== CHECKED_CWD_REFUSED &&
+      (outsideWorkTree(result) || (yield* confirmOutsideWorkTree(vcsProcess, cwd, pin)))
+    ) {
       return { status: "outside", paths: [] } as const;
     }
     return { status: "unavailable", paths: [] } as const;
@@ -967,41 +973,60 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     });
   };
 
+  const hostPlatform = yield* HostProcess.Platform;
+  const withGitDirectory = <A>(
+    directory: string,
+    read: (pin: GitDirectory) => Effect.Effect<A>,
+  ) => {
+    if (!allowed(directory)) return Effect.undefined;
+    return Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => openPinnedDirectory(directory),
+        catch: (cause) =>
+          new WorkspaceSearchIndexRefreshFailed({
+            cwd,
+            reason: "Could not verify the Git working directory.",
+            cause,
+          }),
+      }),
+      (pin) =>
+        read({
+          spawnCwd: pin.directory,
+          ...(hostPlatform === "darwin" ? { cwdIdentity: pin.cwdIdentity } : {}),
+        }),
+      (pin) => Effect.promise(() => pin.close().catch(() => undefined)),
+    ).pipe(Effect.orElseSucceed(() => undefined));
+  };
+
   // Like ripgrep and fff, a `.ignore` that re-includes a path overrules Git's ignore rules for it.
   // Git grep's standard excludes skip such a path, so content searches grep it in a second pass.
   let reincludedPaths: ReadonlyArray<string> = [];
   const loadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.loadIgnoredPaths")(function* (
     nested: readonly string[] = [],
+    unavailable = new Set<string>(),
   ) {
     const budget = new IgnoreBudget();
     const decide = makeIgnoreFileDecider(budget);
     const ignored = new Set<string>();
     const reincluded: string[] = [];
+    let nestedIncomplete = false;
     let status: Effect.Success<ReturnType<typeof listGitIgnoredPaths>>["status"] = "unavailable";
     for (const repository of ["", ...nested]) {
+      if (repository && isIgnoredPath(ignored, repository, hostIsWindows)) continue;
       const repositoryCwd = path.join(root, repository);
-      const git =
-        repository === ""
-          ? yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)
-          : allowed(repositoryCwd)
-            ? yield* Effect.acquireUseRelease(
-                Effect.tryPromise({
-                  try: () => openPinnedDirectory(repositoryCwd),
-                  catch: (cause) =>
-                    new WorkspaceSearchIndexRefreshFailed({
-                      cwd,
-                      reason: "Could not verify a nested repository.",
-                      cause,
-                    }),
-                }),
-                (pin) =>
-                  listGitIgnoredPaths(vcsProcess, repositoryCwd, hostIsWindows, pin.directory),
-                (pin) => Effect.promise(() => pin.close().catch(() => undefined)),
-              ).pipe(Effect.orElseSucceed(() => undefined))
-            : undefined;
+      const git = unavailable.has(repository)
+        ? undefined
+        : yield* withGitDirectory(repositoryCwd, (pin) =>
+            listGitIgnoredPaths(vcsProcess, repositoryCwd, hostIsWindows, pin),
+          );
       if (!git || (repository !== "" && git.status !== "ready")) {
-        status = "unavailable";
-        break;
+        if (!repository) break;
+        // Don't read descendants of an unverified repository. Keep it
+        // withheld for both observations, then retry it on the next refresh.
+        nestedIncomplete = true;
+        unavailable.add(repository);
+        ignored.add(repository);
+        continue;
       }
       if (!repository) status = git.status;
       for (const entry of git.paths) {
@@ -1013,7 +1038,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         }
       }
     }
-    return { ignored, reincluded, incomplete: budget.incomplete || status === "truncated", status };
+    return {
+      ignored,
+      reincluded,
+      incomplete: nestedIncomplete || budget.incomplete || status === "truncated",
+      status,
+    };
   });
   type GitExclusions = Effect.Success<ReturnType<typeof loadIgnoredPaths>>;
   let gitStatus: GitExclusions["status"] = "unavailable";
@@ -1041,8 +1071,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   let validatedRepositories: readonly string[] = [];
   const scanWithValidation = Effect.fn("WorkspaceSearchIndex.scanWithValidation")(function* () {
     let nested = validatedRepositories;
+    const unavailable = new Set<string>();
     for (let attempt = 0; attempt < 3; attempt++) {
-      const before = fallback ? yield* loadIgnoredPaths(nested) : undefined;
+      const before = fallback ? yield* loadIgnoredPaths(nested, unavailable) : undefined;
       const result = yield* Effect.tryPromise({
         try: async () => finder.scanFilesAsync(),
         catch: (cause) =>
@@ -1066,7 +1097,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         nested = staged.nestedRepositories;
         continue;
       }
-      const after = yield* loadIgnoredPaths(nested);
+      const after = yield* loadIgnoredPaths(nested, unavailable);
       // Two failed Git commands cannot verify a repository, even on first load.
       if (
         (!staged.hasGitMarker || after.status === "ready") &&
@@ -1428,34 +1459,45 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const relativePaths = entries.map(
       (entry) => `./${repository ? entry.path.slice(repository.length + 1) : entry.path}`,
     );
-    const repositoryCwd = path.join(cwd, repository);
-    const result = yield* vcsProcess
-      .run({
-        operation: "WorkspaceSearchIndex.listGitIgnored",
-        command: "git",
-        // fff applies ignore rules to tracked paths too, so the index is not consulted.
-        // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
-        args: ["-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
-        cwd: repositoryCwd,
-        stdin: `${relativePaths.join("\0")}\0`,
-        allowNonZeroExit: true,
-        timeoutMs: 10_000,
-        maxOutputBytes: 16 * 1024 * 1024,
-      })
-      .pipe(Effect.orElseSucceed(() => undefined));
-    // Exit 1 means nothing matched.
-    if (result?.exitCode === 1) return [];
-    if (result?.exitCode !== 0 || result.stdoutTruncated) {
-      if (yield* confirmOutsideWorkTree(vcsProcess, repositoryCwd)) return [];
-      return entries.map((entry) => entry.path);
-    }
-    return result.stdout
-      .split("\0")
-      .filter(Boolean)
-      .map((ignoredPath) => {
-        const relativePath = ignoredPath.replace(/^\.\//, "");
-        return repository ? `${repository}/${relativePath}` : relativePath;
-      });
+    const repositoryCwd = path.join(root, repository);
+    const matches = yield* withGitDirectory(repositoryCwd, (pin) =>
+      Effect.gen(function* () {
+        const result = yield* vcsProcess
+          .run({
+            operation: "WorkspaceSearchIndex.listGitIgnored",
+            command: "git",
+            // fff applies ignore rules to tracked paths too, so the index is not consulted.
+            // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
+            args: ["-c", "core.fsmonitor=false", "check-ignore", "--no-index", "-z", "--stdin"],
+            cwd: repositoryCwd,
+            ...pin,
+            stdin: `${relativePaths.join("\0")}\0`,
+            allowNonZeroExit: true,
+            timeoutMs: 10_000,
+            maxOutputBytes: 16 * 1024 * 1024,
+          })
+          .pipe(Effect.orElseSucceed(() => undefined));
+        // Exit 1 means nothing matched.
+        if (result?.exitCode === 1) return [];
+        if (result?.exitCode !== 0 || result.stdoutTruncated || result.stdoutInvalidUtf8) {
+          if (
+            !repository &&
+            result?.exitCode !== CHECKED_CWD_REFUSED &&
+            (yield* confirmOutsideWorkTree(vcsProcess, repositoryCwd, pin))
+          )
+            return [];
+          return undefined;
+        }
+        return result.stdout
+          .split("\0")
+          .filter(Boolean)
+          .map((ignoredPath) => {
+            const relativePath = ignoredPath.replace(/^\.\//, "");
+            return repository ? `${repository}/${relativePath}` : relativePath;
+          });
+      }),
+    );
+    return matches ?? entries.map((entry) => entry.path);
   });
 
   const scanSymlinkEntries = Effect.fn("WorkspaceSearchIndex.scanSymlinkEntries")(function* () {
@@ -1652,18 +1694,18 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   });
 
   let lastRefreshAt = fallback ? yield* Clock.currentTimeMillis : undefined;
+  const passiveInterval = fallback ? UNWATCHED_SCAN_TTL_MS : PASSIVE_REFRESH_INTERVAL_MS;
+  let nextPassiveAttemptAt = 0;
+  const passiveDue = (now: number) =>
+    now >= nextPassiveAttemptAt &&
+    (lastRefreshAt === undefined || now - lastRefreshAt >= passiveInterval);
   const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
     "WorkspaceSearchIndex.refresh",
   )(
     function* (mode) {
       const now = yield* Clock.currentTimeMillis;
       if (mode === "passive") {
-        if (
-          lastRefreshAt !== undefined &&
-          now - lastRefreshAt < (fallback ? UNWATCHED_SCAN_TTL_MS : PASSIVE_REFRESH_INTERVAL_MS)
-        ) {
-          return;
-        }
+        if (!passiveDue(now)) return;
         // The native scan can still be running after the caller's wait expires.
         if (yield* isScanning) return;
       }
@@ -1686,7 +1728,17 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     },
     (effect, mode) =>
       mode === "passive"
-        ? refreshPermit.withPermitsIfAvailable(1)(effect).pipe(Effect.asVoid)
+        ? refreshPermit
+            .withPermitsIfAvailable(1)(
+              effect.pipe(
+                Effect.onError(() =>
+                  Effect.gen(function* () {
+                    nextPassiveAttemptAt = (yield* Clock.currentTimeMillis) + passiveInterval;
+                  }),
+                ),
+              ),
+            )
+            .pipe(Effect.asVoid)
         : refreshPermit.withPermit(effect),
   );
 
@@ -1694,13 +1746,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   // Run at most one passive refresh in the index scope, not the request scope.
   let fallbackRefreshPending = false;
   const refreshFallback = Effect.gen(function* () {
-    if (
-      !fallback ||
-      fallbackRefreshPending ||
-      (lastRefreshAt !== undefined &&
-        (yield* Clock.currentTimeMillis) - lastRefreshAt < UNWATCHED_SCAN_TTL_MS)
-    )
-      return;
+    if (!fallback || fallbackRefreshPending || !passiveDue(yield* Clock.currentTimeMillis)) return;
     // The request must hand off the pending flag to the scoped child before interruption.
     fallbackRefreshPending = true;
     yield* refresh("passive").pipe(

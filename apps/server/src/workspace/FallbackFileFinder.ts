@@ -89,10 +89,15 @@ function* lineRanges(
 // Git and .ignore may exchange a rule and return to their original contents
 // between reads. Track the directory too, so creating then removing a rule
 // file changes the observation even when both endpoint reads see absence.
-async function ruleRevision(directory: string, rules: readonly string[]) {
-  const identity = (stat: NodeFS.BigIntStats) =>
-    [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(":");
-  const parts = [identity(await NodeFSP.stat(directory, { bigint: true }))];
+const identity = (stat: NodeFS.BigIntStats) =>
+  [stat.dev, stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size].join(":");
+
+async function directoryRevision(directory: string) {
+  return identity(await NodeFSP.stat(directory, { bigint: true }));
+}
+
+async function ruleRevision(directory: string, rules: readonly string[], listing?: string) {
+  const parts = [listing ?? (await directoryRevision(directory))];
   for (const name of rules) {
     const stat = await NodeFSP.lstat(NodePath.join(directory, name), { bigint: true }).catch(
       () => undefined,
@@ -156,7 +161,7 @@ export class FallbackFileFinder {
 
   // Every scan is staged. Only the index can validate Git exclusions
   // and install them alongside the matching paths.
-  private async runScan(): Promise<FallbackScan> {
+  private async runScan(): Promise<FallbackScan | undefined> {
     const budget = new IgnoreBudget();
     const observations: ObservedDirectory[] = [];
     const nestedRepositories: string[] = [];
@@ -177,21 +182,29 @@ export class FallbackFileFinder {
       let revision: string;
       try {
         if (this.excluded?.(absDir)) continue;
-        ({ entries, rules, revision } = await withVerifiedDirectory(absDir, async (directory) => {
+        const listing = await withVerifiedDirectory(absDir, async (directory) => {
+          const before = await directoryRevision(directory);
           const children = await NodeFSP.readdir(directory, { withFileTypes: true });
+          // A marker may have appeared after readdir. Retry the whole stage
+          // instead of pairing old names with a newer directory revision.
+          if (before !== (await directoryRevision(directory))) return undefined;
           const names = children
-            .map((child) => child.name)
             .filter(
-              (name) =>
-                (name === ".ignore" || name === ".gitignore") &&
-                allowed(NodePath.join(absDir, name)),
-            );
+              (child) =>
+                (child.name === ".ignore" ||
+                  child.name === ".gitignore" ||
+                  (child.name === ".git" && child.isFile())) &&
+                allowed(NodePath.join(absDir, child.name)),
+            )
+            .map((child) => child.name);
           return {
             entries: children,
             rules: names,
-            revision: await ruleRevision(directory, names),
+            revision: await ruleRevision(directory, names, before),
           };
-        }));
+        });
+        if (!listing) return undefined;
+        ({ entries, rules, revision } = listing);
       } catch (cause) {
         // A failed root listing cannot establish whether Git or .ignore
         // controls the snapshot. Never replace a known-good scan with it.
@@ -313,7 +326,7 @@ export class FallbackFileFinder {
     });
   }
 
-  async scanFilesAsync(): Promise<Result<FallbackScan>> {
+  async scanFilesAsync(): Promise<Result<FallbackScan | undefined>> {
     this.scanning = true;
     try {
       return okResult(await this.runScan());

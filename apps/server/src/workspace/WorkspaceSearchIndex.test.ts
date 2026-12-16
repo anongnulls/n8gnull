@@ -1,3 +1,5 @@
+// @effect-diagnostics nodeBuiltinImport:off - change a directory synchronously while processing its listing
+import * as NodeFS from "node:fs";
 import * as NodeWorkerThreads from "node:worker_threads";
 import { FileFinder, type GrepResult } from "@ff-labs/fff-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -12,6 +14,7 @@ import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
+import { CHECKED_CWD_REFUSED } from "../process/checkedCwd.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { FallbackFileFinder } from "./FallbackFileFinder.ts";
 import * as verifiedFiles from "./verifiedFiles.ts";
@@ -737,7 +740,7 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
         started.resolve();
         await release.promise;
         const result = await scan.apply(this, args);
-        if (!result.ok) return result;
+        if (!result.ok || !result.value) return result;
         const publish = result.value.publish;
         vi.spyOn(result.value, "publish").mockImplementation((ignored) => {
           publish(ignored);
@@ -778,6 +781,33 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
 );
 
 const filteredPolicy = { needsFiltering: () => true, isInternal: () => false };
+
+it.effect("spaces failed passive refreshes while keeping explicit recovery available", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "current.txt"), "");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+    expect((yield* index.list()).entries).toHaveLength(1);
+    const scans = vi
+      .spyOn(FallbackFileFinder.prototype, "scanFilesAsync")
+      .mockResolvedValue({ ok: false, error: "temporarily unavailable" });
+    yield* TestClock.adjust("2100 millis");
+    expect((yield* Effect.exit(index.refresh("passive")))._tag).toBe("Failure");
+    yield* index.refresh("passive");
+    expect((yield* index.list()).entries).toHaveLength(1);
+    expect((yield* index.search("current", 1)).entries).toHaveLength(1);
+    expect(scans).toHaveBeenCalledTimes(1);
+    yield* TestClock.adjust("2100 millis");
+    expect((yield* Effect.exit(index.refresh("passive")))._tag).toBe("Failure");
+    expect(scans).toHaveBeenCalledTimes(2);
+    scans.mockRestore();
+    yield* fs.writeFileString(path.join(cwd, "new.txt"), "");
+    yield* index.refresh();
+    expect((yield* index.list()).entries).toHaveLength(2);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
 
 // Exercise low-level grep options on the same validated finder used by the index.
 const makeTestFinder = Effect.fn("makeTestFinder")(function* (cwd: string) {
@@ -1586,6 +1616,111 @@ it.live("escapes a standalone literal without changing a regex query", () =>
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 
+it.live("retries a listing if a nested Git marker appears before recording the rules", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const temp = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const root = path.join(temp, "root");
+    const inner = path.join(root, "inner");
+    yield* fs.makeDirectory(inner, { recursive: true });
+    const vcs = yield* VcsProcess.VcsProcess;
+    yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd: inner });
+    const marker = path.join(inner, ".git");
+    const staged = path.join(temp, "staged");
+    yield* fs.rename(marker, staged);
+    const rule = path.join(inner, ".gitignore");
+    yield* fs.writeFileString(rule, "hidden.txt");
+    yield* fs.writeFileString(path.join(inner, "hidden.txt"), "needle");
+    let swapped = false;
+    const index = yield* WorkspaceSearchIndex.make(root, "paths", {
+      ...filteredPolicy,
+      isInternal: (file) => {
+        // This hook runs while the scanner processes its just-listed rule files.
+        if (file === rule && !swapped) {
+          NodeFS.renameSync(staged, marker);
+          swapped = true;
+        }
+        return false;
+      },
+    });
+    expect((yield* index.search("hidden", 1)).entries).toEqual([]);
+    expect(swapped).toBe(true);
+    expect((yield* index.list()).truncated).toBe(false);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("withholds a stale nested worktree while cold searches still serve healthy siblings", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const vcs = yield* VcsProcess.VcsProcess;
+    yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+    yield* fs.makeDirectory(path.join(cwd, "stale"));
+    yield* fs.writeFileString(path.join(cwd, "stale", ".git"), "gitdir: ../missing\n");
+    const hidden = path.join(cwd, "stale", "hidden.txt");
+    yield* fs.writeFileString(hidden, "needle");
+    yield* fs.writeFileString(path.join(cwd, "visible.txt"), "needle");
+    const opened = vi.spyOn(verifiedFiles, "openVerifiedFile");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+    const expected = { entries: [{ path: "visible.txt", kind: "file" }], truncated: true };
+    expect(yield* index.search("*.txt", 3, "file")).toMatchObject(expected);
+    expect(yield* index.list()).toMatchObject(expected);
+    expect(
+      yield* index.searchContents({
+        query: "needle",
+        limit: 3,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      }),
+    ).toMatchObject({ matches: [{ path: "visible.txt" }], truncated: true });
+    expect(opened).not.toHaveBeenCalledWith(hidden);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "darwin")(
+  "withholds a nested checkout if the macOS child rejects its directory identity",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const cwd = path.join(root, "inner");
+      yield* fs.makeDirectory(cwd);
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      yield* fs.writeFileString(path.join(cwd, "hidden.txt"), "needle");
+      yield* fs.writeFileString(path.join(root, "visible.txt"), "needle");
+      const commands: string[] = [];
+      const index = yield* WorkspaceSearchIndex.make(root, "paths", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) => {
+              if (input.cwd !== cwd) return vcs.run(input);
+              commands.push(input.operation);
+              expect(input.cwdIdentity).toMatch(/^\d+:\d+$/);
+              return vcs.run({ ...input, cwdIdentity: "0:0" }).pipe(
+                Effect.tap((result) =>
+                  Effect.sync(() => {
+                    expect(result.exitCode).toBe(CHECKED_CWD_REFUSED);
+                  }),
+                ),
+              );
+            },
+          }),
+        ),
+      );
+      expect(yield* index.list()).toMatchObject({
+        entries: [{ path: "visible.txt", kind: "file" }],
+        truncated: true,
+      });
+      expect(commands).toEqual(["WorkspaceSearchIndex.listGitIgnoredPaths"]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
 it.live.each([true, false])(
   "isolates nested Git exclusions before paging and content reads (outer Git: %s)",
   (outerGit) =>
@@ -1655,8 +1790,15 @@ it.live.each([true, false])(
         expect(opened).not.toHaveBeenCalledWith(path.join(root, hidden));
       }
       fail = true;
-      expect((yield* Effect.exit(index.refresh()))._tag).toBe("Failure");
-      expect((yield* search()).matches.map((item) => item.path).toSorted()).toEqual(expected);
+      opened.mockClear();
+      yield* index.refresh();
+      const partial = yield* search();
+      expect(partial.matches.map((item) => item.path).toSorted()).toEqual([
+        "sample.txt",
+        "sibling/sample.txt",
+      ]);
+      expect(partial.truncated).toBe(true);
+      expect(opened).not.toHaveBeenCalledWith(path.join(root, "inner/reinclude.txt"));
       fail = false;
       yield* write("inner/.gitignore", "hidden/\nreinclude.txt\n");
       yield* index.refresh();

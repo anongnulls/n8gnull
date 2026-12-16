@@ -454,10 +454,11 @@ export const make = Effect.gen(function* () {
         | undefined;
       readonly verifyWorkspaceRoot?: Effect.Effect<void, ProjectServiceError> | undefined;
       readonly cloneCleanupDestination?: string | undefined;
+      readonly deletionCascade?: EventSink.ProjectDeletionCascade;
     } = {},
   ) {
     const { projectId } = initial;
-    const { beforeCommit, verifyWorkspaceRoot, cloneCleanupDestination } = options;
+    const { beforeCommit, verifyWorkspaceRoot, cloneCleanupDestination, deletionCascade } = options;
     const dispatchError = (cause: unknown) =>
       new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
     const workspaceRoot = initial.type === "project.delete" ? undefined : initial.workspaceRoot;
@@ -499,6 +500,7 @@ export const make = Effect.gen(function* () {
               event: planned.success,
               ...(beforeCommit === undefined ? {} : { beforeCommit }),
               ...(cloneCleanupDestination === undefined ? {} : { cloneCleanupDestination }),
+              ...(deletionCascade === undefined ? {} : { deletionCascade }),
               ...(verifyWorkspaceRoot === undefined ? {} : { verifyWorkspaceRoot }),
             });
             if (
@@ -947,7 +949,6 @@ export const make = Effect.gen(function* () {
     input: ProjectDeleteInput,
     threadId: ThreadId,
   ) {
-    yield* legacyImporter.ensureTranscript(threadId);
     const projection = yield* threadProjections.getThreadRecords(
       threadId,
       ["runs", "attempts", "nodes", "runtimeRequests", "subagents", "providerSessions"],
@@ -991,7 +992,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const deleteChildThreads = Effect.fn("ProjectService.deleteChildThreads")(function* (
+  const listDeletionTargets = Effect.fn("ProjectService.listDeletionTargets")(function* (
     input: ProjectDeleteInput,
   ) {
     const { projectId } = input;
@@ -1009,19 +1010,56 @@ export const make = Effect.gen(function* () {
     if (projectThreads.length > 0 && input.force !== true) {
       return yield* new ProjectNotEmptyError({ projectId });
     }
-    // Delete children durably before the project so a failed cascade can be retried.
-    yield* Effect.forEach(
-      projectThreads,
-      (thread) =>
-        threadCommands
-          .withDeletionLock(threadCommands.withLock(thread.id, deleteChildThread(input, thread.id)))
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
-            ),
-          ),
-      { concurrency: 1, discard: true },
+    return [...new Set(projectThreads.map(({ id }) => id))];
+  });
+
+  const commitDeletion = Effect.fn("ProjectService.commitDeletion")(function* (
+    input: ProjectDeleteInput,
+    threadIds: ReadonlyArray<ThreadId>,
+    cloneCleanupDestination?: string,
+  ) {
+    const { projectId, commandId } = input;
+    const command = { type: "project.delete" as const, projectId, commandId };
+    const prepare = (id: ThreadId) => legacyImporter.ensureTranscript(id);
+    const childError = (cause: unknown) =>
+      new ProjectOperationError({ operation: "delete-thread", projectId, cause });
+    if (cloneCleanupDestination === undefined || threadIds.length === 0) {
+      // Preserve separately retryable child commands for ordinary deletions.
+      yield* Effect.forEach(
+        threadIds,
+        (id) =>
+          threadCommands
+            .withDeletionLock(
+              threadCommands.withLock(
+                id,
+                prepare(id).pipe(Effect.andThen(deleteChildThread(input, id))),
+              ),
+            )
+            .pipe(Effect.mapError(childError)),
+        { concurrency: 1, discard: true },
+      );
+      return yield* commit(command, undefined, { cloneCleanupDestination });
+    }
+
+    // Acquire locks and hydrate legacy threads before opening the transaction.
+    // The sink runs the cascade only after reserving a fresh parent receipt.
+    const deletion = Effect.forEach(threadIds, prepare, { concurrency: 1, discard: true }).pipe(
+      Effect.mapError(childError),
+      Effect.andThen(
+        commit(command, undefined, {
+          cloneCleanupDestination,
+          deletionCascade: {
+            threadIds,
+            run: Effect.forEach(threadIds, (id) => deleteChildThread(input, id), {
+              concurrency: 1,
+              discard: true,
+            }),
+          },
+        }),
+      ),
+    );
+    return yield* threadCommands.withDeletionLock(
+      [...threadIds].sort().reduceRight((work, id) => threadCommands.withLock(id, work), deletion),
     );
   });
 
@@ -1063,19 +1101,8 @@ export const make = Effect.gen(function* () {
       return yield* new ProjectNotFoundError({ projectId });
     }
 
-    const isFirstDelete = existing.value.deletedAt === null;
-    if (isFirstDelete) {
-      yield* deleteChildThreads(input);
-    }
-    const committed = yield* commit(
-      {
-        type: "project.delete",
-        commandId: input.commandId,
-        projectId,
-      },
-      undefined,
-      { cloneCleanupDestination },
-    );
+    const threadIds = existing.value.deletedAt === null ? yield* listDeletionTargets(input) : [];
+    const committed = yield* commitDeletion(input, threadIds, cloneCleanupDestination);
     if (committed) {
       yield* clearProjectSettingsOverrides(projectId);
     }

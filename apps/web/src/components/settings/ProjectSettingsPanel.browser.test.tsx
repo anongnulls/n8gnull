@@ -47,8 +47,12 @@ const state = vi.hoisted(() => ({
       (request: {
         environmentId: EnvironmentId;
         input: DeleteProjectInput;
-      }) => Promise<AsyncResult.Success<Pick<DeletedProject, "cloneCleanup">>>
+      }) => Promise<
+        | AsyncResult.Success<Pick<DeletedProject, "cloneCleanup">>
+        | AsyncResult.Failure<never, Error>
+      >
     >(),
+  cleanupStatus: vi.fn(),
   confirm: vi.fn<() => Promise<boolean>>(),
   releaseUploads: vi.fn(),
   clearDraft: vi.fn(),
@@ -89,6 +93,7 @@ vi.mock(import("~/state/projects"), async (original) => {
   const actual = await original();
   return {
     ...actual,
+    projectCleanupStatus: "cleanupStatus" as never,
     projectEnvironment: {
       ...actual.projectEnvironment,
       update: "update",
@@ -98,7 +103,7 @@ vi.mock(import("~/state/projects"), async (original) => {
 });
 vi.mock(import("~/state/use-atom-command"), async (original) => ({
   ...(await original()),
-  useAtomCommand: ((command: "update" | "delete") => state[command]) as never,
+  useAtomCommand: ((command: "update" | "delete" | "cleanupStatus") => state[command]) as never,
 }));
 vi.mock(import("~/hooks/useSettings"), async (original) => ({
   ...(await original()),
@@ -442,47 +447,110 @@ describe("project settings permissions", () => {
     );
   });
 
-  it("moves a draft on the removed checkout to a remaining checkout of the group", async () => {
+  it("checks the original checkout after a lost reply and continues a confirmed group removal", async () => {
     setup();
-    const draftId = DraftId.make("draft-handed-off");
-    const [primaryProject, remoteProject] = state.projects;
-    const drafts = useComposerDraftStore.getState();
-    drafts.setLogicalProjectDraftThreadId(
-      "github.com/example/shared-repo",
-      scopeProjectRef(primaryId, primaryProject!.id),
-      draftId,
+    state.delete.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Reply lost"))));
+    state.cleanupStatus.mockResolvedValueOnce(
+      AsyncResult.success({
+        projectState: "deleted",
+        cloneCleanup: { status: "unknown" },
+      }),
     );
-    // "Add to another machine" hands the open draft to the new checkout this way.
-    drafts.setDraftThreadContext(draftId, {
-      projectRef: scopeProjectRef(remoteId, remoteProject!.id),
-      environmentSelection: "manual",
-      loadBalancedEnvironmentId: null,
-    });
-    drafts.setPrompt(draftId, "keep this prompt");
-    const groupDraftId = DraftId.make("draft-in-group");
-    drafts.setLogicalProjectDraftThreadId(
-      "github.com/example/shared-repo",
-      scopeProjectRef(remoteId, remoteProject!.id),
-      groupDraftId,
-      { group: { id: "release", name: "Release work" } },
-    );
-    drafts.setPrompt(groupDraftId, "keep this group prompt");
     await using screen = await mountPanel();
-
-    await userEvent.click(removeCheckout(screen, "/work/remote"));
-    await vi.waitFor(() => expect(state.releaseUploads).toHaveBeenCalledOnce());
-
-    for (const [id, prompt] of [
-      [draftId, "keep this prompt"],
-      [groupDraftId, "keep this group prompt"],
-    ] as const) {
-      expect(useComposerDraftStore.getState().getDraftSession(id)).toMatchObject({
-        environmentId: primaryId,
-        projectId: primaryProject!.id,
-      });
-      expect(useComposerDraftStore.getState().getComposerDraft(id)?.prompt).toBe(prompt);
-    }
+    await userEvent.click(removeAll(screen));
+    await vi.waitFor(() => expect(state.clearDraft).toHaveBeenCalledTimes(2));
+    expect(state.cleanupStatus).toHaveBeenCalledExactlyOnceWith({
+      environmentId: primaryId,
+      input: { projectId: state.projects[0]!.id },
+    });
+    expect(state.delete.mock.calls.map(([request]) => request.environmentId)).toEqual([
+      primaryId,
+      remoteId,
+    ]);
+    expect(state.releaseUploads).toHaveBeenCalledTimes(2);
+    expect(state.toast).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        type: "warning",
+        title: "Project removed. Clone cleanup could not be confirmed.",
+      }),
+    );
   });
+
+  it.each(["present", "missing"] as const)(
+    "keeps drafts and stops the group if the project is %s",
+    async (projectState) => {
+      setup();
+      state.delete.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Reply lost"))));
+      state.cleanupStatus.mockResolvedValueOnce(
+        AsyncResult.success({ projectState, cloneCleanup: null }),
+      );
+      await using screen = await mountPanel();
+      await userEvent.click(removeAll(screen));
+      await vi.waitFor(() => expect(state.toast).toHaveBeenCalledOnce());
+      expect(state.cleanupStatus).toHaveBeenCalledOnce();
+      expect(state.delete).toHaveBeenCalledOnce();
+      expect(state.clearDraft).not.toHaveBeenCalled();
+      expect(state.releaseUploads).not.toHaveBeenCalled();
+      expect(state.toast).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: projectState === "present" ? "error" : "warning",
+        }),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "moves a draft to a remaining checkout when the removal reply is lost (%s)",
+    async (lostReply) => {
+      setup();
+      if (lostReply) {
+        state.delete.mockResolvedValueOnce(
+          AsyncResult.failure(Cause.fail(new Error("Reply lost"))),
+        );
+        state.cleanupStatus.mockResolvedValueOnce(
+          AsyncResult.success({ projectState: "deleted", cloneCleanup: null }),
+        );
+      }
+      const draftId = DraftId.make("draft-handed-off");
+      const [primaryProject, remoteProject] = state.projects;
+      const drafts = useComposerDraftStore.getState();
+      drafts.setLogicalProjectDraftThreadId(
+        "github.com/example/shared-repo",
+        scopeProjectRef(primaryId, primaryProject!.id),
+        draftId,
+      );
+      // "Add to another machine" hands the open draft to the new checkout this way.
+      drafts.setDraftThreadContext(draftId, {
+        projectRef: scopeProjectRef(remoteId, remoteProject!.id),
+        environmentSelection: "manual",
+        loadBalancedEnvironmentId: null,
+      });
+      drafts.setPrompt(draftId, "keep this prompt");
+      const groupDraftId = DraftId.make("draft-in-group");
+      drafts.setLogicalProjectDraftThreadId(
+        "github.com/example/shared-repo",
+        scopeProjectRef(remoteId, remoteProject!.id),
+        groupDraftId,
+        { group: { id: "release", name: "Release work" } },
+      );
+      drafts.setPrompt(groupDraftId, "keep this group prompt");
+      await using screen = await mountPanel();
+
+      await userEvent.click(removeCheckout(screen, "/work/remote"));
+      await vi.waitFor(() => expect(state.releaseUploads).toHaveBeenCalledOnce());
+
+      for (const [id, prompt] of [
+        [draftId, "keep this prompt"],
+        [groupDraftId, "keep this group prompt"],
+      ] as const) {
+        expect(useComposerDraftStore.getState().getDraftSession(id)).toMatchObject({
+          environmentId: primaryId,
+          projectId: primaryProject!.id,
+        });
+        expect(useComposerDraftStore.getState().getComposerDraft(id)?.prompt).toBe(prompt);
+      }
+    },
+  );
 
   it("rechecks every removal target after confirmation before deleting or clearing drafts", async () => {
     setup();

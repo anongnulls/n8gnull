@@ -291,11 +291,21 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const projectId = ProjectId.make("atomic-cleanup");
-      const command = { projectId, commandId: CommandId.make("atomic-delete") };
+      const command = { projectId, commandId: CommandId.make("atomic-delete"), force: true };
+      const threadIds = [ThreadId.make("atomic-first"), ThreadId.make("atomic-second")] as const;
       yield* seedProject(projectId);
       yield* Effect.gen(function* () {
         const sql = yield* SqlClient.SqlClient;
         const service = yield* ProjectService.make;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        yield* eventSink.write({
+          events: threadIds.map((id) => nativeThreadCreated(projectId, id)),
+        });
+        const readDeletions = sql`SELECT event_type FROM orchestration_events
+          WHERE event_type IN ('thread.deleted', 'project.deleted') ORDER BY sequence`;
+        const readCleanup = sql`SELECT thread_id FROM orchestration_v2_effect_outbox
+          WHERE thread_id IN (${threadIds[0]}, ${threadIds[1]})`;
         yield* sql`CREATE TRIGGER reject_marker BEFORE INSERT ON project_clone_cleanup
         BEGIN SELECT RAISE(ABORT, 'marker unavailable'); END`;
         assert.deepEqual(yield* service.getCleanupStatus(ProjectId.make("missing")), {
@@ -310,9 +320,37 @@ it.effect(
           projectState: "present",
           cloneCleanup: null,
         });
+        for (const id of threadIds) {
+          assert.isNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
+        }
+        assert.deepEqual(yield* readDeletions, []);
+        assert.deepEqual(yield* readCleanup, []);
         yield* sql`DROP TRIGGER reject_marker`;
+        yield* sql`CREATE TRIGGER skip_marker BEFORE INSERT ON project_clone_cleanup
+          BEGIN SELECT RAISE(IGNORE); END`;
+        assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+        assert.deepEqual(yield* readDeletions, []);
+        assert.deepEqual(yield* readCleanup, []);
+        yield* sql`DROP TRIGGER skip_marker`;
+        yield* sql`CREATE TRIGGER reject_second_child BEFORE INSERT ON orchestration_events
+          WHEN NEW.event_type = 'thread.deleted' AND EXISTS (
+            SELECT 1 FROM orchestration_events WHERE event_type = 'thread.deleted'
+          ) BEGIN SELECT RAISE(ABORT, 'second child unavailable'); END`;
+        assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+        assert.deepEqual(yield* readDeletions, []);
+        assert.deepEqual(yield* readCleanup, []);
+        yield* sql`DROP TRIGGER reject_second_child`;
         const receipt = yield* deletion;
         assert.isTrue(receipt.committed);
+        for (const id of threadIds) {
+          assert.isNotNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
+        }
+        assert.deepEqual(yield* readDeletions, [
+          { event_type: "thread.deleted" },
+          { event_type: "thread.deleted" },
+          { event_type: "project.deleted" },
+        ]);
+        assert.lengthOf(yield* readCleanup, 8);
         yield* sql`CREATE TRIGGER reject_settlement BEFORE UPDATE ON project_clone_cleanup
         BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END`;
         assert.isDefined(receipt.settleCleanup);
@@ -324,8 +362,42 @@ it.effect(
         const replay = yield* deletion;
         assert.isFalse(replay.committed);
         assert.isUndefined(replay.settleCleanup);
+        assert.lengthOf(yield* readCleanup, 8);
+        assert.lengthOf(yield* readDeletions, 3);
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect("leaves a tracked project intact when a new thread appears during removal", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("late-child");
+    const first = ThreadId.make("first");
+    const late = ThreadId.make("late");
+    yield* seedProject(projectId);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: [nativeThreadCreated(projectId, first)] });
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, {
+          ...sink,
+          commitProjectCommand: (input) =>
+            sink
+              .write({ events: [nativeThreadCreated(projectId, late)] })
+              .pipe(Effect.andThen(sink.commitProjectCommand(input))),
+        }),
+      );
+      const command = { projectId, commandId: CommandId.make("late-delete"), force: true };
+      const failed = yield* Effect.flip(service.deleteWithStatus(command, `/work/${projectId}`));
+      assert.equal(failed._tag, "ProjectOperationError");
+      assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+        projectState: "present",
+        cloneCleanup: null,
+      });
+      for (const id of [first, late])
+        assert.isNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
+    }).pipe(Effect.provide(layerServices));
+  }).pipe(Effect.provide(layerDatabase)),
 );
 
 it.effect("retries a partial project deletion without repeating child events or cleanup", () =>

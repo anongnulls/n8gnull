@@ -323,9 +323,10 @@ export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | und
   // Local paths keep both delimiters. SSH remotes keep a literal # in the repository path.
   const isLocalPath =
     !trimmed.includes("://") && (isHostPath(trimmed) || isExplicitRelativePath(trimmed));
+  const isScp = !isLocalPath && isScpLikeCloneUrl(trimmed);
   const withoutQuery = isLocalPath
     ? trimmed
-    : isScpLikeCloneUrl(trimmed)
+    : isScp
       ? withoutScpQuery(trimmed)
       : trimmed.split(cloneUrlProtocol(trimmed) === "ssh" ? "?" : /[?#]/, 1)[0]!;
   const schemeIndex = withoutQuery.indexOf("://");
@@ -339,7 +340,8 @@ export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | und
   }
 
   const lastSegment = segments.at(-1)?.trim() ?? "";
-  if (hasHost && segments.length === 2 && /^\d+$/.test(lastSegment)) {
+  // A colon introduces a path in SCP syntax. Only a URL authority can end in a port.
+  if (hasHost && !isScp && /^[^/\\:]+:\d+[/\\]*$/.test(pathPart)) {
     return "";
   }
   const name = lastSegment.endsWith(".git") ? lastSegment.slice(0, -".git".length) : lastSegment;
