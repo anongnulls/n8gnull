@@ -44,7 +44,8 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
 import { FallbackFileFinder, createFallbackFileFinder } from "./FallbackFileFinder.ts";
-import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
+import type { IgnoreFile } from "./IgnorePatterns.ts";
+import { decideByIgnoreFiles, readWorkspaceIgnore } from "./WorkspaceIgnore.ts";
 
 // fff-node's native library stays external; standalone native builds fall back to FallbackFileFinder when absent.
 const requireForFff = NodeModule.createRequire(import.meta.url);
@@ -646,26 +647,14 @@ interface ScannedDirectory {
   readonly linkPaths: ReadonlyArray<string>;
   /** A nested repository (or the workspace's own), whose ignore rules own what is below it. */
   readonly isRepository: boolean;
-  readonly ignoreFile: string | undefined;
+  readonly ignoreFile: IgnoreFile | undefined;
 }
 
 const joinEntryPath = (directory: string, name: string) =>
   directory ? `${directory}/${name}` : name;
 
 const readIndexIgnore = (file: string, allowed: (file: string) => boolean) =>
-  Effect.promise(async () => {
-    if (!allowed(file)) return undefined;
-    const handle = await openVerifiedFile(file).catch(() => undefined);
-    if (!handle) return undefined;
-    try {
-      if (!(await handle.stat()).isFile()) return undefined;
-      return await handle.readFile("utf8");
-    } catch {
-      return undefined;
-    } finally {
-      await handle.close();
-    }
-  });
+  Effect.promise(() => readWorkspaceIgnore(file, allowed));
 
 /**
  * fff skips symlinks, and `followSymlinks` drops file links, dedupes folder links, and walks out
@@ -690,7 +679,7 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
   const links: ProjectEntry[] = [];
   const linkPaths: string[] = [];
   let isRepository = false;
-  let ignoreFile: string | undefined;
+  let ignoreFile: IgnoreFile | undefined;
   for (const child of children) {
     if (child.name === ".git") isRepository = true;
     if (child.name === ".ignore" && child.isFile()) {
@@ -723,24 +712,6 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
 /** Whether `entryPath` is `directory` itself or below it. */
 const isWithin = (entryPath: string, directory: string) =>
   directory === "" || entryPath.startsWith(`${directory}/`);
-
-/**
- * fff reads `.ignore` files alongside git's rules, and like ripgrep the nearest one that matches
- * decides, ahead of any `.gitignore`. `ignoreFiles` is ordered deepest folder first.
- */
-function decideByIgnoreFiles(
-  entry: ProjectEntry,
-  ignoreFiles: ReadonlyArray<{ readonly directory: string; readonly file: IgnoreFile }>,
-): IgnoreDecision | undefined {
-  for (const { directory, file } of ignoreFiles) {
-    if (!isWithin(entry.path, directory) || entry.path === directory) continue;
-    const relative = directory ? entry.path.slice(directory.length + 1) : entry.path;
-    // Like git and ripgrep, a link is never a folder to a folder-only rule, whatever it targets.
-    const decision = file.decide(relative, false);
-    if (decision) return decision;
-  }
-  return undefined;
-}
 
 /** Places each symlink before the first index result that matches the query less closely. */
 function mergeSymlinkMatches(
@@ -939,8 +910,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       directory: string,
     ) {
       if (ignoreFiles.has(directory)) return ignoreFiles.get(directory);
-      const contents = yield* readIndexIgnore(path.join(root, directory, ".ignore"), allowed);
-      const file = contents === undefined ? undefined : parseIgnoreFile(contents);
+      const file = yield* readIndexIgnore(path.join(root, directory, ".ignore"), allowed);
       ignoreFiles.set(directory, file);
       return file;
     });
@@ -1360,11 +1330,12 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
 
     const ignoreFiles = scanned
       .flatMap(({ directory, ignoreFile }) =>
-        ignoreFile === undefined ? [] : [{ directory, file: parseIgnoreFile(ignoreFile) }],
+        ignoreFile === undefined ? [] : [{ directory, file: ignoreFile }],
       )
       .toSorted((left, right) => right.directory.length - left.directory.length);
     const decisions = new Map(
-      candidates.map((entry) => [entry.path, decideByIgnoreFiles(entry, ignoreFiles)]),
+      // Like Git and ripgrep, a link is never a folder to a folder-only rule.
+      candidates.map((entry) => [entry.path, decideByIgnoreFiles(entry.path, false, ignoreFiles)]),
     );
     const repositories = [
       "",

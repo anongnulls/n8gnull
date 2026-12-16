@@ -992,3 +992,82 @@ it.live("omits partial highlights while preserving matches at the preview edge",
     }
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
+
+it.live.each([true, false])(
+  "prunes root and nested .ignore matches before paging or reading filtered files (Git: %s)",
+  (git) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      if (git) {
+        const vcs = yield* VcsProcess.VcsProcess;
+        yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+        yield* fs.writeFileString(path.join(cwd, ".gitignore"), "git.txt\nsrc/keep.txt\n");
+      }
+      yield* fs.makeDirectory(path.join(cwd, "src"));
+      yield* fs.makeDirectory(path.join(cwd, "excluded"));
+      const write = (name: string, contents: string) =>
+        fs.writeFileString(path.join(cwd, name), contents);
+      yield* write(
+        ".ignore",
+        "hidden.txt\nkeep.txt\nexcluded/\n*.png\n!public.png\n!private.txt\n",
+      );
+      yield* write("src/.ignore", "!keep.txt\n/nested.txt\n");
+      const hidden = [
+        "hidden.txt",
+        "src/hidden.txt",
+        "src/nested.txt",
+        "excluded/child.txt",
+        "private.txt",
+        "a.png",
+        ...(git ? ["git.txt"] : []),
+      ];
+      for (const name of [...hidden, "src/keep.txt", "public.png"]) yield* write(name, "needle");
+      const opened = vi.spyOn(verifiedFiles, "openVerifiedFile");
+      const policy = {
+        needsFiltering: () => true,
+        isInternal: (file: string) => file === path.join(cwd, "private.txt"),
+      };
+      const index = yield* WorkspaceSearchIndex.make(cwd, "paths", policy);
+      const content = yield* WorkspaceSearchIndex.make(cwd, "content", policy);
+      const search = (useRegex: boolean) =>
+        content.searchContents({
+          query: "needle",
+          limit: 2,
+          useRegex,
+          caseSensitive: true,
+          wholeWord: false,
+        });
+      const plain = yield* search(false);
+      for (const name of hidden) expect(opened).not.toHaveBeenCalledWith(path.join(cwd, name));
+      for (const result of [plain, yield* search(true)]) {
+        expect(result.matches.map((entry) => entry.path).toSorted()).toEqual([
+          "public.png",
+          "src/keep.txt",
+        ]);
+        expect(result.truncated).toBe(false);
+      }
+      expect(yield* index.search("*.txt", 1)).toEqual({
+        entries: [{ path: "src/keep.txt", kind: "file" }],
+        truncated: false,
+      });
+      expect(yield* index.search("", 1, "file", true)).toEqual({
+        entries: [{ path: "public.png", kind: "file" }],
+        truncated: false,
+      });
+      expect((yield* index.search("excluded", 1, "directory")).entries).toEqual([]);
+      const listed = (yield* index.list()).entries.map((entry) => entry.path);
+      for (const name of [...hidden, "excluded"]) expect(listed).not.toContain(name);
+      yield* write("src/.ignore", "keep.txt\n!nested.txt\n");
+      yield* index.refresh();
+      yield* content.refresh();
+      expect((yield* index.search("*.txt", 1, "file")).entries).toEqual([
+        { path: "src/nested.txt", kind: "file" },
+      ]);
+      expect((yield* search(false)).matches.map((entry) => entry.path).toSorted()).toEqual([
+        "public.png",
+        "src/nested.txt",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);

@@ -1,5 +1,7 @@
 import {
   AgentToolsListError,
+  SourceControlProviderKind,
+  SourceControlRepositoryError,
   GitCommandError,
   OrchestrationDispatchCommandError,
 } from "@t3tools/contracts";
@@ -3869,10 +3871,27 @@ export const layerWsRpc = (
             .start(input, {
               createProject: (project) => registerCloneProject(projectService, project),
               onCloned: (clone) =>
-                projectService.finishClone(clone).pipe(
-                  Effect.flatMap((project) => refreshGitStatus(project.workspaceRoot)),
-                  Effect.ignoreCause({ log: true }),
-                ),
+                projectService
+                  .finishClone(
+                    clone,
+                    sourceControlRepositories.verifyCloneDestination(
+                      clone.workspaceRoot,
+                      clone.destinationIdentity,
+                    ),
+                  )
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      cause._tag === "SourceControlRepositoryError"
+                        ? cause
+                        : new SourceControlRepositoryError({
+                            operation: "cloneRepository",
+                            provider: SourceControlProviderKind.make("unknown"),
+                            detail: "The cloned project could not be finalized.",
+                            cause,
+                          }),
+                    ),
+                    Effect.flatMap((project) => refreshGitStatus(project.workspaceRoot)),
+                  ),
             })
             .pipe(withCloneAccess),
         [WS_METHODS.projectsEnsureScratch]: () =>

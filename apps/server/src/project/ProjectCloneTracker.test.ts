@@ -1,6 +1,7 @@
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import {
+  OrchestrationDispatchCommandError,
   ProjectId,
   type SourceControlCloneProtocol,
   SourceControlRepositoryError,
@@ -17,6 +18,11 @@ import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import { ProjectConflictError } from "./ProjectService.ts";
 
 const projectId = ProjectId.make("project-1");
+const receipt = (id = projectId, committed = true) => ({
+  projectId: id,
+  readProject: Effect.succeed({ id }),
+  committed,
+});
 const startInput = {
   projectId,
   title: "t3code",
@@ -33,6 +39,7 @@ const destinationError = new SourceControlRepositoryError({
 
 function makeHarness(options?: {
   readonly release?: () => void;
+  readonly prepareIdentity?: () => Effect.Effect<string, SourceControlRepositoryError>;
   readonly verify?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["verifyCloneDestination"];
   readonly discard?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["discardClone"];
   readonly clone?: SourceControlRepositoryService.SourceControlRepositoryService["Service"]["cloneRepository"];
@@ -56,7 +63,9 @@ function makeHarness(options?: {
               yield* Effect.addFinalizer(() => Effect.sync(() => options.release?.()));
             return {
               destinationPath: input.destinationPath,
-              destinationIdentity: "test-directory",
+              destinationIdentity: yield* (
+                options?.prepareIdentity?.() ?? Effect.succeed("test-directory")
+              ),
               remoteUrl: input.remoteUrl ?? "",
               cloneUrl: input.remoteUrl ?? "",
               repository: null,
@@ -268,10 +277,7 @@ describe("ProjectCloneTracker", () => {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      yield* tracker.discardAfter(
-        projectId,
-        Effect.succeed({ project: { id: projectId }, committed: true }),
-      );
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
       expect(yield* tracker.get(projectId)).toBeNull();
       expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
@@ -281,8 +287,7 @@ describe("ProjectCloneTracker", () => {
     const harness = makeHarness({ clone: () => Effect.never });
     return Effect.gen(function* () {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-      const deletion = (committed: boolean) =>
-        Effect.succeed({ project: { id: projectId }, committed });
+      const deletion = (committed: boolean) => Effect.succeed(receipt(projectId, committed));
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
       yield* tracker.discardAfter(projectId, deletion(true));
@@ -294,32 +299,28 @@ describe("ProjectCloneTracker", () => {
     }).pipe(Effect.provide(harness.layer));
   });
 
-  it.effect(
-    "keeps the pin across cancellation and retry, releasing rejected claims and deletion",
-    () => {
-      let releases = 0;
-      const harness = makeHarness({
-        clone: () => Effect.never,
-        release: () => {
-          releases++;
-        },
-      });
-      return Effect.gen(function* () {
-        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
-        yield* tracker.start(startInput, harness.hooks);
-        yield* Effect.flip(tracker.start(startInput, harness.hooks));
-        expect(releases).toBe(1);
-        yield* tracker.cancel(projectId);
-        yield* tracker.retry(projectId);
-        expect(releases).toBe(1);
-        yield* tracker.discardAfter(
-          projectId,
-          Effect.succeed({ project: { id: projectId }, committed: true }),
-        );
-        expect(releases).toBe(2);
-      }).pipe(Effect.provide(harness.layer));
-    },
-  );
+  it.effect("releases cancelled pins and acquires a fresh one on retry", () => {
+    let releases = 0;
+    const harness = makeHarness({
+      clone: () => Effect.never,
+      release: () => {
+        releases++;
+      },
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.flip(tracker.start(startInput, harness.hooks));
+      expect(releases).toBe(1);
+      yield* tracker.cancel(projectId);
+      expect(releases).toBe(2);
+      yield* tracker.retry(projectId);
+      expect(releases).toBe(2);
+      expect(harness.discarded).toEqual([startInput.destinationPath]);
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      expect(releases).toBe(3);
+    }).pipe(Effect.provide(harness.layer));
+  });
 
   it.effect(
     "releases a completed pin before retention expires and closes pending pins on shutdown",
@@ -361,6 +362,110 @@ describe("ProjectCloneTracker", () => {
     },
   );
 
+  it.effect("retains the original failed clone and pin when replacement registration fails", () => {
+    let releases = 0;
+    const harness = makeHarness({
+      release: () => {
+        releases++;
+      },
+      clone: () => Effect.fail(destinationError),
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      const previous = yield* tracker.get(projectId);
+      const refusal = new OrchestrationDispatchCommandError({
+        message: "Not the current project root.",
+      });
+      expect(
+        yield* Effect.flip(
+          tracker.start(
+            { ...startInput, destinationPath: "/workspace/other" },
+            { ...harness.hooks, createProject: () => Effect.fail(refusal) },
+          ),
+        ),
+      ).toEqual(refusal);
+      expect(yield* tracker.get(projectId)).toEqual(previous);
+      expect(releases).toBe(1);
+      expect(yield* tracker.retry(projectId)).toBe(true);
+      expect(harness.discarded).toEqual([startInput.destinationPath]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("never finalizes a checkout replaced before the project hook", () => {
+    const harness = makeHarness({ verify: () => Effect.fail(destinationError) });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start({ ...startInput, subdirectory: "app" }, harness.hooks);
+      yield* Effect.yieldNow;
+      expect(harness.cloned).toEqual([]);
+      expect((yield* tracker.get(projectId))?.phase).toBe("failed");
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("rechecks the retry grant and never discards after releasing a cancelled pin", () => {
+    const seen: string[] = [];
+    let initial = true;
+    const harness = makeHarness({
+      prepareIdentity: () =>
+        Effect.gen(function* () {
+          if (initial) {
+            initial = false;
+            return "original";
+          }
+          const access = yield* SourceControlRepositoryService.CloneFilesystemAccess;
+          if ((yield* access) !== "full") return yield* destinationError;
+          return "fresh";
+        }),
+      clone: () => Effect.never,
+      discard: (_, identity) =>
+        Effect.sync(() => {
+          seen.push(identity);
+        }),
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* tracker.cancel(projectId);
+      expect(yield* Effect.flip(tracker.retry(projectId))).toEqual(destinationError);
+      expect((yield* tracker.get(projectId))?.phase).toBe("cancelled");
+      yield* tracker
+        .retry(projectId)
+        .pipe(
+          Effect.provideService(
+            SourceControlRepositoryService.CloneFilesystemAccess,
+            Effect.succeed("full" as const),
+          ),
+        );
+      yield* tracker.cancel(projectId);
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      expect(seen).toEqual(["original", "fresh"]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
+  it.effect("a rejected finalization preserves the completed checkout and its failure", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, {
+        ...harness.hooks,
+        onCloned: ({ destinationIdentity }) =>
+          Effect.gen(function* () {
+            expect(destinationIdentity).toBe("test-directory");
+            return yield* destinationError;
+          }),
+      });
+      yield* Effect.yieldNow;
+      expect(yield* tracker.get(projectId)).toMatchObject({
+        phase: "failed",
+        error: destinationError.detail,
+      });
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
+      expect(harness.discarded).toEqual([]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("rejects a missing retry destination without publishing a new attempt", () => {
     const harness = makeHarness({
       clone: () => Effect.never,
@@ -378,8 +483,10 @@ describe("ProjectCloneTracker", () => {
   });
 
   it.effect("does not publish done when finalization replaces the destination", () => {
+    let checks = 0;
     const harness = makeHarness({
-      verify: () => Effect.fail(destinationError),
+      verify: () =>
+        Effect.suspend(() => (++checks === 1 ? Effect.void : Effect.fail(destinationError))),
     });
     return Effect.gen(function* () {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
@@ -392,10 +499,7 @@ describe("ProjectCloneTracker", () => {
       });
       const refused = yield* Effect.flip(tracker.retry(projectId));
       expect(refused.detail).toContain("clone completed");
-      yield* tracker.discardAfter(
-        projectId,
-        Effect.succeed({ project: { id: projectId }, committed: true }),
-      );
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
       expect(harness.discarded).toEqual([]);
     }).pipe(Effect.provide(harness.layer));
   });
@@ -426,10 +530,7 @@ describe("ProjectCloneTracker", () => {
         expect((yield* tracker.get(projectId))?.phase).toBe(outcome);
         expect(harness.cloned).toEqual([]);
         expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain("clone completed");
-        yield* tracker.discardAfter(
-          projectId,
-          Effect.succeed({ project: { id: projectId }, committed: true }),
-        );
+        yield* tracker.discardAfter(projectId, Effect.succeed(receipt()));
         expect(harness.discarded).toEqual([]);
       }).pipe(Effect.provide(harness.layer));
     },
@@ -481,7 +582,7 @@ describe("ProjectCloneTracker", () => {
         projectId,
         Effect.sync(() => {
           deleted = true;
-          return { project: { id: projectId }, committed: true };
+          return receipt();
         }),
       );
       expect(project.id).toBe(projectId);
@@ -502,13 +603,10 @@ describe("ProjectCloneTracker", () => {
       const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
       yield* tracker.start(startInput, harness.hooks);
       yield* Effect.yieldNow;
-      expect(yield* Effect.flip(tracker.discardAfter(projectId, Effect.fail("failed")))).toBe(
-        "failed",
-      );
-      yield* tracker.discardAfter(
-        projectId,
-        Effect.succeed({ project: { id: ProjectId.make("other") }, committed: true }),
-      );
+      expect(
+        yield* Effect.flip(tracker.discardAfter<never, string>(projectId, Effect.fail("failed"))),
+      ).toBe("failed");
+      yield* tracker.discardAfter(projectId, Effect.succeed(receipt(ProjectId.make("other"))));
       expect(harness.discarded).toEqual([]);
       expect((yield* tracker.get(projectId))?.phase).toBe("running");
     }).pipe(Effect.provide(harness.layer));
@@ -537,7 +635,7 @@ describe("ProjectCloneTracker", () => {
         const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
         yield* tracker.start(startInput, harness.hooks);
         yield* Effect.yieldNow;
-        const deletion = Effect.succeed({ project: { id: projectId }, committed: true });
+        const deletion = Effect.succeed(receipt());
         yield* tracker.discardAfter(projectId, deletion);
         expect(yield* tracker.get(projectId)).toBeNull();
         expect(yield* tracker.retry(projectId)).toBe(false);

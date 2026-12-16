@@ -1057,11 +1057,16 @@ it.effect("an agent cannot delete the built-in scratch project, even with force"
           deleteWithStatus: (input) =>
             Effect.sync(() => {
               deleted.push(input.projectId);
-              return { project: deletedProject(input.projectId), committed: true };
+              return {
+                projectId: input.projectId,
+                readProject: Effect.succeed(deletedProject(input.projectId)),
+                committed: true,
+              };
             }),
         }),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({
-          discardAfter: (_, deletion) => deletion.pipe(Effect.map((result) => result.project)),
+          discardAfter: (_, deletion) =>
+            deletion.pipe(Effect.flatMap((result) => result.readProject)),
         }),
       ),
     );
@@ -1147,7 +1152,11 @@ it.effect(
                 Effect.sync(() => {
                   calls.push("delete");
                   return {
-                    project: { ...deletedProject(id), workspaceRoot: registered },
+                    projectId: id,
+                    readProject: Effect.succeed({
+                      ...deletedProject(id),
+                      workspaceRoot: registered,
+                    }),
                     committed: true,
                   };
                 }),

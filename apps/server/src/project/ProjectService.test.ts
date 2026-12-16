@@ -13,7 +13,10 @@ import {
   type ProjectTrackedFolder,
   ProviderInstanceId,
   ServerSettingsError,
+  SourceControlProviderKind,
+  SourceControlRepositoryError,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -38,12 +41,19 @@ import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { openPinnedDirectory } from "../workspace/verifiedFiles.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
 import { registerCloneProject } from "./ProjectMutation.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
+
+const pinCheckout = (directory: string) =>
+  Effect.acquireRelease(
+    Effect.promise(() => openPinnedDirectory(directory)),
+    (pin) => Effect.promise(() => pin.close()),
+  );
 
 const layerWorkspacePaths = Layer.succeed(WorkspacePaths.WorkspacePaths, {
   normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot.replace(/\/$/, "")),
@@ -523,7 +533,7 @@ it.layer(layerTest)("ProjectService", (it) => {
       const original = yield* service.deleteWithStatus(deletion);
       assert.isTrue(original.committed);
       const replay = yield* service.deleteWithStatus(deletion);
-      assert.equal(replay.project.id, projectId);
+      assert.equal((yield* replay.readProject).id, projectId);
       assert.isFalse(replay.committed);
       for (const attempt of [registration, conflicting]) {
         const error = yield* Effect.flip(registerCloneProject(service, attempt));
@@ -541,6 +551,7 @@ it.layer(layerTest)("ProjectService", (it) => {
         yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-clone-" }),
       );
       yield* fileSystem.makeDirectory(`${checkout}/apps/web`, { recursive: true });
+      const pin = yield* pinCheckout(checkout);
       const finish = (key: string, subdirectory: string | null) =>
         Effect.gen(function* () {
           const projectId = ProjectId.make(`project:clone-${key}`);
@@ -550,11 +561,15 @@ it.layer(layerTest)("ProjectService", (it) => {
             title: "Clone",
             workspaceRoot: checkout,
           });
-          const project = yield* service.finishClone({
-            projectId,
-            workspaceRoot: checkout,
-            subdirectory,
-          });
+          const project = yield* service.finishClone(
+            {
+              projectId,
+              workspaceRoot: checkout,
+              destinationIdentity: pin.identity,
+              subdirectory,
+            },
+            Effect.void,
+          );
           yield* service.delete({
             commandId: CommandId.make(`command:clone:delete:${key}`),
             projectId,
@@ -565,6 +580,63 @@ it.layer(layerTest)("ProjectService", (it) => {
       assert.equal(yield* finish("nested", "apps/web"), path.join(checkout, "apps/web"));
       assert.equal(yield* finish("missing", "apps/gone"), checkout);
       assert.equal(yield* finish("escape", "../"), checkout);
+      yield* fileSystem.makeDirectory(path.join(checkout, ".git"));
+      assert.equal(yield* finish("metadata", ".git"), checkout);
+      if (!(yield* HostProcess.isWindows)) {
+        const outside = yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-outside-" });
+        yield* fileSystem.symlink(outside, path.join(checkout, "alias"));
+        assert.equal(yield* finish("link", "alias"), checkout);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps the registered root when clone access is revoked or the project moved", () =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.ProjectService;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "project-clone-access-" }),
+      );
+      const checkout = path.join(parent, "checkout");
+      const other = path.join(parent, "other");
+      yield* fs.makeDirectory(path.join(checkout, "app"), { recursive: true });
+      yield* fs.makeDirectory(other);
+      const projectId = ProjectId.make("project:clone-access");
+      yield* service.create({
+        commandId: CommandId.make("command:clone-access:create"),
+        projectId,
+        title: "Clone",
+        workspaceRoot: checkout,
+      });
+      const clone = {
+        projectId,
+        workspaceRoot: checkout,
+        destinationIdentity: (yield* pinCheckout(checkout)).identity,
+        subdirectory: "app",
+      };
+      let permitted = true;
+      const verifyDestination = Effect.suspend(() => {
+        if (!permitted)
+          return Effect.fail(
+            new SourceControlRepositoryError({
+              provider: SourceControlProviderKind.make("unknown"),
+              operation: "cloneRepository",
+              detail: "Access revoked",
+            }),
+          );
+        permitted = false;
+        return Effect.void;
+      });
+      assert.isTrue(yield* Effect.isFailure(service.finishClone(clone, verifyDestination)));
+      assert.equal(Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot, checkout);
+      yield* service.update({
+        commandId: CommandId.make("command:clone-access:move"),
+        projectId,
+        workspaceRoot: other,
+      });
+      assert.isTrue(yield* Effect.isFailure(service.finishClone(clone, Effect.void)));
+      assert.equal(Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot, other);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -895,6 +967,68 @@ it.effect("keeps project snapshots available when optional metadata enrichment f
       assert.isNull(snapshot.projects[0]?.faviconPath ?? null);
     }).pipe(Effect.provide(layerTestFor(layerFailingMetadata)));
   }),
+);
+
+it.effect.each(["checkout", "subdirectory"])(
+  "rolls back the project update and receipt when the %s changes at commit",
+  (replacement) =>
+    Effect.gen(function* () {
+      // Windows prevents the rename for the lifetime of the directory pin.
+      if (yield* HostProcess.isWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "project-clone-swap-" }),
+      );
+      const checkout = path.join(parent, "checkout");
+      const app = path.join(checkout, "app");
+      const moved = path.join(parent, "moved");
+      const target = replacement === "checkout" ? checkout : app;
+      yield* fs.makeDirectory(app, { recursive: true });
+      const pin = yield* pinCheckout(checkout);
+      const projectId = ProjectId.make("project:swap");
+      const eventSink = yield* EventSink.EventSinkV2;
+      let swapped = false;
+      const gatedSink = EventSink.EventSinkV2.of({
+        ...eventSink,
+        commitProjectCommand: (input) =>
+          input.commandId === `project-clone-done:${projectId}` && !swapped
+            ? eventSink.commitProjectCommand({
+                ...input,
+                beforeCommit: Effect.gen(function* () {
+                  // Replace the no-op access check with a swap just before the transaction.
+                  yield* fs.rename(target, moved);
+                  yield* fs.makeDirectory(app, { recursive: true });
+                  swapped = true;
+                }),
+              })
+            : eventSink.commitProjectCommand(input),
+      });
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, gatedSink),
+      );
+      yield* service.create({
+        commandId: CommandId.make("command:swap:create"),
+        projectId,
+        title: "Clone",
+        workspaceRoot: checkout,
+      });
+      const finish = service.finishClone(
+        {
+          projectId,
+          workspaceRoot: checkout,
+          destinationIdentity: pin.identity,
+          subdirectory: "app",
+        },
+        Effect.void,
+      );
+      assert.isTrue(yield* Effect.isFailure(finish));
+      assert.isTrue(swapped);
+      assert.equal(Option.getOrThrow(yield* service.getById(projectId)).workspaceRoot, checkout);
+      yield* fs.remove(target, { recursive: true });
+      yield* fs.rename(moved, target);
+      assert.equal((yield* finish).workspaceRoot, app);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
 it.effect("serializes two projects claiming the same workspace root", () =>

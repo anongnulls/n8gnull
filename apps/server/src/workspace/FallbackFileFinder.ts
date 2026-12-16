@@ -27,6 +27,11 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
+import {
+  type DirectoryIgnore,
+  decideByIgnoreFiles,
+  readWorkspaceIgnore,
+} from "./WorkspaceIgnore.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
 import { FallbackRegex } from "./FallbackRegex.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
@@ -101,10 +106,12 @@ export class FallbackFileFinder {
     this.scanning = true;
     const files: FileItem[] = [];
     const dirs: DirItem[] = [];
-    const stack: string[] = [""];
+    const stack: Array<{ directory: string; inherited: ReadonlyArray<DirectoryIgnore> }> = [
+      { directory: "", inherited: [] },
+    ];
 
     while (stack.length > 0 && files.length < MAX_SCAN_FILES && !this.destroyed) {
-      const relDir = stack.pop()!;
+      const { directory: relDir, inherited } = stack.pop()!;
       const absDir = relDir === "" ? this.basePath : NodePath.join(this.basePath, relDir);
       let entries: NodeFS.Dirent[];
       try {
@@ -115,18 +122,27 @@ export class FallbackFileFinder {
       } catch {
         continue;
       }
+      // Read rules before processing siblings, regardless of readdir order.
+      // Pruning here keeps ignored files out of both paging and content reads.
+      const local = entries.some((entry) => entry.name === ".ignore" && entry.isFile())
+        ? await readWorkspaceIgnore(
+            NodePath.join(absDir, ".ignore"),
+            (file) => !this.excluded?.(file),
+          )
+        : undefined;
+      const ignoreFiles = local ? [{ directory: relDir, file: local }, ...inherited] : inherited;
       for (const entry of entries) {
         if (files.length >= MAX_SCAN_FILES) break;
         const name = entry.name;
         if (this.excluded?.(NodePath.join(absDir, name))) continue;
+        const rel = relDir === "" ? name : `${relDir}/${name}`;
+        if (decideByIgnoreFiles(rel, entry.isDirectory(), ignoreFiles) === "ignored") continue;
         if (entry.isDirectory()) {
           if (SKIP_DIRS.has(name)) continue;
-          const rel = relDir === "" ? name : `${relDir}/${name}`;
           const dirRel = `${rel}/`;
           dirs.push({ relativePath: dirRel, dirName: `${name}/`, maxAccessFrecency: 0 });
-          stack.push(rel);
+          stack.push({ directory: rel, inherited: ignoreFiles });
         } else if (entry.isFile()) {
-          const rel = relDir === "" ? name : `${relDir}/${name}`;
           let size = 0;
           let modified = 0;
           try {

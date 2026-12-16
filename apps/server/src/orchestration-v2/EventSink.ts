@@ -263,6 +263,8 @@ export interface EventSinkV2Shape {
     readonly event: UnsequencedProjectEvent;
     /** Runs before a new command commits, outside the transaction; a failure commits nothing. */
     readonly beforeCommit?: Effect.Effect<void, unknown>;
+    /** A read-only filesystem check just before SQLite commits a new project root. */
+    readonly verifyWorkspaceRoot?: Effect.Effect<void, unknown>;
   }) => Effect.Effect<
     { readonly receipt: CommandReceiptStore.ProjectCommandReceiptV2; readonly committed: boolean },
     EventSinkV2Error
@@ -353,9 +355,10 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
-    const commitThenPublishNow = <A, E, R>(
+    const commitThenPublishNow = <A, E, R, V = never>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      validate?: (committed: A) => Effect.Effect<void, V>,
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
@@ -371,7 +374,11 @@ const layerBase: Layer.Layer<
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
         return sql
-          .withTransaction(Effect.tap(restore(transaction), () => takeLane))
+          .withTransaction(
+            Effect.tap(restore(transaction), (result) =>
+              validate === undefined ? takeLane : takeLane.pipe(Effect.andThen(validate(result))),
+            ),
+          )
           .pipe(
             Effect.tap(publish),
             Effect.ensuring(
@@ -977,6 +984,7 @@ const layerBase: Layer.Layer<
     const commitProjectEvent = Effect.fnUntraced(function* (
       input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0],
     ) {
+      const { verifyWorkspaceRoot } = input;
       const result = yield* commitThenPublish(
         [],
         Effect.gen(function* () {
@@ -1000,6 +1008,9 @@ const layerBase: Layer.Layer<
         }),
         (result) =>
           result.event === undefined ? Effect.void : eventStore.publishCommitted([result.event]),
+        verifyWorkspaceRoot === undefined
+          ? undefined
+          : (result) => (result.event === undefined ? Effect.void : verifyWorkspaceRoot),
       );
       return { receipt: result.receipt, committed: result.event !== undefined };
     });
@@ -1135,19 +1146,23 @@ const layerBase: Layer.Layer<
     };
 
     // Waits only for queued provider snapshots of `threadIds`, the threads this write touches.
-    const commitThenPublish = <A, E, R>(
+    const commitThenPublish = <A, E, R, V = never>(
       threadIds: ReadonlyArray<ThreadId>,
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      validate?: (committed: A) => Effect.Effect<void, V>,
     ) =>
       Effect.flatMap(CurrentProviderBatch, (batch) =>
         batch === undefined
           ? Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
               Option.isSome(existing)
-                ? commitThenPublishNow(transaction, publish)
-                : coordinator.barrier(commitThenPublishNow(transaction, publish), threadIds),
+                ? commitThenPublishNow(transaction, publish, validate)
+                : coordinator.barrier(
+                    commitThenPublishNow(transaction, publish, validate),
+                    threadIds,
+                  ),
             )
-          : transaction.pipe(
+          : (validate === undefined ? transaction : Effect.tap(transaction, validate)).pipe(
               Effect.tap((committed) =>
                 Effect.sync(() => {
                   batch.publish.push(publish(committed));

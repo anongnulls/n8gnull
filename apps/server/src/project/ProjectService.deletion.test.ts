@@ -37,6 +37,9 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
+import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
+import { mutateProjectWithClone } from "./ProjectMutation.ts";
+import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
 const layerEventPersistence = EventSink.layer.pipe(
@@ -132,6 +135,80 @@ function nativeThreadCreated(projectId: ProjectId, threadId: ThreadId) {
     payload,
   };
 }
+
+it.effect("settles the original clone before a failed deletion read and ignores its replay", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project:delete-readback");
+    yield* seedProject(projectId);
+    yield* Effect.gen(function* () {
+      const store = yield* ProjectStore.ProjectStoreV2;
+      let failRead = true;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ProjectStore.ProjectStoreV2, {
+          ...store,
+          get: (id, options) =>
+            store.get(id, options).pipe(
+              Effect.map((row) => {
+                if (failRead && Option.isSome(row) && row.value.deletedAt !== null) {
+                  failRead = false;
+                  return Option.none();
+                }
+                return row;
+              }),
+            ),
+        }),
+      );
+      const events: string[] = [];
+      const repositories = Layer.mock(Repositories.SourceControlRepositoryService)({
+        prepareClone: (input) =>
+          Effect.gen(function* () {
+            yield* Effect.addFinalizer(() =>
+              Effect.sync(() => {
+                events.push("release");
+              }),
+            );
+            return {
+              destinationPath: input.destinationPath,
+              destinationIdentity: "pin",
+              remoteUrl: input.remoteUrl ?? "",
+              cloneUrl: input.remoteUrl ?? "",
+              repository: null,
+            };
+          }),
+        cloneRepository: () => Effect.never,
+        verifyCloneDestination: () => Effect.void,
+        discardClone: () =>
+          Effect.sync(() => {
+            events.push("discard");
+          }),
+      });
+      const tracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
+      const start = tracker.start(
+        {
+          projectId,
+          title: "repo",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          destinationPath: `/work/${projectId}`,
+          remoteUrl: "https://example.com/demo.git",
+        },
+        { createProject: () => Effect.void, onCloned: () => Effect.void },
+      );
+      yield* start;
+      const deletion = mutateProjectWithClone(service, tracker, {
+        type: "project.delete",
+        commandId: CommandId.make("delete-readback"),
+        projectId,
+      });
+      assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+      assert.isNull(yield* tracker.get(projectId));
+      assert.deepEqual(events, ["discard", "release"]);
+      yield* start;
+      assert.equal((yield* deletion).id, projectId);
+      assert.equal((yield* tracker.get(projectId))?.phase, "running");
+      assert.deepEqual(events, ["discard", "release"]);
+    }).pipe(Effect.provide(layerServices));
+  }).pipe(Effect.provide(layerDatabase)),
+);
 
 it.effect("retries a partial project deletion without repeating child events or cleanup", () =>
   Effect.gen(function* () {
