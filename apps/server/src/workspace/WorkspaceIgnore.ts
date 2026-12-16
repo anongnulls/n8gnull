@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Synchronous SHA-256 over bounded, verified file bytes.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 import {
   type IgnoreBudget,
   type IgnoreDecision,
@@ -14,20 +15,27 @@ export interface DirectoryIgnore {
 }
 
 const MAX_IGNORE_BYTES = 64 * 1024;
-// An oversized rule set cannot safely be applied in part. Suppress the
+// Unreadable and oversized rule sets cannot safely be applied in part. Suppress the
 // affected subtree and let callers report a truncated search.
 const unavailable: IgnoreFile = { unavailable: true, decide: () => "ignored" };
 
-async function readRules(
-  file: string,
-  allowed: (file: string) => boolean,
-): Promise<Buffer | "oversized" | undefined> {
+type RuleBytes = Buffer | "oversized" | "unreadable" | undefined;
+
+async function readRules(file: string, allowed: (file: string) => boolean): Promise<RuleBytes> {
   if (!allowed(file)) return undefined;
+  // Only an absent directory entry means there are no rules. An ENOENT
+  // during verified open can also mean the path changed after lookup.
+  try {
+    const entry = await NodeFSP.lstat(file);
+    if (!entry.isFile()) return "unreadable";
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "unreadable";
+  }
   const handle = await openVerifiedFile(file).catch(() => undefined);
-  if (!handle) return undefined;
+  if (!handle) return "unreadable";
   try {
     const stat = await handle.stat();
-    if (!stat.isFile()) return undefined;
+    if (!stat.isFile()) return "unreadable";
     if (stat.size > MAX_IGNORE_BYTES) return "oversized";
     const buffer = Buffer.allocUnsafe(MAX_IGNORE_BYTES + 1);
     let offset = 0;
@@ -37,9 +45,10 @@ async function readRules(
       offset += bytesRead;
     }
     if (offset > MAX_IGNORE_BYTES) return "oversized";
+    if (offset < stat.size) return "unreadable";
     return buffer.subarray(0, offset);
   } catch {
-    return undefined;
+    return "unreadable";
   } finally {
     await handle.close().catch(() => undefined);
   }
@@ -47,7 +56,7 @@ async function readRules(
 
 // Keep only a fixed-size digest per rule file for refresh validation.
 // Absence is an observation too: a new nested .ignore changes visibility.
-function fingerprint(bytes: Buffer | "oversized" | undefined) {
+function fingerprint(bytes: RuleBytes) {
   return Buffer.isBuffer(bytes)
     ? NodeCrypto.createHash("sha256").update(bytes).digest("hex")
     : bytes;
@@ -56,7 +65,7 @@ function fingerprint(bytes: Buffer | "oversized" | undefined) {
 export async function readWorkspaceIgnore(file: string, allowed: (file: string) => boolean) {
   const bytes = await readRules(file, allowed);
   if (bytes === undefined) return undefined;
-  const rules = bytes === "oversized" ? unavailable : parseIgnoreFile(bytes.toString("utf8"));
+  const rules = Buffer.isBuffer(bytes) ? parseIgnoreFile(bytes.toString("utf8")) : unavailable;
   return { ...rules, fingerprint: fingerprint(bytes) };
 }
 

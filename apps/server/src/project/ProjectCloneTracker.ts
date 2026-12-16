@@ -542,8 +542,7 @@ export const make = Effect.gen(function* () {
       }
       const { destinationPath, destinationIdentity, cloneUrl, protocol } = tracked.input;
       const resume = Effect.fnUntraced(function* (identity: string, scope: Scope.Closeable) {
-        // An absent checkout counts as clean, but a retry must be able to open
-        // the pinned directory before replacing the previous error.
+        // Recheck the pinned directory before replacing the previous error.
         yield* repositories.verifyCloneDestination(destinationPath, identity);
         const startedAt = yield* nowIso;
         yield* modify(projectId, (entry) => ({
@@ -631,15 +630,17 @@ export const make = Effect.gen(function* () {
         // The session grant may be derived from the very project being removed.
         // Capture only a successful check of this exact path and identity under
         // the action lock, and never broaden a refused grant after deletion.
-        const authorized =
-          !tracked.cleaned &&
-          !tracked.checkoutComplete &&
-          (yield* Effect.isSuccess(
-            repositories.verifyCloneDestination(destinationPath, destinationIdentity),
-          ));
-        const receipt = yield* deletion(
-          !tracked.cleaned && !tracked.checkoutComplete ? destinationPath : undefined,
-        );
+        const partial = !tracked.cleaned && !tracked.checkoutComplete;
+        const blocked = partial
+          ? yield* repositories.verifyCloneDestination(destinationPath, destinationIdentity).pipe(
+              Effect.match({
+                onSuccess: () => null,
+                onFailure: (error) =>
+                  SourceControlRepositoryService.cleanupFailureStatus(error, "refused"),
+              }),
+            )
+          : ("refused" as const);
+        const receipt = yield* deletion(partial ? destinationPath : undefined);
         // A replay can return the same project ID after a different clone
         // has claimed it. Only the original commit owns the interrupted work.
         if (!receipt.committed || receipt.projectId !== projectId) return receipt.readProject;
@@ -650,33 +651,30 @@ export const make = Effect.gen(function* () {
         // A completed checkout's retention timer can also expire during deletion.
         if (after && !after.cleaned && !after.checkoutComplete) {
           // discardClone reopens and checks the identity again before removal.
-          const removed =
-            authorized &&
-            (yield* Effect.isSuccess(
-              repositories
-                .discardClone(destinationPath, destinationIdentity)
-                .pipe(
-                  Effect.provideService(
-                    SourceControlRepositoryService.CloneFilesystemAccess,
-                    Effect.succeed([destinationPath]),
-                  ),
-                ),
+          const status =
+            blocked ??
+            (yield* repositories.discardClone(destinationPath, destinationIdentity).pipe(
+              Effect.provideService(
+                SourceControlRepositoryService.CloneFilesystemAccess,
+                Effect.succeed([destinationPath]),
+              ),
+              Effect.match({
+                onSuccess: () => "removed" as const,
+                onFailure: (error) =>
+                  SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+              }),
             ));
-          report = {
-            projectId,
-            destinationPath,
-            status: !authorized ? "refused" : removed ? "removed" : "failed",
-          };
+          report = { projectId, destinationPath, status };
           cleanupReports.set(commandId, report);
           if (cleanupReports.size > MAX_CLEANUP_REPORTS) {
             const oldest = cleanupReports.keys().next();
             if (!oldest.done) cleanupReports.delete(oldest.value);
           }
-          if (!removed) {
+          if (status !== "removed") {
             // A later registration can adopt this same directory and identity.
             // Replaying the deletion receipt must never retry filesystem work.
             yield* Effect.logWarning(
-              "Project deleted, but partial clone cleanup failed. Inspect the checkout manually.",
+              "Project deleted. Inspect the original partial checkout manually.",
               { projectId, status: report.status },
             );
           }

@@ -294,7 +294,17 @@ it.effect("does not send a token to whatever took over a dead server's port", ()
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect.each(["lost", "truncated"] as const)(
+const brokenBody = (status = 200) =>
+  new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(new DOMException("Connection reset during body read", "NetworkError"));
+      },
+    }),
+    { status, headers: { "content-type": "application/json" } },
+  );
+
+it.effect.each(["lost", "truncated", "broken body"] as const)(
   "uses a single status GET by ID after a %s project removal reply",
   (failure) =>
     Effect.gen(function* () {
@@ -313,6 +323,7 @@ it.effect.each(["lost", "truncated"] as const)(
         requests.push(`${init?.method ?? "GET"} ${url.pathname}${url.search}`);
         if (init?.method === "POST") {
           if (failure === "lost") throw new DOMException("Lost response", "NetworkError");
+          if (failure === "broken body") return brokenBody();
           return new Response("{", { headers: { "content-type": "application/json" } });
         }
         return Response.json(
@@ -349,6 +360,39 @@ it.effect.each(["lost", "truncated"] as const)(
         "POST /api/projects/mutate",
         `GET /api/projects/cleanup-status?projectId=${project.id}`,
       ]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect.each([200, 503])(
+  "distinguishes an unreadable %i status reply from a lost project removal",
+  (status) =>
+    Effect.gen(function* () {
+      const { baseDir, project } = yield* makeProjectLookupFixture();
+      yield* persistServerRuntimeState({
+        path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3_773,
+        }),
+      });
+      let count = 0;
+      const fetch: typeof globalThis.fetch = async () => {
+        count++;
+        return brokenBody(status);
+      };
+      const error = yield* runCli([
+        "project",
+        "cleanup-status",
+        project.id,
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.provideService(FetchHttpClient.Fetch, fetch), Effect.flip);
+      assert.equal(count, 1);
+      assert.include(
+        error.message,
+        status === 200 ? "repeat this read-only lookup" : "undeclared status 503",
+      );
+      assert.notInclude(error.message, "repeat removal");
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
@@ -401,7 +445,7 @@ it.effect.each(["original", "moved"] as const)(
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.effect.each(["refused", "failed"] as const)(
+it.effect.each(["refused", "failed", "unknown"] as const)(
   "warns after removal when clone cleanup was %s",
   (status) =>
     Effect.gen(function* () {

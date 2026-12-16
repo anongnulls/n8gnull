@@ -89,6 +89,17 @@ const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
 
+/** A missing or replaced path says nothing about files in the original checkout. */
+class CloneDestinationUnconfirmed extends SourceControlRepositoryError {
+  readonly destinationUnconfirmed = true;
+}
+
+export const cleanupFailureStatus = (
+  error: SourceControlRepositoryError,
+  fallback: "failed" | "refused",
+) =>
+  "destinationUnconfirmed" in error && error.destinationUnconfirmed === true ? "unknown" : fallback;
+
 export class SourceControlRepositoryService extends Context.Service<
   SourceControlRepositoryService,
   {
@@ -444,7 +455,7 @@ export const make = Effect.gen(function* () {
             operation === "cloneRepository" && expected === undefined,
           ),
         catch: (cause) =>
-          new SourceControlRepositoryError({
+          new CloneDestinationUnconfirmed({
             operation,
             provider: SourceControlProviderKind.make("unknown"),
             detail: "The clone destination could not be inspected.",
@@ -454,7 +465,7 @@ export const make = Effect.gen(function* () {
       (pin) => Effect.promise(() => pin.close()),
     );
     if (expected !== undefined && expected !== handle.identity) {
-      return yield* new SourceControlRepositoryError({
+      return yield* new CloneDestinationUnconfirmed({
         operation,
         provider: SourceControlProviderKind.make("unknown"),
         detail: "The clone destination has been replaced.",
@@ -713,15 +724,27 @@ export const make = Effect.gen(function* () {
     destinationIdentity: string,
   ) {
     const normalized = yield* normalizeDestinationPath(destinationPath);
-    // Only .git-bearing partial clones may be deleted; other files arrived after the empty-directory check.
-    if (!(yield* fileSystem.exists(normalized))) return;
+    const inspect = (directory: string) =>
+      fileSystem.readDirectory(directory).pipe(
+        Effect.mapError(
+          (cause) =>
+            new CloneDestinationUnconfirmed({
+              operation: "discardClone",
+              provider: SourceControlProviderKind.make("unknown"),
+              detail: "The clone destination could not be inspected.",
+              cause,
+            }),
+        ),
+      );
+    // Always open the original directory before certifying cleanup. A missing
+    // path could mean a move, even if the caller verified it just before commit.
     yield* withDestination(
       normalized,
       "discardClone",
       destinationIdentity,
       (directory, cwdIdentity) =>
         Effect.gen(function* () {
-          const entries = yield* fileSystem.readDirectory(directory);
+          const entries = yield* inspect(directory);
           if (entries.length > 0 && !entries.includes(".git")) {
             return yield* new SourceControlRepositoryError({
               operation: "discardClone",
@@ -770,6 +793,20 @@ export const make = Effect.gen(function* () {
           yield* Effect.forEach(contents, removeEntry, { discard: true });
           yield* removeEntry(".git");
         }),
+    );
+    // Reopen without creating anything. A move, replacement, or concurrently
+    // added entry must not certify cleanup or trigger another removal.
+    yield* withDestination(normalized, "discardClone", destinationIdentity, (directory) =>
+      Effect.gen(function* () {
+        const remaining = yield* inspect(directory);
+        if (remaining.length > 0) {
+          return yield* new CloneDestinationUnconfirmed({
+            operation: "discardClone",
+            provider: SourceControlProviderKind.make("unknown"),
+            detail: "The clone destination changed during cleanup.",
+          });
+        }
+      }),
     );
   });
 

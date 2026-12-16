@@ -63,6 +63,12 @@ const quoteCheckout = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
 const isEnvironmentHttpCommonError = Schema.is(EnvironmentHttpCommonError);
 const isEnvironmentRequestInvalidError = Schema.is(EnvironmentRequestInvalidError);
 const isNoReply = Schema.is(RunningServer.RunningServerNoReplyError);
+// The server can commit and send a successful status before the response body fails.
+const unreadableSuccess = (cause: unknown) =>
+  HttpClientError.isHttpClientError(cause) &&
+  (cause.reason._tag === "DecodeError" || cause.reason._tag === "EmptyBodyError") &&
+  cause.reason.response.status >= 200 &&
+  cause.reason.response.status < 300;
 const isProjectServiceNotEmptyError = Schema.is(ProjectService.ProjectNotEmptyError);
 
 export class ProjectCommandIdGenerationError extends Schema.TaggedError<ProjectCommandIdGenerationError>()(
@@ -462,27 +468,46 @@ const runProjectCommand = Effect.fn("runProjectCommand")(function* (
     // A remove by path must retain the resolved ID even if the reply is lost
     // and that path is later registered to a different project.
     let pendingRemoval: ProjectId | undefined;
+    const unconfirmed = (cause: unknown) => {
+      if (operation.kind === "cleanup-status") {
+        return new ProjectResponseLostError({
+          operation: "cleanup-status",
+          projectId: operation.projectId,
+          cause,
+        });
+      }
+      return pendingRemoval === undefined
+        ? undefined
+        : new ProjectResponseLostError({ operation: "remove", projectId: pendingRemoval, cause });
+    };
     const output = yield* RunningServer.changeState({
       scopes:
         operation.kind === "cleanup-status"
           ? [AuthOrchestrationOperateScope]
           : AuthStandardClientScopes,
-      viaServer: Effect.fn("project.viaServer")(function* (client) {
-        if (operation.kind === "cleanup-status") {
-          const { cloneCleanup } = yield* client.projects.cleanupStatus({
-            headers: {},
-            query: { projectId: operation.projectId },
+      viaServer: Effect.fn("project.viaServer")(
+        function* (client) {
+          if (operation.kind === "cleanup-status") {
+            const { cloneCleanup } = yield* client.projects.cleanupStatus({
+              headers: {},
+              query: { projectId: operation.projectId },
+            });
+            return yield* describeCleanup(cloneCleanup);
+          }
+          return yield* operation.run({
+            snapshot: yield* client.projects.snapshot({ headers: {} }),
+            dispatch: (command) => {
+              if (command.type === "project.delete") pendingRemoval = command.projectId;
+              return client.projects.mutate({ headers: {}, payload: command });
+            },
           });
-          return yield* describeCleanup(cloneCleanup);
-        }
-        return yield* operation.run({
-          snapshot: yield* client.projects.snapshot({ headers: {} }),
-          dispatch: (command) => {
-            if (command.type === "project.delete") pendingRemoval = command.projectId;
-            return client.projects.mutate({ headers: {}, payload: command });
-          },
-        });
-      }, Effect.mapError(projectCommandErrorFromServerAnswer)),
+        },
+        Effect.mapError(
+          (cause) =>
+            (unreadableSuccess(cause) ? unconfirmed(cause) : undefined) ??
+            projectCommandErrorFromServerAnswer(cause),
+        ),
+      ),
       locally: Effect.promise(() => import("../orchestration-v2/runtimeLayer.ts")).pipe(
         Effect.flatMap(({ layerProjectService }) =>
           Effect.gen(function* () {
@@ -505,19 +530,9 @@ const runProjectCommand = Effect.fn("runProjectCommand")(function* (
         ),
       ),
     }).pipe(
-      Effect.mapError((cause) => {
-        if (!isNoReply(cause) && !Schema.isSchemaError(cause)) return cause;
-        if (operation.kind === "cleanup-status") {
-          return new ProjectResponseLostError({
-            operation: "cleanup-status",
-            projectId: operation.projectId,
-            cause,
-          });
-        }
-        return pendingRemoval === undefined
-          ? cause
-          : new ProjectResponseLostError({ operation: "remove", projectId: pendingRemoval, cause });
-      }),
+      Effect.mapError((cause) =>
+        isNoReply(cause) || Schema.isSchemaError(cause) ? (unconfirmed(cause) ?? cause) : cause,
+      ),
     );
     yield* Console.log(output);
   }).pipe(

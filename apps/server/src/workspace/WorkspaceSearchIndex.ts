@@ -43,11 +43,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { openVerifiedFile, withVerifiedDirectory } from "./verifiedFiles.ts";
 import { parseGlobQuery } from "./WorkspaceGlob.ts";
-import {
-  type FallbackScan,
-  FallbackFileFinder,
-  createFallbackFileFinder,
-} from "./FallbackFileFinder.ts";
+import { FallbackFileFinder, createFallbackFileFinder } from "./FallbackFileFinder.ts";
 import { IgnoreBudget, type IgnoreFile } from "./IgnorePatterns.ts";
 import { decideByIgnoreFiles, readWorkspaceIgnore } from "./WorkspaceIgnore.ts";
 
@@ -686,7 +682,7 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
   let ignoreFile: IgnoreFile | undefined;
   for (const child of children) {
     if (child.name === ".git") isRepository = true;
-    if (child.name === ".ignore" && child.isFile()) {
+    if (child.name === ".ignore") {
       ignoreFile = yield* readIndexIgnore(path.join(parent, child.name), allowed);
     }
     if (!child.isSymbolicLink()) continue;
@@ -982,11 +978,54 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     ignoredPaths = ignored;
     ignoreLoadIncomplete = incomplete;
     reincludedPaths = reincluded;
-    fallback?.setGitIgnored(
-      (relative) => status === "truncated" || isIgnoredPath(ignored, relative, hostIsWindows),
-    );
   };
-  installIgnoredPaths(yield* loadIgnoredPaths());
+  const refreshPermit = yield* Semaphore.make(1);
+
+  // Bracket every fallback scan, including the first one, with Git observations.
+  // A rule can move between Git and .ignore while either is being read.
+  const scanWithValidation = Effect.fn("WorkspaceSearchIndex.scanWithValidation")(function* () {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = fallback ? yield* loadIgnoredPaths() : undefined;
+      const result = yield* Effect.tryPromise({
+        try: async () => finder.scanFilesAsync(),
+        catch: (cause) =>
+          new WorkspaceSearchIndexRefreshFailed({
+            cwd,
+            reason: "FileFinder.scanFilesAsync rejected unexpectedly.",
+            cause,
+          }),
+      });
+      if (!result.ok)
+        return yield* new WorkspaceSearchIndexRefreshFailed({ cwd, reason: result.error });
+      if (!before) return;
+      const staged = result.value;
+      const after = yield* loadIgnoredPaths();
+      // Two failed Git commands cannot verify a repository, even on first load.
+      if (
+        staged &&
+        (!staged.hasGitMarker || after.status === "ready") &&
+        sameExclusions(before, after) &&
+        (yield* Effect.promise(staged.unchanged))
+      ) {
+        installIgnoredPaths(after);
+        staged.publish((relative) => isIgnoredPath(after.ignored, relative, hostIsWindows));
+        return;
+      }
+    }
+    return yield* new WorkspaceSearchIndexRefreshFailed({
+      cwd,
+      reason: "Ignore rules could not be verified during the scan.",
+    });
+  });
+  if (fallback) {
+    yield* scanWithValidation().pipe(
+      (effect) => refreshPermit.withPermit(effect),
+      Effect.catch((error) => Effect.sync(() => fallback.failInitialScan(error.reason))),
+      Effect.forkScoped,
+    );
+  } else {
+    installIgnoredPaths(yield* loadIgnoredPaths());
+  }
   // Bumped by the watcher; a load counts as current only for the generation it started under,
   // so a change reported while a load is in flight still triggers the next one.
   let ignoreFilesGeneration = 0;
@@ -995,7 +1034,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const reloadIgnoredPaths = Effect.fn("WorkspaceSearchIndex.reloadIgnoredPaths")(function* (
     onlyIfStale: boolean,
   ) {
-    if (onlyIfStale && ignoredPathsGeneration === ignoreFilesGeneration) return;
+    if (fallback || (onlyIfStale && ignoredPathsGeneration === ignoreFilesGeneration)) return;
     yield* ignoredPathsPermit.withPermit(
       Effect.gen(function* () {
         if (onlyIfStale && ignoredPathsGeneration === ignoreFilesGeneration) return;
@@ -1492,6 +1531,9 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     return done;
   });
   const listSymlinkEntries = Effect.fn("WorkspaceSearchIndex.listSymlinkEntries")(function* () {
+    if (fallback && !fallback.hasSnapshot) {
+      return { entries: [], linkPaths: new Set<string>(), incomplete: true };
+    }
     yield* reloadIgnoredPaths(true);
     if (
       lastSymlinkScanExpiresAt !== undefined &&
@@ -1555,7 +1597,6 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
   });
 
-  const refreshPermit = yield* Semaphore.make(1);
   let lastRefreshAt = fallback ? yield* Clock.currentTimeMillis : undefined;
   const refresh: WorkspaceSearchIndex["Service"]["refresh"] = Effect.fn(
     "WorkspaceSearchIndex.refresh",
@@ -1572,43 +1613,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         // The native scan can still be running after the caller's wait expires.
         if (yield* isScanning) return;
       }
-      // Bracket the scan with Git observations, then recheck every .ignore
-      // read during it. A rule can move between the two while we await I/O.
-      // Keep serving the previous snapshot while retrying a changing workspace.
-      for (let attempt = 0; ; attempt++) {
-        const before = fallback ? yield* loadIgnoredPaths() : undefined;
-        let staged: FallbackScan | undefined;
-        const result = yield* Effect.tryPromise({
-          try: () =>
-            fallback
-              ? fallback.scanFilesAsync((scan) => {
-                  staged = scan;
-                })
-              : finder.scanFilesAsync(),
-          catch: (cause) =>
-            new WorkspaceSearchIndexRefreshFailed({
-              cwd,
-              reason: "FileFinder.scanFilesAsync rejected unexpectedly.",
-              cause,
-            }),
-        });
-        if (!result.ok) {
-          return yield* new WorkspaceSearchIndexRefreshFailed({ cwd, reason: result.error });
-        }
-        if (!before) break;
-        const after = yield* loadIgnoredPaths();
-        if (staged && sameExclusions(before, after) && (yield* Effect.promise(staged.unchanged))) {
-          installIgnoredPaths(after);
-          staged.publish();
-          break;
-        }
-        if (attempt === 2) {
-          return yield* new WorkspaceSearchIndexRefreshFailed({
-            cwd,
-            reason: "Ignore rules could not be verified during the scan.",
-          });
-        }
-      }
+      yield* scanWithValidation();
       lastRefreshAt = fallback ? yield* Clock.currentTimeMillis : now;
       // A rescan that outlasts the wait keeps running, and the finder answers
       // from its previous index until it finishes, so the index stays usable.

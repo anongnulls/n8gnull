@@ -736,16 +736,15 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
       .mockImplementation(async function (this: FallbackFileFinder, ...args) {
         started.resolve();
         await release.promise;
-        return scan.apply(this, args);
+        const result = await scan.apply(this, args);
+        if (!result.ok) return result;
+        const publish = result.value.publish;
+        vi.spyOn(result.value, "publish").mockImplementation((ignored) => {
+          publish(ignored);
+          completed.resolve();
+        });
+        return result;
       });
-    const install = FallbackFileFinder.prototype.setGitIgnored;
-    vi.spyOn(FallbackFileFinder.prototype, "setGitIgnored").mockImplementation(function (
-      this: FallbackFileFinder,
-      ...args
-    ) {
-      install.apply(this, args);
-      completed.resolve();
-    });
     yield* TestClock.adjust("2100 millis");
     // Cancel the request that starts a passive scan while it is still running.
     // The scan belongs to the index and must survive the cancellation.
@@ -778,6 +777,18 @@ it.effect("rechecks empty files immediately and refreshes the unwatched fallback
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 
+const filteredPolicy = { needsFiltering: () => true, isInternal: () => false };
+
+// Exercise low-level grep options on the same validated finder used by the index.
+const makeTestFinder = Effect.fn("makeTestFinder")(function* (cwd: string) {
+  const scans = vi.spyOn(FallbackFileFinder.prototype, "scanFilesAsync");
+  yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+  const finder = scans.mock.contexts[0];
+  scans.mockRestore();
+  if (!(finder instanceof FallbackFileFinder)) return yield* Effect.die("Missing fallback finder");
+  return finder;
+});
+
 it.live("reports an incomplete fallback search if its deadline expires without a match", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -785,8 +796,7 @@ it.live("reports an incomplete fallback search if its deadline expires without a
     const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     yield* fs.writeFileString(path.join(cwd, "a.txt"), "no match\n".repeat(10));
     yield* fs.writeFileString(path.join(cwd, "b.txt"), "no match");
-    const finder = new FallbackFileFinder(cwd);
-    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    const finder = yield* makeTestFinder(cwd);
     yield* Effect.promise(async () => {
       await finder.waitForIndexReady();
       expect((await finder.watchAsync(() => {})).ok).toBe(false);
@@ -837,8 +847,7 @@ it.live("terminates a stalled regex worker at the search deadline", () =>
     const path = yield* Path.Path;
     const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     yield* fs.writeFileString(path.join(cwd, "example.txt"), "test");
-    const finder = new FallbackFileFinder(cwd);
-    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    const finder = yield* makeTestFinder(cwd);
     yield* Effect.promise(async () => {
       await finder.waitForIndexReady();
       const send = vi
@@ -865,8 +874,7 @@ it.live("bounds grep reads when a verified file grows after stat", () =>
     const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
     const file = path.join(cwd, "example.txt");
     yield* fs.writeFileString(file, "needle");
-    const finder = new FallbackFileFinder(cwd);
-    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    const finder = yield* makeTestFinder(cwd);
     const grep = () => Effect.promise(() => finder.grepAsync("needle", { maxFileSize: 6 }));
     expect(yield* grep()).toMatchObject({
       ok: true,
@@ -1076,8 +1084,6 @@ it.live.each([true, false])(
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
 
-const filteredPolicy = { needsFiltering: () => true, isInternal: () => false };
-
 it.live("retries regex alternatives at Unicode whole-word edges in filtered searches", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -1130,8 +1136,7 @@ it.live("preserves fallback rules if the verified ignore handle fails to close",
       throw new Error("close failed");
     });
     vi.spyOn(verifiedFiles, "openVerifiedFile").mockResolvedValueOnce(handle);
-    const finder = new FallbackFileFinder(cwd);
-    yield* Effect.addFinalizer(() => Effect.sync(() => finder.destroy()));
+    const finder = yield* makeTestFinder(cwd);
     expect(yield* Effect.promise(() => finder.waitForIndexReady())).toEqual({
       ok: true,
       value: true,
@@ -1353,4 +1358,180 @@ it.live.each(["git", "local", "unstable", "truncated"])(
       expect(result._tag).toBe(rejected ? "Failure" : "Success");
       expect((yield* index.search("fresh", 1)).entries.length).toBe(rejected ? 0 : 1);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each(["paths", "content"] as const)(
+  "validates the initial filtered %s scan across a transfer to Git",
+  (variant) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      const ignore = path.join(cwd, ".ignore");
+      yield* fs.writeFileString(ignore, "notes.txt");
+      yield* fs.writeFileString(path.join(cwd, "notes.txt"), "needle");
+      yield* fs.writeFileString(path.join(cwd, "public.txt"), "public");
+      const transferred = Promise.withResolvers<void>();
+      const open = verifiedFiles.openVerifiedFile;
+      const accesses = vi
+        .spyOn(verifiedFiles, "openVerifiedFile")
+        .mockImplementation(async (file) => {
+          if (file === ignore) await transferred.promise;
+          return open(file);
+        });
+      let reads = 0;
+      const index = yield* WorkspaceSearchIndex.make(cwd, variant, filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              vcs.run(input).pipe(
+                Effect.tap(() =>
+                  Effect.gen(function* () {
+                    if (!input.args.includes("ls-files") || ++reads !== 1) return;
+                    yield* fs.writeFileString(path.join(cwd, ".gitignore"), "notes.txt");
+                    yield* fs.writeFileString(ignore, "");
+                    transferred.resolve();
+                  }).pipe(Effect.orDie),
+                ),
+              ),
+          }),
+        ),
+      );
+      const result = yield* index.searchContents({
+        query: "needle",
+        limit: 1,
+        wholeWord: false,
+        caseSensitive: true,
+        useRegex: false,
+      });
+      expect(result).toEqual({ matches: [], truncated: false });
+      expect((yield* index.search("*.txt", 2)).entries).toEqual([
+        { path: "public.txt", kind: "file" },
+      ]);
+      expect((yield* index.list()).entries.map((item) => item.path)).not.toContain("notes.txt");
+      expect(accesses).not.toHaveBeenCalledWith(path.join(cwd, "notes.txt"));
+      expect(reads).toBeGreaterThan(2);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each(["open", "stat", "read"] as const)(
+  "suppresses an unreadable nested ignore subtree on %s failure and recovers when rules are removed",
+  (operation) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const ignore = path.join(cwd, "src/.ignore");
+      const secret = path.join(cwd, "src/hidden.txt");
+      yield* fs.makeDirectory(path.join(cwd, "src"));
+      yield* fs.writeFileString(ignore, "hidden.txt");
+      yield* fs.writeFileString(secret, "needle");
+      yield* fs.writeFileString(path.join(cwd, "public.txt"), "public");
+      const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+      const open = verifiedFiles.openVerifiedFile;
+      const failure = Object.assign(new Error("unavailable"), {
+        code: operation === "open" ? "EACCES" : "EIO",
+      });
+      const accesses = vi
+        .spyOn(verifiedFiles, "openVerifiedFile")
+        .mockImplementation(async (file) => {
+          if (file !== ignore) return open(file);
+          if (operation === "open") throw failure;
+          const handle = await open(file);
+          if (operation === "stat") vi.spyOn(handle, "stat").mockRejectedValue(failure);
+          else vi.spyOn(handle, "read").mockRejectedValue(failure);
+          return handle;
+        });
+      yield* index.refresh();
+      expect(yield* index.search("*.txt", 2)).toEqual({
+        entries: [{ path: "public.txt", kind: "file" }],
+        truncated: true,
+      });
+      const search = () =>
+        index.searchContents({
+          query: "needle",
+          limit: 1,
+          wholeWord: false,
+          caseSensitive: true,
+          useRegex: false,
+        });
+      expect(yield* search()).toEqual({ matches: [], truncated: true });
+      expect(accesses).not.toHaveBeenCalledWith(secret);
+      accesses.mockRestore();
+      yield* fs.remove(ignore);
+      yield* index.refresh();
+      expect((yield* search()).matches.map((item) => item.path)).toEqual(["src/hidden.txt"]);
+      expect((yield* index.search("*.txt", 2)).truncated).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live.each(["failed", "truncated"] as const)(
+  "withholds a cold Git index after %s rule checks and recovers on refresh",
+  (failure) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const vcs = yield* VcsProcess.VcsProcess;
+      yield* vcs.run({ operation: "test.gitInit", command: "git", args: ["init"], cwd });
+      yield* fs.writeFileString(path.join(cwd, ".gitignore"), "secret.txt");
+      yield* fs.writeFileString(path.join(cwd, "secret.txt"), "needle");
+      yield* fs.writeFileString(path.join(cwd, "public.txt"), "needle");
+      const accesses = vi.spyOn(verifiedFiles, "openVerifiedFile");
+      let failing = true;
+      const index = yield* WorkspaceSearchIndex.make(cwd, "content", filteredPolicy).pipe(
+        Effect.provideService(
+          VcsProcess.VcsProcess,
+          VcsProcess.VcsProcess.of({
+            run: (input) =>
+              vcs.run(input).pipe(
+                Effect.map((out) => {
+                  if (!failing || !input.args.includes("ls-files")) return out;
+                  return failure === "truncated"
+                    ? { ...out, stdoutTruncated: true }
+                    : { ...out, exitCode: ChildProcessSpawner.ExitCode(1) };
+                }),
+              ),
+          }),
+        ),
+      );
+      const search = () =>
+        index.searchContents({
+          query: "needle",
+          limit: 5,
+          wholeWord: false,
+          caseSensitive: true,
+          useRegex: false,
+        });
+      expect((yield* Effect.exit(search()))._tag).toBe("Failure");
+      expect((yield* Effect.exit(index.list()))._tag).toBe("Failure");
+      failing = false;
+      yield* index.refresh();
+      expect((yield* search()).matches.map((item) => item.path)).toEqual(["public.txt"]);
+      expect(accesses).not.toHaveBeenCalledWith(path.join(cwd, "secret.txt"));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+);
+
+it.live("keeps the previous validated snapshot when the root cannot be listed", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.writeFileString(path.join(cwd, "visible.txt"), "needle");
+    const index = yield* WorkspaceSearchIndex.make(cwd, "paths", filteredPolicy);
+    const directory = vi
+      .spyOn(verifiedFiles, "withVerifiedDirectory")
+      .mockRejectedValueOnce(new Error("root unavailable"));
+    expect((yield* Effect.exit(index.refresh()))._tag).toBe("Failure");
+    directory.mockRestore();
+    expect((yield* index.search("visible", 1)).entries).toEqual([
+      { path: "visible.txt", kind: "file" },
+    ]);
+    yield* fs.writeFileString(path.join(cwd, ".ignore"), "visible.txt");
+    yield* index.refresh();
+    expect((yield* index.search("visible", 1)).entries).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );

@@ -3,6 +3,8 @@ import * as NodeFSP from "node:fs/promises";
 import {
   AuthFilesystemWriteScope,
   AuthSourceControlWriteScope,
+  CommandId,
+  ProjectId,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -26,6 +28,7 @@ import {
 import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import type * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
+import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as SourceControlRepositoryService from "./SourceControlRepositoryService.ts";
 
@@ -764,6 +767,116 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
 );
 
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "reports an unknown outcome when the pinned checkout moves before or during deletion",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "clone-move-" }),
+      );
+      const tracker = yield* ProjectCloneTracker.make.pipe(
+        Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+          ...service,
+          cloneRepository: () => Effect.never,
+        }),
+      );
+      for (const phase of ["after", "before", "replaced", "cancel"]) {
+        const projectId = ProjectId.make(phase);
+        const commandId = CommandId.make("delete-" + phase);
+        const destinationPath = path.join(parent, phase);
+        const moved = destinationPath + "-elsewhere";
+        yield* tracker.start(
+          {
+            projectId,
+            title: "repo",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            destinationPath,
+            remoteUrl: CLONE_URLS.url,
+          },
+          { createProject: () => Effect.void, onCloned: () => Effect.void },
+        );
+        yield* Effect.yieldNow;
+        yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+        yield* fs.writeFileString(path.join(destinationPath, "partial"), "original");
+        const move = fs.rename(destinationPath, moved);
+        if (phase === "before" || phase === "cancel") yield* move;
+        if (phase === "cancel") {
+          assert.isTrue(yield* tracker.cancel(projectId));
+          assert.include((yield* tracker.get(projectId))?.error ?? "", "cleanup");
+          assert.isTrue(yield* Effect.isFailure(tracker.retry(projectId)));
+        }
+        const outcomes: Array<string | null> = [];
+        const removed = yield* tracker.discardAfter(
+          projectId,
+          () =>
+            Effect.gen(function* () {
+              if (phase === "after" || phase === "replaced") yield* move;
+              if (phase === "replaced") {
+                yield* fs.makeDirectory(path.join(destinationPath, ".git"), { recursive: true });
+                yield* fs.writeFileString(path.join(destinationPath, "keep"), "successor");
+              }
+              return {
+                projectId,
+                committed: true,
+                readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+                settleCleanup: (outcome: string | null) =>
+                  Effect.sync(() => {
+                    outcomes.push(outcome);
+                  }),
+              };
+            }),
+          commandId,
+        );
+        assert.deepEqual(outcomes, ["unknown"]);
+        assert.deepEqual(removed.cloneCleanup, { status: "unknown", destinationPath });
+        assert.equal(yield* fs.readFileString(path.join(moved, "partial")), "original");
+        if (phase === "replaced")
+          assert.equal(yield* fs.readFileString(path.join(destinationPath, "keep")), "successor");
+        else assert.isFalse(yield* fs.exists(destinationPath));
+      }
+    }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
+
+it.effect("does not claim removal or run another discard if files arrive during cleanup", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const destinationPath = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "clone-arrival-" }),
+    );
+    const added = path.join(destinationPath, "arrived");
+    let insert = false;
+    const fileSystem = FileSystem.makeNoop({
+      realPath: fs.realPath,
+      makeDirectory: () => Effect.void,
+      remove: fs.remove,
+      readDirectory: (directory) =>
+        Effect.gen(function* () {
+          const entries = yield* fs.readDirectory(directory);
+          if (insert) {
+            insert = false;
+            yield* fs.writeFileString(added, "mine");
+          }
+          return entries;
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const { destinationIdentity } = yield* service.prepareClone({
+        destinationPath,
+        remoteUrl: CLONE_URLS.url,
+      });
+      insert = true;
+      const error = yield* Effect.flip(service.discardClone(destinationPath, destinationIdentity));
+      assert.equal(SourceControlRepositoryService.cleanupFailureStatus(error, "failed"), "unknown");
+      assert.equal(yield* fs.readFileString(added), "mine");
+    }).pipe(Effect.provide(layer({ fileSystem })));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("discards only a directory git wrote to", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -802,7 +915,7 @@ it.effect("discards only a directory git wrote to", () =>
       yield* fs.writeFileString(replaced, "not a directory");
       const replacedError = yield* Effect.flip(service.discardClone(replaced, partialIdentity));
       assert.include(replacedError.detail, "could not be inspected");
-      yield* service.discardClone(path.join(parent, "missing"), partialIdentity);
+      yield* Effect.flip(service.discardClone(path.join(parent, "missing"), partialIdentity));
 
       yield* Effect.flip(
         service.verifyCloneDestination(path.join(parent, "missing"), partialIdentity),

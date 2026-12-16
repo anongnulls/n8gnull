@@ -86,9 +86,10 @@ function* lineRanges(
   }
 }
 
-export interface FallbackScan {
+interface FallbackScan {
+  readonly hasGitMarker: boolean;
   readonly unchanged: (signal: AbortSignal) => Promise<boolean>;
-  readonly publish: () => void;
+  readonly publish: (ignored: (relativePath: string) => boolean) => void;
 }
 
 export class FallbackFileFinder {
@@ -100,7 +101,7 @@ export class FallbackFileFinder {
   private gitIgnored?: (relativePath: string) => boolean;
 
   private scanned = false;
-  private scanPromise: Promise<void> | null = null;
+  private readonly ready = Promise.withResolvers<Result<boolean>>();
   private destroyed = false;
 
   private readonly excluded: ((canonicalPath: string) => boolean) | undefined;
@@ -108,24 +109,28 @@ export class FallbackFileFinder {
   constructor(basePath: string, excluded?: (canonicalPath: string) => boolean) {
     this.excluded = excluded;
     this.basePath = basePath;
-    this.scanPromise = this.runScan();
   }
 
   get scanIncomplete() {
-    return this.partial;
+    return !this.scanned || this.partial;
   }
 
-  setGitIgnored(ignored: (relativePath: string) => boolean) {
-    this.gitIgnored = ignored;
+  get hasSnapshot() {
+    return this.scanned;
   }
 
-  private async runScan(stage?: (scan: FallbackScan) => void): Promise<void> {
-    if (this.destroyed) return;
-    this.scanning = true;
+  failInitialScan(reason: string) {
+    this.ready.resolve({ ok: false, error: reason });
+  }
+
+  // Every scan is staged. Only the index can validate Git exclusions
+  // and install them alongside the matching paths.
+  private async runScan(): Promise<FallbackScan> {
     const budget = new IgnoreBudget();
     const observations = new Map<string, string | undefined>();
     const allowed = (file: string) => !this.excluded?.(file);
     let incomplete = false;
+    let hasGitMarker = false;
     const files: FileItem[] = [];
     const dirs: DirItem[] = [];
     const stack: Array<{ directory: string; inherited: ReadonlyArray<DirectoryIgnore> }> = [
@@ -141,16 +146,21 @@ export class FallbackFileFinder {
         entries = await withVerifiedDirectory(absDir, (directory) =>
           NodeFSP.readdir(directory, { withFileTypes: true }),
         );
-      } catch {
+      } catch (cause) {
+        // A failed root listing cannot establish whether Git or .ignore
+        // controls the snapshot. Never replace a known-good scan with it.
+        if (relDir === "") throw cause;
+        incomplete = true;
         continue;
       }
+      if (relDir === "") hasGitMarker = entries.some((entry) => entry.name === ".git");
       // Read rules before processing siblings, regardless of readdir order.
       // Pruning here keeps ignored files out of both paging and content reads.
       const ignorePath = NodePath.join(absDir, ".ignore");
-      const local = entries.some((entry) => entry.name === ".ignore" && entry.isFile())
+      const local = entries.some((entry) => entry.name === ".ignore")
         ? await readWorkspaceIgnore(ignorePath, allowed)
         : undefined;
-      if (stage && allowed(ignorePath)) observations.set(ignorePath, local?.fingerprint);
+      if (allowed(ignorePath)) observations.set(ignorePath, local?.fingerprint);
       if (local?.unavailable) {
         incomplete = true;
         continue;
@@ -197,45 +207,40 @@ export class FallbackFileFinder {
       }
     }
 
-    const publish = () => {
-      if (this.destroyed) return;
-      this.partial = incomplete || budget.incomplete || stack.length > 0;
-      this.files = files;
-      this.dirs = dirs;
-      this.scanned = true;
+    return {
+      hasGitMarker,
+      publish: (ignored) => {
+        if (this.destroyed) return;
+        this.gitIgnored = ignored;
+        this.partial = incomplete || budget.incomplete || stack.length > 0;
+        this.files = files;
+        this.dirs = dirs;
+        this.scanned = true;
+        this.ready.resolve(okResult(true));
+      },
+      unchanged: async (signal) => {
+        for (const [file, previous] of observations) {
+          if (
+            signal.aborted ||
+            this.destroyed ||
+            !(await workspaceIgnoreUnchanged(file, previous, allowed))
+          )
+            return false;
+        }
+        return true;
+      },
     };
-    if (stage) {
-      stage({
-        publish,
-        unchanged: async (signal) => {
-          for (const [file, previous] of observations) {
-            if (
-              signal.aborted ||
-              this.destroyed ||
-              !(await workspaceIgnoreUnchanged(file, previous, allowed))
-            )
-              return false;
-          }
-          return true;
-        },
-      });
-    } else {
-      publish();
-    }
-    this.scanning = false;
   }
 
   async waitForIndexReady(timeoutMs = 15_000): Promise<Result<boolean>> {
     if (this.scanned) return okResult(true);
-    const pending = this.scanPromise ?? this.runScan();
-    this.scanPromise = pending;
-    const done = await Promise.race([
-      pending.then(() => true),
-      new Promise<boolean>((resolve) => {
-        setTimeout(() => resolve(false), timeoutMs).unref();
-      }),
-    ]);
-    return okResult(done);
+    return new Promise<Result<boolean>>((resolve) => {
+      const timeout = setTimeout(() => resolve(okResult(false)), timeoutMs).unref();
+      void this.ready.promise.then((result) => {
+        clearTimeout(timeout);
+        resolve(result);
+      });
+    });
   }
 
   async getScanProgressAsync(): Promise<Result<ScanProgress>> {
@@ -247,11 +252,13 @@ export class FallbackFileFinder {
     });
   }
 
-  async scanFilesAsync(stage?: (scan: FallbackScan) => void): Promise<Result<void>> {
-    if (!this.scanned && this.scanPromise) await this.scanPromise;
-    this.scanPromise = this.runScan(stage);
-    await this.scanPromise;
-    return okResult(undefined);
+  async scanFilesAsync(): Promise<Result<FallbackScan>> {
+    this.scanning = true;
+    try {
+      return okResult(await this.runScan());
+    } finally {
+      this.scanning = false;
+    }
   }
 
   async watchAsync(
@@ -265,7 +272,8 @@ export class FallbackFileFinder {
     query: string,
     options?: SearchOptions & { readonly imageOnly?: boolean },
   ): Promise<Result<SearchResult>> {
-    await this.waitForIndexReady();
+    const ready = await this.waitForIndexReady();
+    if (!ready.ok) return ready;
     const pageSize = options?.pageSize ?? 100;
     const { fuzzy: q, matches } = parseGlobQuery(query);
     const scored: Array<{ item: FileItem; score: number }> = [];
@@ -299,7 +307,8 @@ export class FallbackFileFinder {
     query: string,
     options?: DirSearchOptions,
   ): Promise<Result<DirSearchResult>> {
-    await this.waitForIndexReady();
+    const ready = await this.waitForIndexReady();
+    if (!ready.ok) return ready;
     const pageSize = options?.pageSize ?? 100;
     const { fuzzy: q, matches } = parseGlobQuery(query);
     const scored: Array<{ item: DirItem; score: number }> = [];
@@ -333,7 +342,8 @@ export class FallbackFileFinder {
     query: string,
     options?: SearchOptions,
   ): Promise<Result<MixedSearchResult>> {
-    await this.waitForIndexReady();
+    const ready = await this.waitForIndexReady();
+    if (!ready.ok) return ready;
     const pageSize = options?.pageSize ?? 100;
     const { fuzzy: q, matches } = parseGlobQuery(query);
     const scored: Array<{ entry: MixedItem; score: number; path: string }> = [];
@@ -385,7 +395,8 @@ export class FallbackFileFinder {
     const budget = options?.timeBudgetMs ?? 0;
     const deadline = budget > 0 ? performance.now() + budget : Infinity;
     const expired = () => performance.now() >= deadline;
-    await this.waitForIndexReady();
+    const ready = await this.waitForIndexReady();
+    if (!ready.ok) return ready;
     const pageSize = options?.pageSize ?? 50;
     const maxFileSize = options?.maxFileSize ?? MAX_GREP_FILE_BYTES;
     let readBuffer: Buffer | undefined;
@@ -402,7 +413,7 @@ export class FallbackFileFinder {
       const items: GrepMatch[] = [];
       let totalFilesSearched = 0;
       const unavailable = options?.mode === "regex" && !worker;
-      let incomplete = unavailable || this.partial;
+      let incomplete = unavailable || this.scanIncomplete;
       // Keep this search on one snapshot even if a refresh finishes during an await.
       const ignored = this.gitIgnored;
       const files = this.files;
@@ -544,6 +555,7 @@ export class FallbackFileFinder {
 
   destroy(): void {
     this.destroyed = true;
+    this.failInitialScan("Index destroyed.");
     this.files = [];
     this.dirs = [];
   }
