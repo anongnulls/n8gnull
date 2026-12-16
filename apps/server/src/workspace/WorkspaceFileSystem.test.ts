@@ -6,7 +6,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it, describe, expect } from "@effect/vitest";
 import { ProjectWriteFileResult, T3_PROJECT_FILE_NAME } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -100,7 +102,7 @@ const writeTextFile = Effect.fn("writeTextFile")(function* (
   yield* fileSystem.writeFileString(absolutePath, contents).pipe(Effect.orDie);
 });
 
-it("rejects Windows workspace startup without the native save guard", async () => {
+it("keeps unrelated workspace operations available without the Windows save guard", async () => {
   const native = process.getBuiltinModule;
   const getBuiltin = vi
     .spyOn(process, "getBuiltinModule")
@@ -113,7 +115,7 @@ it("rejects Windows workspace startup without the native save guard", async () =
         Effect.scoped,
         Effect.runPromise,
       ),
-    ).rejects.toThrow("node:ffi and kernel32.dll");
+    ).resolves.toBeDefined();
   } finally {
     getBuiltin.mockRestore();
   }
@@ -299,6 +301,151 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }),
     );
   }
+
+  for (const change of [
+    "file close",
+    "directory close",
+    "write failure",
+    "chmod",
+    "external edit",
+    "restored mtime",
+    "replacement",
+    "alias",
+  ]) {
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      `distinguishes committed file contents from a confirmed path (${change})`,
+      () =>
+        Effect.gen(function* () {
+          const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+          const path = yield* Path.Path;
+          const fs = yield* FileSystem.FileSystem;
+          const cwd = yield* fs.realPath(yield* makeTempDir);
+          const target = path.join(cwd, "docs", "status.txt");
+          const alias = path.join(cwd, "link.txt");
+          const relativePath = change === "alias" ? "link.txt" : "docs/status.txt";
+          yield* writeTextFile(cwd, "docs/status.txt", "old");
+          if (change === "alias") {
+            yield* writeTextFile(cwd, "replacement.txt", "other");
+            yield* fs.symlink(target, alias);
+          }
+          yield* Effect.promise(() => NodeFSP.chmod(target, 0o600));
+          const open = vi.mocked(NodeFSP.open);
+          const original = open.getMockImplementation()!;
+          const realpath = vi.mocked(NodeFSP.realpath);
+          const resolve = realpath.getMockImplementation()!;
+          const fixedTime = 1_735_689_600;
+          let writes = 0;
+          let changed = false;
+          realpath.mockImplementation(async (name, ...args) => {
+            const result = await resolve(name, ...args);
+            if (change === "alias" && String(name) === alias && writes && !changed) {
+              await NodeFSP.unlink(alias);
+              await NodeFSP.symlink(path.join(cwd, "replacement.txt"), alias);
+              changed = true;
+            }
+            return result;
+          });
+          open.mockImplementation(async (name, ...args) => {
+            const handle = await original(name, ...args);
+            const basename = path.basename(String(name));
+            const close = handle.close.bind(handle);
+            if (basename === "status.txt") {
+              const write = handle.writeFile.bind(handle);
+              handle.writeFile = async (...data) => {
+                if (change === "write failure") throw new Error("Write failed");
+                await write(...data);
+                if (change === "restored mtime") await handle.utimes(fixedTime, fixedTime);
+                writes++;
+              };
+              handle.close = async () => {
+                await close();
+                if (change === "file close") throw new Error("File close failed");
+                if (change === "chmod") await NodeFSP.chmod(target, 0o644);
+                if (change === "external edit") await NodeFSP.writeFile(target, "other");
+                if (change === "restored mtime" && !changed) {
+                  changed = true;
+                  await NodeFSP.writeFile(target, "other");
+                  await NodeFSP.utimes(target, fixedTime, fixedTime);
+                }
+                if (change === "replacement") {
+                  await NodeFSP.unlink(target);
+                  await NodeFSP.writeFile(target, "saved");
+                }
+              };
+            } else if (basename === "docs" && change === "directory close") {
+              handle.close = async () => {
+                await close();
+                if (writes) throw new Error("Directory close failed");
+              };
+            }
+            return handle;
+          });
+          try {
+            const save = service.writeFile({ cwd, relativePath, contents: "saved" });
+            if (change === "write failure") {
+              expect(yield* save.pipe(Effect.flip)).toMatchObject({ operation: "write-file" });
+              expect(writes).toBe(0);
+              return;
+            }
+            const outcome = yield* save.pipe(Effect.exit);
+            if (outcome._tag === "Failure") throw new Error("Save was rejected");
+            const result = outcome.value;
+            expect(writes).toBe(1);
+            expect(yield* fs.readFileString(target)).toBe(
+              change === "external edit" || change === "restored mtime" ? "other" : "saved",
+            );
+            if (change === "alias") expect(yield* fs.readFileString(alias)).toBe("other");
+            if (change === "chmod") {
+              expect(result).toEqual({ relativePath });
+            } else {
+              expect(result).toEqual({ relativePath, pathChanged: true });
+            }
+          } finally {
+            realpath.mockImplementation(resolve);
+            open.mockImplementation(original);
+          }
+        }),
+    );
+  }
+
+  it.effect.runIf(HostProcess.Platform.defaultValue() === "linux")(
+    "retains the saved inode until confirmation and releases it on interruption",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const entries = yield* WorkspaceEntries.WorkspaceEntries;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fs.realPath(yield* makeTempDir);
+        const relativePath = "interrupted.txt";
+        const file = path.join(cwd, relativePath);
+        const started = yield* Deferred.make<void>();
+        const pins = Effect.promise(async () => {
+          const fds = await NodeFSP.readdir("/proc/self/fd");
+          const names = await Promise.all(
+            fds.map((fd) => NodeFSP.readlink("/proc/self/fd/" + fd).catch(() => "")),
+          );
+          return names.filter((name) => name === file).length;
+        });
+        const refresh = vi
+          .spyOn(entries, "refresh")
+          .mockImplementation(() =>
+            Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never)),
+          );
+        try {
+          const writing = yield* Effect.forkChild(
+            service.writeFile({ cwd, relativePath, contents: "saved" }),
+          );
+          yield* Deferred.await(started);
+          expect(yield* pins).toBe(1);
+          yield* Fiber.interrupt(writing);
+          expect(yield* pins).toBe(0);
+          expect(yield* fs.readFileString(file)).toBe("saved");
+        } finally {
+          refresh.mockRestore();
+        }
+      }),
+  );
 
   it.effect("rechecks a newly created file after the workspace refresh", () =>
     Effect.gen(function* () {

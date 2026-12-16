@@ -6,6 +6,7 @@ import {
   assertWindowsWriteSupport,
   openPinnedWindowsDirectory,
   withWindowsWriteParent,
+  pinSavedWindowsFile,
 } from "./windowsWrite.ts";
 
 const fs = vi.hoisted(() => ({ lstat: vi.fn(), mkdir: vi.fn(), realpath: vi.fn() }));
@@ -56,7 +57,7 @@ it("probes and releases the Windows binding at startup without touching any path
   expect(functions.CreateFileW).not.toHaveBeenCalled();
 });
 
-it("fails startup when FFI exists but loading the Windows API is blocked", () => {
+it("rejects the startup probe when FFI exists but loading the Windows API is blocked", () => {
   const native = process.getBuiltinModule;
   vi.spyOn(process, "getBuiltinModule").mockImplementation(((id: string) =>
     id === "node:ffi"
@@ -178,5 +179,32 @@ it("closes every handle if Windows cannot report a file ID", async () => {
   await expect(attempt).rejects.toThrow("identify");
   await expect(attempt).rejects.not.toSatisfy(isMissingOrDisallowedDirectory);
   expect(handles.size).toBe(0);
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("attempts every Windows directory close and reports failed cleanup after saving", async () => {
+  const { functions, close } = simulateWindows();
+  functions.CloseHandle.mockReturnValueOnce(0);
+  const save = vi.fn(async () => "saved");
+  await expect(withWindowsWriteParent("C:\\work\\new.txt", save)).rejects.toThrow("cleanup failed");
+  expect(save).toHaveBeenCalledOnce();
+  expect(functions.CloseHandle).toHaveBeenCalledTimes(2);
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("denies delete sharing on the retained Windows writer and reports release errors", () => {
+  const { functions, close } = simulateWindows();
+  const release = pinSavedWindowsFile("C:\\work\\saved.txt");
+  expect(functions.CreateFileW).toHaveBeenCalledWith(
+    expect.any(Buffer),
+    0x82,
+    3,
+    0n,
+    3,
+    0x00200000,
+    0n,
+  );
+  functions.CloseHandle.mockReturnValueOnce(0);
+  expect(release).toThrow("cleanup failed");
   expect(close).toHaveBeenCalledOnce();
 });

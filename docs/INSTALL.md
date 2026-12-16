@@ -17,7 +17,10 @@ Ensure the following tools are installed before cloning the repository.
 - `curl`, `tar` with `xz` support, and `shasum` or `sha256sum`
 - Network access during initial dependency installation and first terminal WASM build (see [Offline / pre-seeded terminal build](#offline--pre-seeded-terminal-build) to supply Zig and terminal sources locally)
 
-Workspace saves and repository clones use the experimental `node:ffi` module to create missing parent directories on macOS and to hold directory handles on Windows. The standard Node.js 26.15.0 build enables it by default. On Windows, the server checks the native bindings at startup and stops with an error if FFI is unavailable, disabled or blocked by the Node permission model. On macOS, missing FFI prevents creation of new parent directories. Windows saves and clones accept local drive paths and reject reparse points during traversal. A clone also requires a filesystem that provides a native file ID for the destination directory.
+The standard Node.js 26.15.0 build enables the experimental `node:ffi` module by default. No extra flags or `NODE_OPTIONS` are needed. The macOS desktop launcher clears `NODE_OPTIONS`. The server checks its native bindings at startup and warns if the runtime lacks FFI or a permission policy prevents access. Operations that require these checks stop if the bindings are unavailable.
+
+- On macOS, creating missing parent directories requires `mkdirat`. Selecting a folder such as `app` inside a cloned repository also requires FFI to verify the folder against the original checkout with `openat`, even when the destination and nested folder already exist.
+- On Windows, workspace saves and clones require `kernel32.dll` bindings to hold directory handles. Use local drive paths without reparse points. Clones also require a filesystem that provides a native file ID for the destination directory.
 
 ### macOS (targets macOS 14 or later)
 
@@ -178,6 +181,8 @@ When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictl
    ```
 
 ## 7. Troubleshooting
+
+If Git finished but project registration failed, keep the completed checkout. Check the original folder and its contents, then restore a compatible runtime if the server reported missing FFI. Restarting the server alone does not register that checkout. Check whether the project already opens at the intended location. If needed, use **Add project** to select the existing local folder, including the nested folder you intended to open. Avoid cloning again into the populated folder.
 
 - **`scriptc` not found on macOS:** Install `scriptc@0.5.2` (`npm install --global scriptc@0.5.2`) and confirm `command -v scriptc` succeeds before running `just install` or `just build`.
 - **`Refusing to replace ...` / `Refusing to overwrite ...` during `just install`:** `N8GNULL_BIN_DIR` and `N8GNULL_APP_INSTALL_DIR` fail closed by design. Remove the existing symlink or `.app` bundle first, pick a fresh directory, or use `bash scripts/rebuild-app.sh` (without `N8GNULL_APP_INSTALL_DIR`) to replace `/Applications/n8gnull.app`.

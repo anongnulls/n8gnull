@@ -30,7 +30,6 @@ import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { openVerifiedFile, writeVerifiedText } from "./verifiedFiles.ts";
-import { assertWindowsWriteSupport } from "./windowsWrite.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
 
 const PROJECT_READ_FILE_MAX_BYTES = 1024 * 1024;
@@ -156,7 +155,6 @@ export class WorkspaceFileSystem extends Context.Service<
 
 /** @public */
 export const make = Effect.gen(function* () {
-  if ((yield* HostProcess.Platform) === "win32") yield* Effect.sync(assertWindowsWriteSupport);
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
@@ -639,30 +637,42 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
-    const { replacesFile, pathChanged, checkDestination } = yield* Effect.tryPromise({
-      try: () => writeVerifiedText(realTargetPath, input.contents, target.requestedPath),
-      catch: (cause) =>
-        new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: realTargetPath,
-          operationPath: realTargetPath,
-          operation: "write-file",
-          cause,
+    const confirmation = yield* Effect.acquireUseRelease(
+      Effect.tryPromise({
+        try: () => writeVerifiedText(realTargetPath, input.contents, target.requestedPath),
+        catch: (cause) =>
+          new WorkspaceFileSystemOperationError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
+            operationPath: realTargetPath,
+            operation: "write-file",
+            cause,
+          }),
+      }),
+      (save) =>
+        Effect.gen(function* () {
+          let pathChanged = save.pathChanged;
+          // Only new files require a refresh. It can outlast the write itself,
+          // so keep the reference and verify the name again before returning.
+          if (!pathChanged && !save.replacesFile) {
+            yield* workspaceEntries.refresh(input.cwd);
+            pathChanged = !(yield* Effect.promise(save.checkDestination));
+          }
+          return { pathChanged, diagnostics: save.diagnostics };
         }),
-    });
-    // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and
-    // fff's watcher applies the new contents on its own. A forced rescan re-walks the whole
-    // workspace, and the save would wait for it.
-    if (pathChanged) return { relativePath: target.relativePath, pathChanged: true as const };
-    if (!replacesFile) {
-      yield* workspaceEntries.refresh(input.cwd);
-      // The index refresh can outlast the write itself. Verify the name again
-      // before confirming this new file to the caller.
-      if (!(yield* Effect.promise(checkDestination))) {
-        return { relativePath: target.relativePath, pathChanged: true as const };
-      }
-    }
+      (save) =>
+        Effect.gen(function* () {
+          save.release();
+          if (save.diagnostics.length > 0) {
+            yield* Effect.logWarning("File saved but destination confirmation failed", {
+              diagnostics: save.diagnostics,
+            });
+          }
+        }),
+    );
+    if (confirmation.pathChanged || confirmation.diagnostics.length > 0)
+      return { relativePath: target.relativePath, pathChanged: true as const };
     return { relativePath: target.relativePath };
   });
 

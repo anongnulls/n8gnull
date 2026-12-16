@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import { Command, GlobalFlag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
+import { nativeDirectoryWarning } from "../workspace/nativeDirectorySupport.ts";
 import { awaitServiceLauncherStop } from "../service/serviceLauncherClient.ts";
 import * as ServerConfig from "../config.ts";
 import { stopOnLauncherLoss } from "../launcherWatch.ts";
@@ -32,6 +33,10 @@ const runServerCommand = Effect.fnUntraced(function* (
 ) {
   // Before config resolution, which claims a port and creates directories.
   const { runServer } = yield* Effect.promise(() => import("../serverStartup.ts"));
+  // Probe in the final server, including desktop and service children. The
+  // supported Node build enables FFI by default without inherited flags.
+  const warning = nativeDirectoryWarning(yield* HostProcess.Platform);
+  if (warning) yield* Effect.logWarning(warning);
   const logLevel = yield* GlobalFlag.LogLevel;
   const selectAutomaticPort = yield* AutomaticPort.make.pipe(Effect.provide(ProcessRunner.layer));
   const config = withDesktopAttachSecret(

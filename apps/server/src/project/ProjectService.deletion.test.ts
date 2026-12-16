@@ -151,10 +151,22 @@ it.effect.each(["removed", "refused", "failed", "verified empty checkout"] as co
       yield* seedProject(projectId);
       yield* Effect.gen(function* () {
         const store = yield* ProjectStore.ProjectStoreV2;
+        const writes: unknown[] = [];
         let failRead = true;
         const service = yield* ProjectService.make.pipe(
           Effect.provideService(ProjectStore.ProjectStoreV2, {
             ...store,
+            settleCloneCleanup: (id, operation, result) =>
+              Effect.gen(function* () {
+                writes.push([id, operation, result]);
+                if (writes.length === 1) {
+                  return yield* new ProjectStore.ProjectStoreV2Error({
+                    operation: "settleCloneCleanup",
+                    cause: new Error("Transient storage failure"),
+                  });
+                }
+                yield* store.settleCloneCleanup(id, operation, result);
+              }),
             get: (id, options) =>
               store.get(id, options).pipe(
                 Effect.map((row) => {
@@ -230,6 +242,8 @@ it.effect.each(["removed", "refused", "failed", "verified empty checkout"] as co
           status,
           destinationPath: `/work/${projectId}`,
         };
+        const write = [projectId, command.commandId, status];
+        assert.deepEqual(writes, [write, write]);
         assert.deepEqual(events, expectedEvents);
         yield* start;
         const replay = yield* deletion;
@@ -264,6 +278,7 @@ it.effect.each(["removed", "refused", "failed", "verified empty checkout"] as co
           projectState: "deleted",
           cloneCleanup: null,
         });
+        assert.deepEqual(writes, [write, write]);
         assert.deepEqual(events, expectedEvents);
       }).pipe(Effect.provide(layerServices));
     }).pipe(Effect.provide(layerDatabase)),

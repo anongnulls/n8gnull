@@ -8,6 +8,7 @@ import {
   type SourceControlCloneProtocol,
   SourceControlRepositoryError,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -19,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import { DarwinDirectoryBindingError } from "../workspace/darwinDirectory.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
 import { ProjectConflictError } from "./ProjectService.ts";
 
@@ -103,6 +105,70 @@ function makeHarness(options?: {
 }
 
 describe("ProjectCloneTracker", () => {
+  it.effect.each(["darwin", "win32"] as const)(
+    "reports missing %s FFI before creating a nested project or invoking Git",
+    (platform) => {
+      const prepare = vi.fn(() => Effect.succeed("test-directory"));
+      const harness = makeHarness({ prepareIdentity: prepare });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        const native = process.getBuiltinModule;
+        const stub = vi
+          .spyOn(process, "getBuiltinModule")
+          .mockImplementation(((id: string) =>
+            id === "node:ffi" ? undefined : native(id)) as typeof process.getBuiltinModule);
+        try {
+          const error = yield* Effect.flip(
+            tracker.start({ ...startInput, subdirectory: "app" }, harness.hooks),
+          );
+          expect(error.message).toContain("node:ffi");
+          expect(prepare).not.toHaveBeenCalled();
+          expect(harness.created).toEqual([]);
+          expect(harness.cloned).toEqual([]);
+        } finally {
+          stub.mockRestore();
+        }
+      }).pipe(Effect.provide(harness.layer), Effect.provideService(HostProcess.Platform, platform));
+    },
+  );
+
+  it.effect("reports a lost native binding after Git completes and keeps the checkout", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(
+        { ...startInput, subdirectory: "app" },
+        {
+          ...harness.hooks,
+          onCloned: () =>
+            Effect.fail(
+              new SourceControlRepositoryError({
+                operation: "cloneRepository",
+                provider: SourceControlProviderKind.make("unknown"),
+                detail: "The cloned project could not be finalized.",
+                cause: new Error("Inspection failed", {
+                  cause: new DarwinDirectoryBindingError({ cause: new Error("Permission denied") }),
+                }),
+              }),
+            ),
+        },
+      );
+      yield* Effect.yieldNow;
+      const snapshot = yield* tracker.get(projectId);
+      expect(snapshot?.retryBlocked).toBe("checkout-complete");
+      expect(snapshot?.error).toContain("node:ffi");
+      expect(snapshot?.error).toContain("Add project");
+      const refusal = yield* Effect.flip(
+        ProjectCloneTracker.rejectCommandsDuringClone(tracker, {
+          type: "thread.create",
+          projectId,
+        }),
+      );
+      expect(refusal.message).toContain("Add project");
+      expect(harness.discarded).toEqual([]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect("creates the project first and reports the clone through the stream", () => {
     const release = Deferred.makeUnsafe<void>();
     const harness = makeHarness({
@@ -429,6 +495,80 @@ describe("ProjectCloneTracker", () => {
       expect(harness.discarded).toEqual(["/workspace/t3code"]);
     }).pipe(Effect.provide(harness.layer));
   });
+
+  it.effect.each(["disconnect", "timeout"] as const)(
+    "releases the action lock on %s during a stalled deletion inspection",
+    (action) => {
+      const entered = Deferred.makeUnsafe<void>();
+      const gate = Deferred.makeUnsafe<void>();
+      const finished = Deferred.makeUnsafe<void>();
+      const commits: string[] = [];
+      const settled: (string | null)[] = [];
+      const harness = makeHarness({
+        clone: () => Effect.fail(destinationError),
+        verify: () =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(gate)),
+            Effect.andThen(Deferred.succeed(finished, undefined)),
+            Effect.asVoid,
+            Effect.uninterruptible,
+          ),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Effect.yieldNow;
+        const before = yield* tracker.get(projectId);
+        const pending = yield* tracker
+          .discardAfter(
+            projectId,
+            () =>
+              Effect.sync(() => {
+                commits.push(projectId);
+                return {
+                  ...receipt(),
+                  settleCleanup: (status: string | null) =>
+                    Effect.sync(() => {
+                      settled.push(status);
+                    }),
+                };
+              }),
+            deleteId,
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        if (action === "disconnect") pending.interruptUnsafe();
+        else yield* TestClock.adjust("6 seconds");
+        const unlocked = yield* tracker
+          .start(
+            {
+              ...startInput,
+              projectId: ProjectId.make("unrelated"),
+              destinationPath: "/workspace/unrelated",
+            },
+            harness.hooks,
+          )
+          .pipe(Effect.timeoutOption("1 second"), TestClock.withLive);
+        const reply = pending.pollUnsafe();
+        yield* Deferred.succeed(gate, undefined);
+        yield* Deferred.await(finished);
+        yield* Fiber.await(pending);
+        expect(unlocked._tag).toBe("Some");
+        expect(reply).toBeDefined();
+        if (action === "disconnect") {
+          expect(commits).toEqual([]);
+          expect(settled).toEqual([]);
+          expect(yield* tracker.get(projectId)).toEqual(before);
+        } else {
+          expect(commits).toEqual([projectId]);
+          expect(settled).toEqual(["unknown"]);
+          expect((yield* Fiber.join(pending)).cloneCleanup).toEqual({ status: "unknown" });
+          expect(yield* tracker.get(projectId)).toBeNull();
+        }
+        expect(harness.discarded).toEqual([]);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
 
   it.effect("an old deletion receipt cannot cancel a newer clone reusing the project ID", () => {
     const harness = makeHarness({ clone: () => Effect.never });

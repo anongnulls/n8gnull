@@ -17,6 +17,7 @@ import {
   PROJECT_CLONE_ERROR_MAX_LENGTH,
   SourceControlRepositoryError,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -35,6 +36,11 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
+import {
+  DarwinDirectoryBindingError,
+  darwinDirectoryRequirement,
+} from "../workspace/darwinDirectory.ts";
+import { nativeDirectoryWarning } from "../workspace/nativeDirectorySupport.ts";
 import type { ProjectConflictError } from "./ProjectService.ts";
 import { cutGraphemes } from "./WorktreeSetupTracker.ts";
 
@@ -111,8 +117,25 @@ const recovery = {
   "checkout-unknown":
     "Clone completion could not be verified. Check the original checkout before starting a new clone.",
   "checkout-complete":
-    "The clone completed. Check the original checkout before starting a new clone.",
+    "The clone completed. Verify the original checkout on disk and use Add project to open the existing folder if needed. Restarting alone will not register it.",
 } satisfies Record<NonNullable<ProjectCloneSnapshot["retryBlocked"]>, string>;
+
+// A nested project needs a handle-relative lookup after Git succeeds,
+// even when the checkout directory was already present.
+const checkNativeCloneSupport = Effect.fnUntraced(function* (
+  subdirectory: string | null | undefined,
+) {
+  const platform = yield* HostProcess.Platform;
+  if (platform !== "win32" && !(platform === "darwin" && subdirectory)) return;
+  const warning = nativeDirectoryWarning(platform);
+  if (warning) {
+    return yield* new SourceControlRepositoryError({
+      operation: "cloneRepository",
+      provider: SourceControlProviderKind.make("unknown"),
+      detail: warning,
+    });
+  }
+});
 
 type CheckoutOutcome = "partial" | "complete" | "unknown" | "not-started";
 
@@ -537,6 +560,7 @@ export const make = Effect.gen(function* () {
 
   const start: ProjectCloneTracker["Service"]["start"] = Effect.fn("ProjectCloneTracker.start")(
     function* (input, hooks) {
+      yield* checkNativeCloneSupport(input.subdirectory);
       return yield* withPreparedClaim(input, (prepared, scope) =>
         claimDestination(input, hooks, prepared, scope),
       );
@@ -625,6 +649,7 @@ export const make = Effect.gen(function* () {
           detail: recovery[tracked.snapshot.retryBlocked],
         });
       }
+      yield* checkNativeCloneSupport(tracked.input.subdirectory);
       const { destinationPath, cloneUrl, protocol } = tracked.input;
       const resume = Effect.fnUntraced(function* (identity: string, scope: Scope.Closeable) {
         // Recheck the pinned directory before replacing the previous error.
@@ -690,6 +715,29 @@ export const make = Effect.gen(function* () {
           })),
         );
 
+  // Deletion can proceed without authority to discard. The read-only probe
+  // owns its temporary resources; only the waiting caller can use a result.
+  // Never wait on an outstanding close with the shared action lock held.
+  const inspectBeforeDeletion = (destination: string, identity: string) =>
+    Effect.acquireUseRelease(
+      Effect.forkDetach(repositories.verifyCloneDestination(destination, identity), {
+        uninterruptible: false,
+      }),
+      (probe) =>
+        Fiber.join(probe).pipe(
+          Effect.match({
+            onSuccess: () => null,
+            onFailure: (error) =>
+              SourceControlRepositoryService.cleanupFailureStatus(error, "refused"),
+          }),
+          Effect.timeoutOrElse({
+            duration: "5 seconds",
+            orElse: () => Effect.succeed("unknown" as const),
+          }),
+        ),
+      (probe) => Effect.sync(() => probe.interruptUnsafe()),
+    ).pipe(Effect.interruptible);
+
   const discardAfter: ProjectCloneTracker["Service"]["discardAfter"] = (
     projectId,
     deletion,
@@ -732,15 +780,7 @@ export const make = Effect.gen(function* () {
         let blocked: "unknown" | "refused" | null = "refused";
         if (tracked.cleanup === "unknown") blocked = "unknown";
         else if (partial) {
-          blocked = yield* repositories
-            .verifyCloneDestination(destinationPath, destinationIdentity)
-            .pipe(
-              Effect.match({
-                onSuccess: () => null,
-                onFailure: (error) =>
-                  SourceControlRepositoryService.cleanupFailureStatus(error, "refused"),
-              }),
-            );
+          blocked = yield* inspectBeforeDeletion(destinationPath, destinationIdentity);
         }
         const receipt = yield* deletion(partial ? destinationPath : undefined);
         // A replay can return the same project ID after a different clone
@@ -826,6 +866,7 @@ export const make = Effect.gen(function* () {
   });
 });
 
+const isDarwinDirectoryBindingError = Schema.is(DarwinDirectoryBindingError);
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 
 /**
@@ -855,7 +896,9 @@ export const rejectCommandsDuringClone = Effect.fn("ProjectCloneTracker.rejectCo
       message:
         clone.phase === "running"
           ? "The repository is still being cloned."
-          : "The repository was not cloned. Retry the clone first.",
+          : clone.retryBlocked
+            ? recovery[clone.retryBlocked]
+            : "The repository was not cloned. Retry the clone first.",
     });
   },
 );
@@ -868,7 +911,17 @@ function bootstrapProjectId(bootstrap: unknown): ProjectId | null {
 
 function describeCloneFailure(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
-  if (isSourceControlRepositoryError(error)) return error.detail;
+  if (isSourceControlRepositoryError(error)) {
+    // Finalization wraps a failed native lookup in a project operation error.
+    const origin = error.cause;
+    if (
+      isDarwinDirectoryBindingError(origin) ||
+      (origin instanceof Error && isDarwinDirectoryBindingError(origin.cause))
+    ) {
+      return darwinDirectoryRequirement;
+    }
+    return error.detail;
+  }
   return error instanceof Error && error.message.trim().length > 0
     ? error.message
     : "The repository could not be cloned.";

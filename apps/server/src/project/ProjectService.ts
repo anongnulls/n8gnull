@@ -732,7 +732,10 @@ export const make = Effect.gen(function* () {
     input: ProjectUpdateInput,
     clone?: {
       readonly checkout: string;
-      readonly verifyDestination: Effect.Effect<void, SourceControlRepositoryError>;
+      readonly verifyDestination: Effect.Effect<
+        void,
+        SourceControlRepositoryError | ProjectOperationError
+      >;
       readonly verifyWorkspaceRoot: Effect.Effect<void, ProjectServiceError>;
     },
   ) => Effect.Effect<string, ProjectServiceError>;
@@ -919,7 +922,7 @@ export const make = Effect.gen(function* () {
       const selected =
         nested !== null && nested !== checkout && isWithinRoot(path, nested, checkout)
           ? yield* retain(nested).pipe(
-              Effect.map((handle) => ({ workspaceRoot: nested, identity: handle.identity })),
+              Effect.map((handle) => ({ workspaceRoot: nested, handle })),
               Effect.catchIf(
                 (error) => isMissingOrDisallowedDirectory(error.cause),
                 () => Effect.succeed(null),
@@ -933,38 +936,60 @@ export const make = Effect.gen(function* () {
         // back to its old pathname under a replacement checkout.
         if (selected) {
           yield* verify(workspaceRoot, () =>
-            namedCheckoutMatches(original, checkout, workspaceRoot, selected.identity),
+            namedCheckoutMatches(original, checkout, workspaceRoot, selected.handle),
           );
         }
       });
-      // Finish the transaction's temporary checkout traversal and close
-      // before comparing the public names against the retained pins.
-      const verifyWorkspaceRoot = Effect.acquireUseRelease(
-        open(checkout),
-        (pin) => (pin.identity === destinationIdentity ? Effect.void : Effect.fail(changed())),
-        (pin) => Effect.promise(() => pin.close()),
-      ).pipe(Effect.andThen(verifyNames));
       // A pending filesystem promise may still be using the checkout
       // descriptor after the caller stops waiting.
       yield* Effect.uninterruptible(verifyNames);
-      return { workspaceRoot, verifyWorkspaceRoot };
+      return { workspaceRoot, verifyNames };
     });
     // The tracker masks cancellation after Git succeeds. Let it stop waiting
     // on inspection, but keep both pins alive until the last read finishes.
     // Only the waiting caller may enter the protected write transaction.
     const pins = yield* Scope.make("parallel");
+    const readers = yield* Scope.make("parallel");
     const worker = yield* Effect.acquireRelease(
-      inspect.pipe(Scope.provide(pins), Effect.forkDetach({ uninterruptible: false })),
-      (inspection, exit) =>
-        Fiber.interrupt(inspection).pipe(
-          Effect.andThen(Scope.close(pins, exit)),
+      inspect.pipe(Scope.provide(pins), Effect.forkIn(readers)),
+      (_, exit) =>
+        Scope.close(readers, exit).pipe(
+          Effect.ensuring(Scope.close(pins, exit)),
           Effect.forkDetach({ startImmediately: true, uninterruptible: true }),
           Effect.asVoid,
         ),
     );
-    const { workspaceRoot, verifyWorkspaceRoot } = yield* Fiber.join(worker).pipe(
+    const { workspaceRoot, verifyNames } = yield* Fiber.join(worker).pipe(
       Effect.tap(({ workspaceRoot }) => projectEnrichment.refreshRepositoryIdentity(workspaceRoot)),
       Effect.interruptible,
+    );
+    // Bound the wait across both protected checks. A timed-out filesystem
+    // read may still own a descriptor. The readers scope waits for it off the
+    // publication lane before releasing the retained directory handles.
+    let deadline: bigint | undefined;
+    const bounded = Effect.fnUntraced(function* <E>(check: Effect.Effect<void, E>) {
+      const now = yield* Clock.monotonicTimeNanos;
+      deadline ??= now + 5_000_000_000n;
+      const timeout = () =>
+        Effect.fail(
+          inspectionError(workspaceRoot)(new Error("Clone destination verification timed out.")),
+        );
+      if (now >= deadline) return yield* timeout();
+      const reader = yield* Effect.forkIn(check, readers, { uninterruptible: true });
+      yield* Fiber.join(reader).pipe(
+        Effect.timeoutOrElse({ duration: deadline - now, orElse: timeout }),
+      );
+      if ((yield* Clock.monotonicTimeNanos) >= deadline) return yield* timeout();
+    });
+    // Finish the temporary traversal and close before entering the write
+    // transaction. Inside it, recheck both names and their relationship.
+    const traverse = Effect.acquireUseRelease(
+      open(checkout),
+      (pin) =>
+        pin.identity === destinationIdentity
+          ? Effect.void
+          : Effect.fail(inspectionError(checkout)(changed())),
+      (pin) => Effect.promise(() => pin.close()),
     );
     // A response read can fail after commit. The clone worker needs only
     // the root it verified and committed, never a rehydrated project.
@@ -976,7 +1001,11 @@ export const make = Effect.gen(function* () {
         projectId,
         workspaceRoot,
       },
-      { checkout, verifyDestination, verifyWorkspaceRoot },
+      {
+        checkout,
+        verifyDestination: bounded(verifyDestination).pipe(Effect.andThen(bounded(traverse))),
+        verifyWorkspaceRoot: bounded(verifyNames),
+      },
     );
     // The folder was empty when the project was created, so the cached
     // enrichment says "no repository" and clients cannot group it yet.
@@ -1199,13 +1228,15 @@ export const make = Effect.gen(function* () {
       // If settlement fails, the transaction's unknown outcome still asks the
       // operator to inspect the checkout without ever granting a second discard.
       settleCleanup: (status: ProjectCloneCleanup["status"] | null) =>
-        projects
-          .settleCloneCleanup(projectId, input.commandId, status)
-          .pipe(
-            Effect.catch(() =>
-              Effect.logWarning("Could not confirm partial clone cleanup.", { projectId }),
-            ),
+        Effect.suspend(() => projects.settleCloneCleanup(projectId, input.commandId, status)).pipe(
+          // Retry only the idempotent write for this original receipt.
+          // Neither replay nor a status read can run filesystem cleanup again.
+          Effect.tapError(() => Effect.yieldNow),
+          Effect.retry({ times: 2 }),
+          Effect.catch(() =>
+            Effect.logWarning("Could not confirm partial clone cleanup.", { projectId }),
           ),
+        ),
     };
   });
 

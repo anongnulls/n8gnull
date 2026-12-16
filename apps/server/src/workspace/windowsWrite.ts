@@ -14,6 +14,8 @@ export const isUnsupportedWindowsDirectory = Schema.is(UnsupportedWindowsDirecto
 const FILE_TRAVERSE = 0x20;
 const FILE_READ_ATTRIBUTES = 0x80;
 const FILE_SHARE_READ = 1;
+const FILE_SHARE_WRITE = 2;
+const FILE_WRITE_DATA = 2;
 const OPEN_EXISTING = 3;
 const FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 const FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
@@ -79,6 +81,44 @@ export function assertWindowsWriteSupport() {
   }
 }
 
+function closeHandles(functions: KernelFunctions, handles: bigint[], lib: { close: () => void }) {
+  const failures: unknown[] = [];
+  for (const handle of handles.reverse()) {
+    try {
+      if (!functions.CloseHandle(handle)) failures.push(new Error("CloseHandle failed"));
+    } catch (cause) {
+      failures.push(cause);
+    }
+  }
+  lib.close();
+  if (failures.length) throw new AggregateError(failures, "Windows handle cleanup failed");
+}
+
+/** Hold the leaf against replacement while the write and directory handles close. */
+export function pinSavedWindowsFile(target: string) {
+  const { functions, lib } = bindKernel();
+  const handles: bigint[] = [];
+  const close = () => closeHandles(functions, handles, lib);
+  try {
+    const handle = functions.CreateFileW(
+      Buffer.from(NodePath.win32.toNamespacedPath(target) + "\0", "utf16le"),
+      FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, // The original write handle is still open. Deny delete sharing.
+      0n,
+      OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT,
+      0n,
+    );
+    if (handle === 0n || BigInt.asIntN(64, handle) === -1n || handle === 0xffffffffn)
+      throw new Error("Cannot pin the saved file");
+    handles.push(handle);
+    return close;
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
 // Keep every ancestor open without delete or write sharing. Open the reparse
 // point itself and inspect its handle before using that directory as a parent.
 function pin(directory: string, kernel: KernelFunctions, handles: bigint[]) {
@@ -134,8 +174,7 @@ async function openWindowsDirectory(
   const close = async () => {
     if (closed) return;
     closed = true;
-    for (const handle of handles.reverse()) functions.CloseHandle(handle);
-    lib.close();
+    closeHandles(functions, handles, lib);
   };
   try {
     let directory = root;

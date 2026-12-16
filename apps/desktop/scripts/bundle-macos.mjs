@@ -66,8 +66,12 @@ for (const [srcRel, dstName] of [
  */
 function bundleNode26Runtime(targetHelpersDir) {
   const realNode = NodeFS.realpathSync(process.env.N8GNULL_NODE_BIN?.trim() || process.execPath);
-  const nodeVersion = NodeChildProcess.execFileSync(realNode, ["--version"], { encoding: "utf8" }).trim();
-  if (nodeVersion !== "v26.15.0") throw new Error("Expected Node.js v26.15.0 to match NODE_LICENSE.txt");
+  const nodeVersion = NodeChildProcess.execFileSync(realNode, ["--version"], {
+    encoding: "utf8",
+    env: { PATH: "/usr/bin:/bin" },
+  }).trim();
+  if (nodeVersion !== "v26.15.0")
+    throw new Error("Expected Node.js v26.15.0 to match NODE_LICENSE.txt");
   const libraries = new Map();
   const destNode = NodePath.resolve(targetHelpersDir, "node");
   NodeFS.copyFileSync(realNode, destNode);
@@ -83,7 +87,12 @@ function bundleNode26Runtime(targetHelpersDir) {
   const resolveDylib = (depPath, origDir) => {
     if (depPath.startsWith("@loader_path/") || depPath.startsWith("@executable_path/")) {
       const name = depPath.slice(depPath.indexOf("/") + 1);
-      for (const dir of [origDir, NodePath.dirname(realNode), "/opt/homebrew/lib", "/usr/local/lib"]) {
+      for (const dir of [
+        origDir,
+        NodePath.dirname(realNode),
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+      ]) {
         const cand = NodePath.join(dir, name);
         if (NodeFS.existsSync(cand)) return NodeFS.realpathSync(cand);
       }
@@ -91,7 +100,12 @@ function bundleNode26Runtime(targetHelpersDir) {
     }
     if (depPath.startsWith("@rpath/")) {
       const name = depPath.slice("@rpath/".length);
-      for (const dir of [origDir, NodePath.dirname(realNode), "/opt/homebrew/lib", "/usr/local/lib"]) {
+      for (const dir of [
+        origDir,
+        NodePath.dirname(realNode),
+        "/opt/homebrew/lib",
+        "/usr/local/lib",
+      ]) {
         const cand = NodePath.join(dir, name);
         if (NodeFS.existsSync(cand)) return NodeFS.realpathSync(cand);
       }
@@ -154,7 +168,12 @@ function stageServer() {
     [script, "--target", target, "--tag", "dev", "--output-dir", scratch],
     { cwd: repoRoot, stdio: "inherit" },
   );
-  NodeChildProcess.execFileSync("tar", ["-xzf", NodePath.join(scratch, name + ".tar.gz"), "-C", scratch]);
+  NodeChildProcess.execFileSync("tar", [
+    "-xzf",
+    NodePath.join(scratch, name + ".tar.gz"),
+    "-C",
+    scratch,
+  ]);
   return NodePath.join(scratch, name);
 }
 
@@ -186,7 +205,12 @@ NodeFS.cpSync(NodePath.join(staged, "dist"), resServerDir, {
 NodeFS.cpSync(modules, NodePath.join(resServerDir, "node_modules"), { recursive: true });
 NodeFS.writeFileSync(
   NodePath.join(resServerDir, "package.json"),
-  JSON.stringify({ name: "n8gnull-server-bundle", type: "module", private: true, license: "MIT AND OFL-1.1 AND CC-BY-4.0" }),
+  JSON.stringify({
+    name: "n8gnull-server-bundle",
+    type: "module",
+    private: true,
+    license: "MIT AND OFL-1.1 AND CC-BY-4.0",
+  }),
   "utf8",
 );
 
@@ -229,7 +253,9 @@ if (NodeFS.existsSync(iconBundleSrc)) {
     hasLiquidGlassCar = NodeFS.existsSync(NodePath.resolve(resDir, "Assets.car"));
     hasIcns = NodeFS.existsSync(NodePath.resolve(resDir, "n8gnull.icns"));
   } catch (err) {
-    console.warn(`[desktop:bundle-macos] actool warning (falling back to sips/iconutil): ${String(err)}`);
+    console.warn(
+      `[desktop:bundle-macos] actool warning (falling back to sips/iconutil): ${String(err)}`,
+    );
   } finally {
     NodeFS.rmSync(actoolPlist, { force: true });
   }
@@ -357,6 +383,11 @@ try {
     NodePath.join(resServerDir, "node_modules"),
     NodePath.join(dist, "node_modules"),
   );
+  // Verify the actual signed runtime after its dylibs have been relocated,
+  // in the same clean environment used for cache generation.
+  const directorySupport = NodeURL.pathToFileURL(
+    NodePath.join(repoRoot, "apps/server/src/workspace/darwinDirectory.ts"),
+  );
   const generator = NodeURL.pathToFileURL(
     NodePath.join(repoRoot, "scripts/lib/server-compile-cache.ts"),
   );
@@ -365,7 +396,9 @@ try {
     [
       "--input-type=module",
       "-e",
-      "const { generatePreparedServerCache } = await import(process.argv[1]); await generatePreparedServerCache(process.cwd(), true);",
+      "const { assertDarwinDirectorySupport } = await import(process.argv[1]); assertDarwinDirectorySupport(); " +
+        "const { generatePreparedServerCache } = await import(process.argv[2]); await generatePreparedServerCache(process.cwd(), true);",
+      directorySupport.href,
       generator.href,
     ],
     {
@@ -410,4 +443,6 @@ NodeChildProcess.execFileSync(NodePath.resolve(helpersDir, "n8gnull-server"), ["
 const output = NodePath.join(distDir, "n8gnull.app");
 NodeFS.rmSync(output, { recursive: true, force: true });
 NodeFS.renameSync(appDir, output);
-console.log(`[desktop:bundle-macos] signed and verified ${output} (Assets.car=${hasLiquidGlassCar})`);
+console.log(
+  `[desktop:bundle-macos] signed and verified ${output} (Assets.car=${hasLiquidGlassCar})`,
+);

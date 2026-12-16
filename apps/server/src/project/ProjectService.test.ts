@@ -1219,6 +1219,201 @@ it.effect("lets a protected clone write settle if cancellation arrives after ins
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect.each([
+  "authorization",
+  "open",
+  "close",
+  "checkout name",
+  "relationship",
+  "descriptor",
+] as const)(
+  "expires a stalled clone %s check without blocking other projects or closing live pins",
+  (phase) =>
+    Effect.gen(function* () {
+      if (phase === "descriptor" && (yield* HostProcess.isWindows)) return;
+      const service = yield* ProjectService.make;
+      const { app, clone } = yield* registeredClone(service);
+      const checkout = clone.workspaceRoot;
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const closed = Promise.withResolvers<void>();
+      const block = async () => {
+        entered.resolve();
+        await gate.promise;
+      };
+      const open = verifiedFiles.openPinnedDirectory;
+      const matches = verifiedFiles.namedDirectoryMatches;
+      const linked = verifiedFiles.namedCheckoutMatches;
+      let opened = 0;
+      let names = 0;
+      let relationships = 0;
+      let accesses = 0;
+      const released: string[] = [];
+      const openSpy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          const pin = await open(...args);
+          const temporary = args[0] === checkout && ++opened === 2;
+          if (temporary && phase === "open") await block();
+          const close = async () => {
+            if (temporary && phase === "close") await block();
+            await pin.close();
+            if (!temporary) {
+              released.push(args[0]);
+              if (released.length === 2) closed.resolve();
+            }
+          };
+          if (phase !== "descriptor" || opened > 1 || !pin.hasName) return { ...pin, close };
+          // One rejected descriptor lookup must not release the sibling
+          // handle until its own pending name check finishes.
+          let checks = 0;
+          const matchesName = pin.hasName;
+          return {
+            ...pin,
+            close,
+            hasName: async (name: string) => {
+              if (++checks === 2) {
+                if (name === app) throw new Error("Missing child name");
+                await block();
+              }
+              return matchesName(name);
+            },
+          };
+        });
+      const nameSpy = vi
+        .spyOn(verifiedFiles, "namedDirectoryMatches")
+        .mockImplementation(async (...args) => {
+          if (phase === "checkout name" && ++names === 2) await block();
+          return matches(...args);
+        });
+      const linkedSpy = vi
+        .spyOn(verifiedFiles, "namedCheckoutMatches")
+        .mockImplementation(async (...args) => {
+          if (phase === "relationship" && ++relationships === 2) await block();
+          return linked(...args);
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          gate.resolve();
+          openSpy.mockRestore();
+          nameSpy.mockRestore();
+          linkedSpy.mockRestore();
+        }),
+      );
+      const started = yield* Deferred.make<void>();
+      const authorize = Effect.gen(function* () {
+        if (++accesses !== 2) return;
+        if (phase === "authorization") yield* Effect.promise(block);
+        // Time already spent authorizing the write must not reset inside the transaction.
+        if (phase === "relationship") {
+          yield* Deferred.succeed(started, undefined);
+          yield* Effect.sleep("3 seconds");
+        }
+      });
+      const finish = service.finishClone(clone, authorize);
+      const running = yield* finish.pipe(Effect.uninterruptible, Effect.forkChild);
+      if (phase === "relationship") {
+        yield* Deferred.await(started);
+        yield* TestClock.adjust("3 seconds");
+      }
+      yield* Effect.promise(() => entered.promise);
+      yield* TestClock.adjust(phase === "relationship" ? "2 seconds" : "5 seconds");
+      const settled = yield* Fiber.await(running).pipe(
+        Effect.timeoutOption("500 millis"),
+        TestClock.withLive,
+      );
+      const early = released.slice();
+      const unrelated = yield* service
+        .create({
+          projectId: ProjectId.make("unrelated-project"),
+          commandId: CommandId.make("unrelated-create"),
+          title: "Unrelated",
+          workspaceRoot: "/unrelated",
+        })
+        .pipe(Effect.forkChild);
+      const published = yield* Fiber.await(unrelated).pipe(
+        Effect.timeoutOption("500 millis"),
+        TestClock.withLive,
+      );
+      gate.resolve();
+      yield* Fiber.await(running);
+      yield* Fiber.join(unrelated);
+      assert.isTrue(Option.isSome(settled) && Exit.isFailure(settled.value));
+      assert.isTrue(Option.isSome(published) && Exit.isSuccess(published.value));
+      assert.deepEqual(early, []);
+      yield* Effect.promise(() => closed.promise);
+      assert.sameMembers(released, [checkout, app]);
+      assert.equal(
+        Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+        checkout,
+      );
+      // A late validation cannot claim the receipt or finish the rolled-back write.
+      assert.equal(yield* finish, app);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect("rejects a checkout moved during the final relative child lookup", () =>
+  Effect.gen(function* () {
+    if (yield* HostProcess.isWindows) return;
+    const service = yield* ProjectService.make;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { app, clone, finish } = yield* registeredClone(service);
+    const checkout = clone.workspaceRoot;
+    const moved = path.join(
+      yield* fs.makeTempDirectoryScoped({ prefix: "move-parent-" }),
+      "checkout",
+    );
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const open = verifiedFiles.openPinnedDirectory;
+    const matches = verifiedFiles.namedDirectoryMatches;
+    let names = 0;
+    let relativeChecks = 0;
+    const nameSpy = vi
+      .spyOn(verifiedFiles, "namedDirectoryMatches")
+      .mockImplementation(async (...args) => {
+        if (args[0] === checkout) names++;
+        return matches(...args);
+      });
+    const openSpy = vi
+      .spyOn(verifiedFiles, "openPinnedDirectory")
+      .mockImplementation(async (...args) => {
+        const pin = await open(...args);
+        if (args[0] !== checkout || !pin.matchesChild) return pin;
+        const matchesChild = pin.matchesChild;
+        return {
+          ...pin,
+          matchesChild: async (relative: string, identity: string) => {
+            const linked = await matchesChild(relative, identity);
+            if (names === 2 && ++relativeChecks === 2) {
+              entered.resolve();
+              await gate.promise;
+            }
+            return linked;
+          },
+        };
+      });
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        gate.resolve();
+        openSpy.mockRestore();
+        nameSpy.mockRestore();
+      }),
+    );
+    const running = yield* finish.pipe(Effect.forkChild);
+    yield* Effect.promise(() => entered.promise);
+    yield* fs.rename(checkout, moved).pipe(Effect.ensuring(Effect.sync(() => gate.resolve())));
+    assert.isTrue(yield* Effect.isFailure(Fiber.join(running)));
+    assert.equal(
+      Option.getOrThrow(yield* service.getById(clone.projectId)).workspaceRoot,
+      checkout,
+    );
+    yield* fs.rename(moved, checkout);
+    assert.equal(yield* finish, app);
+  }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 const holdPinClose = Effect.fnUntraced(function* (directory: string, skip: number) {
   const entered = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
@@ -1258,7 +1453,7 @@ it.effect("rolls back when the selected folder moves during the final checkout c
     const path = yield* Path.Path;
     const { app, clone, finish } = yield* registeredClone(service);
     const moved = path.join(clone.workspaceRoot, "moved");
-    // Skip the retained pin and pause the checkout check inside the transaction.
+    // Skip the retained pin and pause the temporary close just before the transaction.
     const check = yield* holdPinClose(clone.workspaceRoot, 1);
     const running = yield* finish.pipe(Effect.forkChild);
     yield* check.entered;
