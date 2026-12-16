@@ -46,7 +46,7 @@ import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@t3tools/shared/cloneUrl";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
-import { openPinnedDirectory } from "../workspace/verifiedFiles.ts";
+import { namedDirectoryRevision, openPinnedDirectory } from "../workspace/verifiedFiles.ts";
 
 type CloneGrant = "full" | ReadonlyArray<string>;
 
@@ -468,18 +468,37 @@ export const make = Effect.gen(function* () {
     destination: string,
     operation: "cloneRepository" | "discardClone",
     expected: string | undefined,
+    waitForClose?: (close: Effect.Effect<void>) => Effect.Effect<void>,
   ) {
-    const handle = yield* Effect.acquireRelease(
-      Effect.tryPromise({
-        try: () =>
-          openPinnedDirectory(
-            destination,
-            operation === "cloneRepository" && expected === undefined,
+    // Register ownership of the open before waiting for it. If Cancel wins,
+    // a finalizer reaps the late result; only the waiting caller can run Git.
+    const opening = yield* Effect.acquireRelease(
+      Effect.forkDetach(
+        Effect.tryPromise({
+          try: () =>
+            openPinnedDirectory(
+              destination,
+              operation === "cloneRepository" && expected === undefined,
+            ),
+          catch: inspectionError(operation),
+        }),
+      ),
+      (worker, exit) => {
+        const close = Fiber.await(worker).pipe(
+          Effect.flatMap((result) =>
+            Exit.isSuccess(result) ? Effect.promise(() => result.value.close()) : Effect.void,
           ),
-        catch: inspectionError(operation),
-      }),
-      (pin) => Effect.promise(() => pin.close()),
+        );
+        if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause))
+          return Effect.forkDetach(close).pipe(Effect.asVoid);
+        return waitForClose
+          ? Effect.forkDetach(close).pipe(
+              Effect.flatMap((owner) => waitForClose(Fiber.join(owner))),
+            )
+          : close;
+      },
     );
+    const handle = yield* Fiber.join(opening);
     if (expected !== undefined && expected !== handle.identity) {
       return yield* new CloneDestinationUnconfirmed({
         operation,
@@ -496,14 +515,20 @@ export const make = Effect.gen(function* () {
     expected: string,
     use: (directory: string, cwdIdentity: string) => Effect.Effect<A, E>,
   ) =>
-    acquireDestination(destination, operation, expected).pipe(
-      Effect.flatMap((pin) => use(pin.directory, pin.cwdIdentity)),
-      Effect.scoped,
+    // A close can also stall after Git exits. Its owner finishes even if
+    // the caller stops waiting. Respect uninterruptible cleanup transactions.
+    Effect.uninterruptibleMask((restore) =>
+      restore(
+        acquireDestination(destination, operation, expected, restore).pipe(
+          Effect.flatMap((pin) => use(pin.directory, pin.cwdIdentity)),
+          Effect.scoped,
+        ),
+      ),
     );
 
   // Check the public name against the original pin on both sides of the
   // listing. A directory can acquire data without changing identity.
-  const isVerifiedEmpty = Effect.fnUntraced(function* (
+  const inspectEmpty = Effect.fnUntraced(function* (
     destination: string,
     operation: "cloneRepository" | "discardClone",
     identity: string,
@@ -520,8 +545,25 @@ export const make = Effect.gen(function* () {
       try: last.revision,
       catch: inspectionError(operation),
     });
-    return entries.length === 0 && before === after;
+    return entries.length === 0 && before === after ? after : null;
   }, Effect.scoped);
+
+  // The caller retains the original directory pin. Both inspection pins
+  // have now closed, possibly slowly. Recheck the public pathname against
+  // the pinned revision without opening another handle that must close.
+  const isVerifiedEmpty = Effect.fnUntraced(function* (
+    destination: string,
+    operation: "cloneRepository" | "discardClone",
+    identity: string,
+  ) {
+    const revision = yield* inspectEmpty(destination, operation, identity);
+    if (revision === null) return false;
+    const current = yield* Effect.tryPromise({
+      try: () => namedDirectoryRevision(destination),
+      catch: inspectionError(operation),
+    });
+    return revision === current;
+  });
 
   // The inspection owns its two pins. A slow open, pending stat or close
   // can outlive cancellation, but only the caller can grant a retry. Interrupt
@@ -658,7 +700,13 @@ export const make = Effect.gen(function* () {
       });
     }
     const checkedCwd = platform === "darwin" || platform === "linux";
-    let launch: "unknown" | "not-started" | "verified-empty" | "refused" | "exited" = "unknown";
+    // The checked shell and Git share a status channel. The wrapper can
+    // refuse the cwd (125), fail to exec (126) or find no executable (127).
+    // None establishes that Git touched this checkout.
+    const refused = (code: number | undefined) =>
+      checkedCwd && (code === CHECKED_CWD_REFUSED || code === 126 || code === 127);
+    let launch: "unknown" | "not-started" | "refused" | "exited" = "unknown";
+    let verifiedEmpty = false;
     const unconfirmed = options?.onCheckoutUnconfirmed ?? Effect.void;
     const complete = options?.onCheckoutComplete ?? Effect.void;
     const clone = withDestination(
@@ -685,31 +733,33 @@ export const make = Effect.gen(function* () {
             }),
             onProcessExit: (code) =>
               Effect.suspend(() => {
-                // The wrapper and Git share an exit channel. Code 125 cannot
-                // prove that Git started or created any files here.
-                launch = checkedCwd && code === CHECKED_CWD_REFUSED ? "refused" : "exited";
+                launch = refused(code) ? "refused" : "exited";
                 return code === 0 ? complete : Effect.void;
               }),
           })
           .pipe(
             Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
-            Effect.mapError((cause) =>
-              launch === "refused" || (checkedCwd && cause.exitCode === CHECKED_CWD_REFUSED)
-                ? new CloneDestinationUnconfirmed({
-                    operation: "cloneRepository",
-                    provider,
-                    detail: "The clone working directory could not be verified.",
-                  })
-                : new SourceControlRepositoryError({
-                    operation: "cloneRepository",
-                    provider,
-                    detail:
-                      stderrTail.length > 0
-                        ? stderrTail.join(" ")
-                        : "The repository could not be cloned.",
-                    cause,
-                  }),
-            ),
+            Effect.mapError((cause) => {
+              if (launch === "refused" || refused(cause.exitCode)) {
+                // A failed hooks probe can carry the same status, while the
+                // driver knows the clone command has not yet been dispatched.
+                if (launch !== "not-started") launch = "refused";
+                return new CloneDestinationUnconfirmed({
+                  operation: "cloneRepository",
+                  provider,
+                  detail: "Git could not be confirmed to have started in the clone directory.",
+                });
+              }
+              return new SourceControlRepositoryError({
+                operation: "cloneRepository",
+                provider,
+                detail:
+                  stderrTail.length > 0
+                    ? stderrTail.join(" ")
+                    : "The repository could not be cloned.",
+                cause,
+              });
+            }),
           ),
     ).pipe(
       // Inspection runs inside the existing clone deadline, before the
@@ -725,7 +775,7 @@ export const make = Effect.gen(function* () {
           Effect.match({
             onFailure: () => undefined,
             onSuccess: (empty) => {
-              if (empty) launch = "verified-empty";
+              verifiedEmpty = empty;
             },
           }),
         );
@@ -736,7 +786,7 @@ export const make = Effect.gen(function* () {
         if (launch === "exited") return Effect.void;
         if (launch === "refused") return unconfirmed;
         if (Exit.isSuccess(exit)) return complete;
-        return launch === "verified-empty" && !Cause.hasInterrupts(exit.cause)
+        return launch === "not-started" && verifiedEmpty && !Cause.hasInterrupts(exit.cause)
           ? (options?.onCheckoutNotStarted ?? Effect.void)
           : unconfirmed;
       }),

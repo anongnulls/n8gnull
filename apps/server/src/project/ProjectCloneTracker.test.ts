@@ -1049,6 +1049,55 @@ describe("ProjectCloneTracker", () => {
     },
   );
 
+  it.effect(
+    "passes each server attempt ID to finalization when the existing project owns the checkout",
+    () => {
+      const harness = makeHarness();
+      const finalized: Array<{
+        projectId: ProjectId;
+        attemptId: string;
+        subdirectory: string | null;
+      }> = [];
+      const hooks: ProjectCloneTracker.ProjectCloneHooks = {
+        ...harness.hooks,
+        onCloned: ({ projectId, attemptId, subdirectory }) =>
+          Effect.sync(() => void finalized.push({ projectId, attemptId, subdirectory })),
+      };
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, hooks);
+        yield* Effect.yieldNow;
+        const first = yield* tracker.get(projectId);
+        expect(first?.phase).toBe("done");
+
+        const second = ProjectId.make("project-2");
+        const result = yield* tracker.start(
+          { ...startInput, projectId: second, subdirectory: "app" },
+          {
+            ...hooks,
+            createProject: (input) =>
+              Effect.fail(
+                new ProjectConflictError({
+                  projectId: input.projectId,
+                  workspaceRoot: input.workspaceRoot,
+                  conflictingProjectId: projectId,
+                }),
+              ),
+          },
+        );
+        yield* Effect.yieldNow;
+        expect(result.projectId).toBe(projectId);
+        const current = yield* tracker.get(projectId);
+        expect(current?.phase).toBe("done");
+        expect(current?.attemptId).not.toBe(first?.attemptId);
+        expect(finalized).toEqual([
+          { projectId, attemptId: first?.attemptId, subdirectory: null },
+          { projectId, attemptId: current?.attemptId, subdirectory: "app" },
+        ]);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
   it.effect("a fresh clone into a failed clone's destination supersedes it", () => {
     let attempts = 0;
     const harness = makeHarness({

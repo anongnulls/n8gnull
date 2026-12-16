@@ -121,6 +121,17 @@ function directoryRevision(stat: NodeFS.BigIntStats) {
   return `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.mtimeNs}:${stat.size}:${stat.nlink}`;
 }
 
+/** Compare a public name to a pinned revision after temporary handles close.
+ * The revision includes the device and inode as well as both change clocks. */
+export async function namedDirectoryRevision(canonicalPath: string) {
+  checkCanonical(canonicalPath);
+  if ((await NodeFSP.realpath(canonicalPath)) !== canonicalPath)
+    throw new Error("Directory changed");
+  const stat = await NodeFSP.lstat(canonicalPath, { bigint: true });
+  if (!stat.isDirectory()) throw new Error("Directory changed");
+  return directoryRevision(stat);
+}
+
 /** Retain this pin until the last identity comparison. An open directory
  * prevents inode reuse even when libuv substitutes ctime for birthtime. */
 export async function openPinnedDirectory(canonicalPath: string, create = false) {

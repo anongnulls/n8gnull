@@ -84,6 +84,7 @@ export interface ProjectCloneHooks {
   }) => Effect.Effect<void, OrchestrationDispatchCommandError | ProjectConflictError>;
   readonly onCloned: (input: {
     readonly projectId: ProjectId;
+    readonly attemptId: string;
     readonly workspaceRoot: string;
     readonly subdirectory: string | null;
     readonly destinationIdentity: string;
@@ -118,7 +119,8 @@ type CheckoutOutcome = "partial" | "complete" | "unknown" | "not-started";
 interface TrackedClone {
   /** Pins the claimed directory until the last identity-sensitive action. */
   readonly destinationScope: Scope.Closeable;
-  readonly snapshot: ProjectCloneSnapshot;
+  // Legacy snapshots can lack IDs. Every local claim has one.
+  readonly snapshot: ProjectCloneSnapshot & { readonly attemptId: string };
   /** A completed checkout must survive even when its final pathname check fails. */
   readonly checkoutComplete?: boolean;
   /** Once released, the old identity can never authorize another discard. */
@@ -354,6 +356,7 @@ export const make = Effect.gen(function* () {
             Effect.andThen(() =>
               tracked.hooks.onCloned({
                 projectId,
+                attemptId: tracked.snapshot.attemptId,
                 workspaceRoot: destinationPath,
                 subdirectory,
                 destinationIdentity,
@@ -402,7 +405,7 @@ export const make = Effect.gen(function* () {
     destinationScope: Scope.Closeable,
   ) {
     const startedAt = yield* nowIso;
-    const snapshot: ProjectCloneSnapshot = {
+    const snapshot: TrackedClone["snapshot"] = {
       attemptId: SecureRandom.uuidV4Unsafe(),
       projectId: input.projectId,
       remoteUrl: prepared.remoteUrl,

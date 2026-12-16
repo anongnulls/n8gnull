@@ -566,6 +566,7 @@ it.layer(layerTest)("ProjectService", (it) => {
             {
               projectId,
               workspaceRoot: checkout,
+              attemptId: key,
               destinationIdentity: pin.identity,
               subdirectory,
             },
@@ -615,6 +616,7 @@ it.layer(layerTest)("ProjectService", (it) => {
       const clone = {
         projectId,
         workspaceRoot: checkout,
+        attemptId: "access",
         destinationIdentity: (yield* pinCheckout(checkout)).identity,
         subdirectory: "app",
       };
@@ -992,6 +994,7 @@ const registeredClone = Effect.fnUntraced(function* (
   const clone = {
     projectId,
     workspaceRoot,
+    attemptId: "publish",
     destinationIdentity: (yield* pinCheckout(workspaceRoot)).identity,
     subdirectory: "app",
   };
@@ -1053,13 +1056,40 @@ it.effect("accepts the verified clone root independently of a transient read aft
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect(
+  "accepts a fresh finalization on the same checkout without replaying the old attempt",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ProjectService.make;
+      const fs = yield* FileSystem.FileSystem;
+      const { app, clone } = yield* registeredClone(service);
+      const first = { ...clone, attemptId: "first", subdirectory: null };
+      assert.equal(yield* service.finishClone(first, Effect.void), clone.workspaceRoot);
+      assert.isTrue(yield* Effect.isFailure(service.finishClone(first, Effect.void)));
+
+      // Emptying the owned folder permits a fresh clone into the same directory.
+      yield* fs.remove(app);
+      assert.deepEqual(yield* fs.readDirectory(clone.workspaceRoot), []);
+      yield* fs.makeDirectory(app);
+      const replay = service.finishClone({ ...clone, attemptId: first.attemptId }, Effect.void);
+      assert.isTrue(yield* Effect.isFailure(replay));
+      const readRoot = service
+        .getById(clone.projectId)
+        .pipe(Effect.map((project) => Option.getOrThrow(project).workspaceRoot));
+      assert.equal(yield* readRoot, clone.workspaceRoot);
+      const fresh = service.finishClone({ ...clone, attemptId: "second" }, Effect.void);
+      assert.equal(yield* fresh, app);
+      assert.equal(yield* readRoot, app);
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect("refuses a replayed receipt for a different project update during finalization", () =>
   Effect.gen(function* () {
     const service = yield* ProjectService.make;
     const { clone, finish } = yield* registeredClone(service);
     yield* service.update({
       projectId: clone.projectId,
-      commandId: CommandId.make(`project-clone-done:${clone.projectId}`),
+      commandId: CommandId.make(`project-clone-done:${clone.projectId}:${clone.attemptId}`),
       title: "Previous operation",
     });
     assert.isTrue(yield* Effect.isFailure(finish));
@@ -1093,7 +1123,7 @@ it.effect.each(["checkout", "subdirectory"])(
       const gatedSink = EventSink.EventSinkV2.of({
         ...eventSink,
         commitProjectCommand: (input) =>
-          input.commandId === `project-clone-done:${projectId}` && !swapped
+          input.commandId === `project-clone-done:${projectId}:swap` && !swapped
             ? eventSink.commitProjectCommand({
                 ...input,
                 beforeCommit: Effect.gen(function* () {
@@ -1118,6 +1148,7 @@ it.effect.each(["checkout", "subdirectory"])(
         {
           projectId,
           workspaceRoot: checkout,
+          attemptId: "swap",
           destinationIdentity: pin.identity,
           subdirectory: "app",
         },

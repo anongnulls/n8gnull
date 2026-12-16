@@ -485,6 +485,23 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       assert.deepEqual(events, ["not started"]);
       assert.deepEqual(yield* fs.readDirectory(destinationPath), []);
 
+      // The hook check succeeds, then the checked launcher encounters an
+      // unavailable Git before invoking clone. Neither outcome grants cleanup.
+      const shim = path.join(parent, "git");
+      const unavailable = clone.pipe(
+        Effect.provideService(HostProcess.Environment, { ...env, PATH: parent }),
+      );
+      for (const disable of ["/bin/chmod 600", "/bin/rm"]) {
+        yield* fs.writeFileString(
+          shim,
+          `#!/bin/sh\n[ "$1" = config ] || exit 99\n${disable} "$0" || exit 98\nexit 1\n`,
+        );
+        yield* fs.chmod(shim, 0o700);
+        assert.isTrue(yield* Effect.isFailure(unavailable));
+      }
+      assert.deepEqual(events.splice(1), ["unknown", "unknown"]);
+      assert.deepEqual(yield* fs.readDirectory(destinationPath), []);
+
       // Use Git's real SSH transport with a local upload-pack in place of a network connection.
       const transport = path.join(parent, "transport");
       yield* fs.writeFileString(transport, '#!/bin/sh\nexec git-upload-pack "$CLONE_FIXTURE"\n');
@@ -681,9 +698,18 @@ it.effect.each(["empty", "arrival", "timeout", "cancel"] as const)(
 );
 
 it.effect.each(
-  ["open-1", "open-2", "revision-1", "revision-2", "close-1", "close-2"].flatMap((phase) =>
-    ["cancel", "timeout"].map((action) => [phase, action] as const),
-  ),
+  [
+    "execution-open",
+    "execution-close",
+    "fallback-open",
+    "fallback-close",
+    "open-1",
+    "open-2",
+    "revision-1",
+    "revision-2",
+    "close-1",
+    "close-2",
+  ].flatMap((phase) => ["cancel", "timeout"].map((action) => [phase, action] as const)),
 )("settles without waiting for a stalled inspection pin (%s, %s)", ([phase, action]) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -693,7 +719,10 @@ it.effect.each(
     const entered = Promise.withResolvers<void>();
     const gate = Promise.withResolvers<void>();
     const finished = Promise.withResolvers<void>();
-    const expected = phase.endsWith("-1") && phase !== "close-1" ? 1 : 2;
+    const fallback = phase.startsWith("fallback-");
+    const execution = phase.startsWith("execution-") || fallback;
+    let skipped = (action === "cancel" ? 2 : 1) + Number(fallback);
+    const expected = execution || (phase.endsWith("-1") && phase !== "close-1") ? 1 : 2;
     const open = verifiedFiles.openPinnedDirectory;
     let inspecting = false;
     let acquired = 0;
@@ -706,9 +735,10 @@ it.effect.each(
     const spy = vi
       .spyOn(verifiedFiles, "openPinnedDirectory")
       .mockImplementation(async (...args) => {
-        if (!inspecting || args[0] !== destinationPath) return open(...args);
+        if (args[0] !== destinationPath || (execution ? skipped-- > 0 : !inspecting))
+          return open(...args);
         const id = ++acquired;
-        await block("open-" + id);
+        await block(execution ? (fallback ? "fallback-open" : "execution-open") : "open-" + id);
         const pin = await open(...args);
         let pending: Promise<void> | undefined;
         return {
@@ -722,7 +752,9 @@ it.effect.each(
           close: async () => {
             // Node waits for pending stats before closing the directory.
             await pending;
-            await block("close-" + id);
+            await block(
+              execution ? (fallback ? "fallback-close" : "execution-close") : "close-" + id,
+            );
             await pin.close();
             closed.push(id);
             if (closed.length === expected) finished.resolve();
@@ -736,9 +768,22 @@ it.effect.each(
       }),
     );
     const events: string[] = [];
+    let launches = 0;
     const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
       execute: (input) =>
         Effect.gen(function* () {
+          launches++;
+          if (launches === 1 && fallback) {
+            yield* input.onProcessExit?.(128) ?? Effect.void;
+            return yield* new GitCommandError({
+              operation: input.operation,
+              command: "git",
+              cwd: input.cwd,
+              exitCode: 128,
+              reason: "authentication_failed",
+              detail: "Git authentication failed.",
+            });
+          }
           yield* input.onProcessNotStarted ?? Effect.void;
           inspecting = true;
           return yield* new GitCommandError({
@@ -800,6 +845,7 @@ it.effect.each(
         assert.include(error.detail, "timed out");
         assert.deepEqual(events, ["unknown"]);
       }
+      assert.equal(launches, Number(fallback) + Number(!execution || phase.endsWith("-close")));
       assert.equal(acquired, expected);
       assert.sameMembers(closed, expected === 1 ? [1] : [1, 2]);
     }).pipe(Effect.provide(layer({ git })));
@@ -813,8 +859,11 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "refusal-" }));
-      for (const authFailure of [false, true]) {
-        const projectId = ProjectId.make(authFailure ? "auth" : "cwd");
+      for (const { exitCode, phase } of [CHECKED_CWD_REFUSED, 126, 127].flatMap((exitCode) =>
+        ["primary", "result", "fallback"].map((phase) => ({ exitCode, phase })),
+      )) {
+        const projectId = ProjectId.make(phase + exitCode);
+        const expected = phase === "fallback" ? 2 : 1;
         const destinationPath = path.join(parent, projectId);
         const moved = destinationPath + "-moved";
         const note = path.join(destinationPath, "notes.txt");
@@ -824,10 +873,21 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             Effect.gen(function* () {
               launches++;
               assert.isDefined(input.cwdIdentity);
-              if (launches === 1) {
+              if (launches < expected) {
+                yield* input.onProcessExit?.(128) ?? Effect.void;
+                return yield* new GitCommandError({
+                  operation: input.operation,
+                  command: "git",
+                  cwd: input.cwd,
+                  exitCode: 128,
+                  reason: "authentication_failed",
+                  detail: "Git authentication failed.",
+                });
+              }
+              if (launches === expected) {
                 yield* fs.rename(destinationPath, moved).pipe(Effect.orDie);
                 yield* fs.makeDirectory(destinationPath).pipe(Effect.orDie);
-                yield* input.onProcessExit?.(CHECKED_CWD_REFUSED) ?? Effect.void;
+                if (phase !== "result") yield* input.onProcessExit?.(exitCode) ?? Effect.void;
                 yield* fs.remove(destinationPath, { recursive: true }).pipe(Effect.orDie);
                 yield* fs.rename(moved, destinationPath).pipe(Effect.orDie);
                 yield* fs.makeDirectory(path.join(destinationPath, ".git")).pipe(Effect.orDie);
@@ -838,8 +898,8 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
                 command: "git",
                 cwd: input.cwd,
                 detail: "Working directory changed.",
-                exitCode: CHECKED_CWD_REFUSED,
-                ...(authFailure ? { reason: "authentication_failed" as const } : {}),
+                exitCode,
+                reason: "authentication_failed",
               });
             }),
         };
@@ -872,10 +932,96 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             CommandId.make("delete"),
           );
           assert.deepEqual(deleted.cloneCleanup, { status: "unknown" });
-          assert.equal(launches, 1);
+          assert.equal(launches, expected);
           assert.equal(yield* fs.readFileString(note), "mine");
         }).pipe(Effect.provide(layer({ git })));
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["preflight", "discard"] as const)(
+  "does not certify emptiness after a file arrives during %s pin release",
+  (action) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const destinationPath = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "pin-arrival-" }),
+      );
+      const note = path.join(destinationPath, "notes.txt");
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const open = verifiedFiles.openPinnedDirectory;
+      let inspected = false;
+      const spy = vi
+        .spyOn(verifiedFiles, "openPinnedDirectory")
+        .mockImplementation(async (...args) => {
+          const pin = await open(...args);
+          return args[0] !== destinationPath
+            ? pin
+            : {
+                ...pin,
+                revision: async () => {
+                  const revision = await pin.revision();
+                  inspected = true;
+                  return revision;
+                },
+                close: async () => {
+                  if (inspected) {
+                    entered.resolve();
+                    await gate.promise;
+                  }
+                  await pin.close();
+                },
+              };
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          gate.resolve();
+          spy.mockRestore();
+        }),
+      );
+      const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+        execute: (input) =>
+          Effect.gen(function* () {
+            yield* input.onProcessNotStarted ?? Effect.void;
+            return yield* new GitCommandError({
+              operation: input.operation,
+              command: "git",
+              cwd: input.cwd,
+              detail: "Git not installed.",
+            });
+          }),
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        const request = { destinationPath, remoteUrl: CLONE_URLS.url };
+        const events: string[] = [];
+        const attempt =
+          action === "preflight"
+            ? service
+                .cloneRepository(request, {
+                  onCheckoutNotStarted: Effect.sync(() => void events.push("not started")),
+                  onCheckoutUnconfirmed: Effect.sync(() => void events.push("unknown")),
+                })
+                .pipe(Effect.asVoid)
+            : service.discardClone(
+                destinationPath,
+                (yield* service.prepareClone(request)).destinationIdentity,
+              );
+        const running = yield* attempt.pipe(Effect.forkChild);
+        yield* Effect.promise(() => entered.promise);
+        yield* fs.writeFileString(note, "mine");
+        gate.resolve();
+        const error = yield* Effect.flip(Fiber.join(running));
+        if (action === "preflight") assert.deepEqual(events, ["unknown"]);
+        else
+          assert.equal(
+            SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+            "unknown",
+          );
+        assert.equal(yield* fs.readFileString(note), "mine");
+      }).pipe(Effect.provide(layer({ git })));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -1378,9 +1524,16 @@ it.effect.each(["cancel", "delete"] as const)(
       const path = yield* Path.Path;
       const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "drain-" }));
       const outcomes = ["success", "unknown", "failure"];
-      if ((yield* HostProcess.Platform) !== "win32") outcomes.push("refused");
+      if ((yield* HostProcess.Platform) !== "win32") outcomes.push("refused", "missing", "denied");
       for (const outcome of outcomes) {
-        const unconfirmed = outcome === "unknown" || outcome === "refused";
+        const codes: Record<string, number> = {
+          success: 0,
+          refused: CHECKED_CWD_REFUSED,
+          missing: 127,
+          denied: 126,
+          failure: 128,
+        };
+        const unconfirmed = outcome !== "success" && outcome !== "failure";
         const projectId = ProjectId.make(outcome);
         const destinationPath = path.join(parent, outcome);
         const file = path.join(destinationPath, "notes");
@@ -1391,11 +1544,7 @@ it.effect.each(["cancel", "delete"] as const)(
               yield* fs.makeDirectory(path.join(destinationPath, ".git")).pipe(Effect.orDie);
               yield* fs.writeFileString(file, "mine").pipe(Effect.orDie);
               if (outcome !== "unknown")
-                yield* (
-                  input.onProcessExit?.(
-                    outcome === "success" ? 0 : outcome === "refused" ? CHECKED_CWD_REFUSED : 128,
-                  ) ?? Effect.void
-                );
+                yield* input.onProcessExit?.(codes[outcome]!) ?? Effect.void;
               yield* Deferred.succeed(draining, undefined);
               return yield* Effect.never;
             }),

@@ -172,6 +172,7 @@ export class ProjectService extends Context.Service<
     readonly finishClone: (
       input: {
         readonly projectId: ProjectId;
+        readonly attemptId: string;
         readonly workspaceRoot: string;
         readonly destinationIdentity: string;
         readonly subdirectory: string | null;
@@ -932,7 +933,9 @@ export const make = Effect.gen(function* () {
     // the root it verified and committed, never a rehydrated project.
     const committedRoot = yield* commitUpdate(
       {
-        commandId: CommandId.make(`project-clone-done:${projectId}`),
+        // Keep replay protection per attempt. A later clone may legitimately
+        // reuse this project and choose a different subdirectory.
+        commandId: CommandId.make(`project-clone-done:${projectId}:${input.attemptId}`),
         projectId,
         workspaceRoot,
       },
