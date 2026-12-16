@@ -101,6 +101,17 @@ function clampText(text: string, maxLength: number): string {
 
 const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 
+const recovery = {
+  "cleanup-unknown":
+    "Clone cleanup could not verify the destination. Check the original checkout before starting a new clone.",
+  "checkout-unknown":
+    "Clone completion could not be verified. Check the original checkout before starting a new clone.",
+  "checkout-complete":
+    "The clone completed. Check the original checkout before starting a new clone.",
+} satisfies Record<NonNullable<ProjectCloneSnapshot["retryBlocked"]>, string>;
+
+type CheckoutOutcome = "partial" | "complete" | "unknown";
+
 interface TrackedClone {
   /** Pins the claimed directory until the last identity-sensitive action. */
   readonly destinationScope: Scope.Closeable;
@@ -228,25 +239,36 @@ export const make = Effect.gen(function* () {
     projectId: ProjectId,
     phase: "done" | "failed" | "cancelled",
     error: string | null,
-    checkoutComplete = phase === "done",
+    outcome: CheckoutOutcome = phase === "done" ? "complete" : "partial",
   ) {
     const current = (yield* Ref.get(clones)).get(projectId);
     if (!current) return;
-    if (checkoutComplete) yield* Scope.close(current.destinationScope, Exit.void);
+    if (outcome !== "partial") yield* Scope.close(current.destinationScope, Exit.void);
+    const retryBlocked =
+      outcome === "unknown"
+        ? "checkout-unknown"
+        : outcome === "complete" && phase !== "done"
+          ? "checkout-complete"
+          : undefined;
+    const message = retryBlocked
+      ? [recovery[retryBlocked], error].filter(Boolean).join(" ")
+      : error;
     const endedAt = yield* nowIso;
     // A replacement may begin as soon as the done snapshot becomes visible.
     if (phase === "done") yield* scheduleRemoval(projectId, current.destinationScope);
     yield* modify(projectId, (tracked) => ({
       ...tracked,
       fiber: null,
-      checkoutComplete,
+      checkoutComplete: outcome === "complete",
+      cleanup: outcome === "unknown" ? "unknown" : (tracked.cleanup ?? null),
       snapshot: {
         ...tracked.snapshot,
+        ...(retryBlocked ? { retryBlocked } : {}),
         phase,
         endedAt,
         percent: phase === "done" ? 100 : tracked.snapshot.percent,
         stalled: false,
-        error: error === null ? null : clampText(error, PROJECT_CLONE_ERROR_MAX_LENGTH),
+        error: message === null ? null : clampText(message, PROJECT_CLONE_ERROR_MAX_LENGTH),
       },
     }));
   });
@@ -255,6 +277,7 @@ export const make = Effect.gen(function* () {
     projectId: ProjectId,
     tracked: TrackedClone,
     onCheckoutComplete: Effect.Effect<void>,
+    onCheckoutUnconfirmed: Effect.Effect<void>,
   ) {
     const pulses = yield* Queue.sliding<void>(1);
     yield* watchForStall(projectId, pulses).pipe(Effect.forkScoped);
@@ -267,6 +290,7 @@ export const make = Effect.gen(function* () {
       {
         destinationIdentity: tracked.input.destinationIdentity,
         onCheckoutComplete,
+        onCheckoutUnconfirmed,
         onProgress: (update) =>
           Queue.offer(pulses, undefined).pipe(Effect.andThen(progress(projectId, update))),
         timeoutMs: null,
@@ -283,18 +307,21 @@ export const make = Effect.gen(function* () {
   const runClone = (projectId: ProjectId, tracked: TrackedClone) => {
     // The service can fail or be interrupted between Git's success and its
     // final pathname check. Never classify that checkout as partial again.
-    let checkoutComplete = false;
-    const onCheckoutComplete = Effect.sync(() => {
-      checkoutComplete = true;
+    let outcome: CheckoutOutcome = "partial";
+    const onComplete = Effect.sync(() => {
+      outcome = "complete";
+    });
+    const onUnconfirmed = Effect.sync(() => {
+      outcome = "unknown";
     });
     return Effect.uninterruptibleMask((restore) =>
-      restore(cloneWatchingForStall(projectId, tracked, onCheckoutComplete)).pipe(
+      restore(cloneWatchingForStall(projectId, tracked, onComplete, onUnconfirmed)).pipe(
         Effect.onExit((exit) =>
           Exit.isSuccess(exit)
             ? Effect.void
             : Cause.hasInterruptsOnly(exit.cause)
-              ? finish(projectId, "cancelled", null, checkoutComplete)
-              : finish(projectId, "failed", describeCloneFailure(exit.cause), checkoutComplete),
+              ? finish(projectId, "cancelled", null, outcome)
+              : finish(projectId, "failed", describeCloneFailure(exit.cause), outcome),
         ),
         Effect.flatMap(() => {
           const { destinationPath, destinationIdentity, subdirectory } = tracked.input;
@@ -319,7 +346,8 @@ export const make = Effect.gen(function* () {
             ),
             Effect.andThen(verify),
             Effect.matchCauseEffect({
-              onFailure: (cause) => finish(projectId, "failed", describeCloneFailure(cause), true),
+              onFailure: (cause) =>
+                finish(projectId, "failed", describeCloneFailure(cause), "complete"),
               onSuccess: () => finish(projectId, "done", null),
             }),
           );
@@ -489,9 +517,18 @@ export const make = Effect.gen(function* () {
     Ref.get(clones).pipe(Effect.map((current) => current.get(projectId)?.snapshot ?? null));
 
   const releaseDestination = (tracked: TrackedClone, cleanup: "removed" | "unknown") =>
-    modify(tracked.snapshot.projectId, (entry) => ({ ...entry, cleanup })).pipe(
-      Effect.andThen(Scope.close(tracked.destinationScope, Exit.void)),
-    );
+    modify(tracked.snapshot.projectId, (entry) => ({
+      ...entry,
+      cleanup,
+      snapshot:
+        cleanup === "unknown"
+          ? {
+              ...entry.snapshot,
+              retryBlocked: "cleanup-unknown",
+              error: recovery["cleanup-unknown"],
+            }
+          : entry.snapshot,
+    })).pipe(Effect.andThen(Scope.close(tracked.destinationScope, Exit.void)));
 
   // A file that arrived during failed cleanup can coexist with .git. Even
   // if the directory itself still matches, the next action must leave it alone.
@@ -499,11 +536,14 @@ export const make = Effect.gen(function* () {
     repositories
       .discardClone(tracked.input.destinationPath, tracked.input.destinationIdentity)
       .pipe(
-        Effect.tapError((error) =>
-          SourceControlRepositoryService.cleanupFailureStatus(error, "failed") === "unknown"
+        Effect.tap(() => releaseDestination(tracked, "removed")),
+        Effect.tapError((error) => {
+          if (SourceControlRepositoryService.cleanupVerifiedEmpty(error))
+            return releaseDestination(tracked, "removed");
+          return SourceControlRepositoryService.cleanupFailureStatus(error, "failed") === "unknown"
             ? releaseDestination(tracked, "unknown")
-            : Effect.void,
-        ),
+            : Effect.void;
+        }),
         Effect.uninterruptible,
       );
 
@@ -517,18 +557,20 @@ export const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* Fiber.interrupt(tracked.fiber!);
           const after = (yield* Ref.get(clones)).get(projectId);
-          if (!after || after.checkoutComplete) return;
+          if (!after || after.checkoutComplete || after.cleanup === "unknown") return;
           if (after.snapshot.phase === "running") yield* finish(projectId, "cancelled", null);
           yield* discardPartial(tracked).pipe(
-            Effect.matchEffect({
-              onFailure: () =>
-                finish(
-                  projectId,
-                  "cancelled",
-                  "Clone cancelled, but cleanup could not remove the partial checkout.",
-                ),
-              onSuccess: () => releaseDestination(tracked, "removed"),
-            }),
+            Effect.catch((error) =>
+              SourceControlRepositoryService.cleanupFailureStatus(error, "failed") === "unknown"
+                ? Effect.void
+                : finish(
+                    projectId,
+                    "cancelled",
+                    SourceControlRepositoryService.cleanupVerifiedEmpty(error)
+                      ? error.detail
+                      : "Clone cancelled, but cleanup could not remove the partial checkout.",
+                  ),
+            ),
           );
         }),
       );
@@ -546,16 +588,14 @@ export const make = Effect.gen(function* () {
       ) {
         return false;
       }
-      if (tracked.checkoutComplete || tracked.cleanup === "unknown") {
+      if (tracked.snapshot.retryBlocked) {
         return yield* new SourceControlRepositoryError({
           operation: "cloneRepository",
           provider: SourceControlProviderKind.make("unknown"),
-          detail: tracked.checkoutComplete
-            ? "The clone completed but the destination changed. Check the original checkout before starting a new clone."
-            : "Cleanup could not verify the destination. Check the original checkout before starting a new clone.",
+          detail: recovery[tracked.snapshot.retryBlocked],
         });
       }
-      const { destinationPath, destinationIdentity, cloneUrl, protocol } = tracked.input;
+      const { destinationPath, cloneUrl, protocol } = tracked.input;
       const resume = Effect.fnUntraced(function* (identity: string, scope: Scope.Closeable) {
         // Recheck the pinned directory before replacing the previous error.
         yield* repositories.verifyCloneDestination(destinationPath, identity);
@@ -580,16 +620,13 @@ export const make = Effect.gen(function* () {
         yield* launch(projectId);
         return true;
       });
-      if (tracked.cleanup === "removed") {
-        // The user may have moved or repopulated this directory after Cancel.
-        // Prepare under this caller's grant and refuse non-empty destinations.
-        return yield* withPreparedClaim(
-          { destinationPath, remoteUrl: cloneUrl, protocol },
-          (prepared, scope) => resume(prepared.destinationIdentity, scope),
-        );
-      }
-      yield* discardPartial(tracked);
-      return yield* Effect.uninterruptible(resume(destinationIdentity, tracked.destinationScope));
+      // Successful discard records "removed" and releases the old claim
+      // before verification, cancellation, or any fresh preparation can fail.
+      if (tracked.cleanup !== "removed") yield* discardPartial(tracked);
+      return yield* withPreparedClaim(
+        { destinationPath, remoteUrl: cloneUrl, protocol },
+        (prepared, scope) => resume(prepared.destinationIdentity, scope),
+      );
     },
   );
 
@@ -671,18 +708,20 @@ export const make = Effect.gen(function* () {
         if (after && after.cleanup !== "removed" && !after.checkoutComplete) {
           // discardClone reopens and checks the identity again before removal.
           const status =
-            blocked ??
-            (yield* repositories.discardClone(destinationPath, destinationIdentity).pipe(
-              Effect.provideService(
-                SourceControlRepositoryService.CloneFilesystemAccess,
-                Effect.succeed([destinationPath]),
-              ),
-              Effect.match({
-                onSuccess: () => "removed" as const,
-                onFailure: (error) =>
-                  SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
-              }),
-            ));
+            after.cleanup === "unknown"
+              ? "unknown"
+              : (blocked ??
+                (yield* repositories.discardClone(destinationPath, destinationIdentity).pipe(
+                  Effect.provideService(
+                    SourceControlRepositoryService.CloneFilesystemAccess,
+                    Effect.succeed([destinationPath]),
+                  ),
+                  Effect.match({
+                    onSuccess: () => "removed" as const,
+                    onFailure: (error) =>
+                      SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
+                  }),
+                )));
           report = { projectId, destinationPath, status };
           cleanupReports.set(commandId, report);
           if (cleanupReports.size > MAX_CLEANUP_REPORTS) {

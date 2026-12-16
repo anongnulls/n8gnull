@@ -1670,6 +1670,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               })
             : undefined;
 
+        // A descendant can keep Git's pipes open after Git exits. Deliver a
+        // known result in the exit wait's uninterruptible finalizer, before
+        // output-limit handling can replace a nonzero exit with success.
+        const { onProcessExit } = commandInput;
+        const waitForExit =
+          onProcessExit === undefined
+            ? child.exitCode
+            : child.exitCode.pipe(
+                Effect.onExit((exit) =>
+                  Exit.isSuccess(exit) ? onProcessExit(exit.value) : Effect.void,
+                ),
+              );
+
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
             endGitOnError(
@@ -1693,7 +1706,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 input.keepLineCallbacksAfterTruncation,
               ),
             ),
-            child.exitCode.pipe(
+            waitForExit.pipe(
               // Stopping fails with a signal on POSIX and exits 1 through taskkill on Windows.
               Effect.matchEffect({
                 onSuccess: (code) =>

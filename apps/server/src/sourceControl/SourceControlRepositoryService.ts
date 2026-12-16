@@ -93,6 +93,14 @@ class CloneDestinationUnconfirmed extends SourceControlRepositoryError {
   readonly destinationUnconfirmed = true;
 }
 
+/** The remover failed, but the original directory was independently verified empty. */
+class CloneCleanupEmpty extends SourceControlRepositoryError {
+  readonly destinationEmpty = true;
+}
+
+export const cleanupVerifiedEmpty = (error: SourceControlRepositoryError) =>
+  "destinationEmpty" in error && error.destinationEmpty === true;
+
 export const cleanupFailureStatus = <Fallback extends "failed" | "refused">(
   error: SourceControlRepositoryError,
   fallback: Fallback,
@@ -139,6 +147,8 @@ export interface SourceControlCloneOptions {
   readonly destinationIdentity?: string;
   /** Protect a completed checkout even when publishing its pathname later fails. */
   readonly onCheckoutComplete?: Effect.Effect<void>;
+  /** Preparation or the process outcome failed to establish a partial clone. */
+  readonly onCheckoutUnconfirmed?: Effect.Effect<void>;
   readonly onProgress?: (line: GitCloneProgressLine) => Effect.Effect<void>;
   /** Overrides the default clone budget; `null` disables the deadline. */
   readonly timeoutMs?: number | null;
@@ -291,6 +301,7 @@ function isRetryableFallbackError(
   fallback: CloneFallback,
   error: SourceControlRepositoryError,
 ): boolean {
+  if (!isGitCommandError(error.cause) || !error.cause.exitCode) return false;
   return fallback.protocol === "https" ? isSshRejection(error) : isHttpsAuthRejection(error);
 }
 
@@ -605,6 +616,8 @@ export const make = Effect.gen(function* () {
         detail: "Unsupported repository URL.",
       });
     }
+    let observedExit = false;
+    const complete = options?.onCheckoutComplete ?? Effect.void;
     const clone = withDestination(
       destinationPath,
       "cloneRepository",
@@ -624,13 +637,20 @@ export const make = Effect.gen(function* () {
             keepLineCallbacksAfterTruncation: true,
             env,
             progress: { onStderrLine },
+            onProcessExit: (code) =>
+              Effect.suspend(() => {
+                observedExit = true;
+                return code === 0 ? complete : Effect.void;
+              }),
           })
           .pipe(
-            // The uninterruptible finalizer runs before directory release,
-            // timeout observers, ref invalidation and pathname verification.
-            Effect.onExit((exit) =>
-              Exit.isSuccess(exit) ? (options?.onCheckoutComplete ?? Effect.void) : Effect.void,
-            ),
+            // The process may exit while its output is still draining. Without
+            // an observed exit even an interrupted clone could be complete.
+            Effect.onExit((exit) => {
+              if (observedExit) return Effect.void;
+              if (Exit.isSuccess(exit)) return complete;
+              return options?.onCheckoutUnconfirmed ?? Effect.void;
+            }),
             Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
             Effect.mapError(
               (cause) =>
@@ -676,7 +696,13 @@ export const make = Effect.gen(function* () {
     input: SourceControlCloneRepositoryInput,
     options?: SourceControlCloneOptions,
   ) {
-    const prepared = yield* prepareClone(input, options?.destinationIdentity);
+    // A project may have acquired files since registration. A failed
+    // preparation gives us no claim on the contents of that destination.
+    const prepared = yield* prepareClone(input, options?.destinationIdentity).pipe(
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit) ? (options?.onCheckoutUnconfirmed ?? Effect.void) : Effect.void,
+      ),
+    );
     const fallback = fallbackClone(input, prepared);
     const primary = runClone(input, prepared, prepared.cloneUrl, options).pipe(
       Effect.as(prepared.remoteUrl),
@@ -735,19 +761,16 @@ export const make = Effect.gen(function* () {
     const reopen = acquireDestination(normalized, "discardClone", destinationIdentity);
     // Bracket the final listing with independent opens against the original
     // pin. Reject a changed name or metadata without retrying any deletion.
-    const verifyRemaining = (allowed: ReadonlySet<string>) =>
-      Effect.scoped(
-        Effect.gen(function* () {
-          const first = yield* reopen;
-          const before = yield* Effect.tryPromise({ try: first.revision, catch: unconfirmed });
-          const remaining = yield* inspect(first.directory);
-          const last = yield* reopen;
-          const after = yield* Effect.tryPromise({ try: last.revision, catch: unconfirmed });
-          if (before !== after || remaining.some((name) => !allowed.has(name)))
-            return yield* unconfirmed();
-        }),
-      );
-    const pending = new Set<string>();
+    const verifyEmpty = Effect.scoped(
+      Effect.gen(function* () {
+        const first = yield* reopen;
+        const before = yield* Effect.tryPromise({ try: first.revision, catch: unconfirmed });
+        const remaining = yield* inspect(first.directory);
+        const last = yield* reopen;
+        const after = yield* Effect.tryPromise({ try: last.revision, catch: unconfirmed });
+        if (before !== after || remaining.length > 0) return yield* unconfirmed();
+      }),
+    );
     // Always open the original directory before certifying cleanup. A missing
     // path could mean a move, even if the caller verified it just before commit.
     yield* withDestination(
@@ -757,16 +780,15 @@ export const make = Effect.gen(function* () {
       (directory, cwdIdentity) =>
         Effect.gen(function* () {
           const entries = yield* inspect(directory);
-          for (const entry of entries) pending.add(entry);
           if (entries.length > 0 && !entries.includes(".git")) {
-            return yield* new SourceControlRepositoryError({
+            return yield* new CloneDestinationUnconfirmed({
               operation: "discardClone",
               provider: SourceControlProviderKind.make("unknown"),
               detail: "Destination path contains files that are not from the clone.",
             });
           }
           if (entries.length === 0) return;
-          // Preserve the retry marker if any other entry fails to be removed.
+          // Leave repository metadata in place until the other entries are removed.
           const contents = entries.filter((entry) => entry !== ".git");
           if (platform === "darwin") {
             // Darwin cannot traverse /dev/fd/N. Recheck cwd in each child
@@ -792,7 +814,6 @@ export const make = Effect.gen(function* () {
                   provider: SourceControlProviderKind.make("unknown"),
                   detail: "The partial clone could not be removed.",
                 });
-              for (const name of batch) pending.delete(name);
             });
             const batchSize = 128;
             for (let i = 0; i < contents.length; i += batchSize) {
@@ -801,23 +822,34 @@ export const make = Effect.gen(function* () {
             return yield* removeBatch([".git"]);
           }
           // Never unlink the checked directory and recreate it through an unchecked parent.
-          const removeEntry = Effect.fnUntraced(function* (entry: string) {
-            yield* fileSystem.remove(path.join(directory, entry), { recursive: true, force: true });
-            pending.delete(entry);
-          });
+          const removeEntry = (entry: string) =>
+            fileSystem.remove(path.join(directory, entry), { recursive: true, force: true });
           yield* Effect.forEach(contents, removeEntry, { discard: true });
           yield* removeEntry(".git");
         }),
     ).pipe(
-      // A failed attempt can leave a subset of the original entries. Never
-      // retry removal when an entry arrived or a previous name reappeared.
-      Effect.tapError((cause) =>
-        isSourceControlRepositoryError(cause) && cleanupFailureStatus(cause, "failed") === "unknown"
-          ? Effect.void
-          : verifyRemaining(pending),
+      // A surviving directory can contain new work even if its name and
+      // the root revision match. Only a verified empty root is safe to reuse.
+      Effect.catchIf(
+        (cause) =>
+          !isSourceControlRepositoryError(cause) ||
+          cleanupFailureStatus(cause, "failed") !== "unknown",
+        (cause) =>
+          verifyEmpty.pipe(
+            Effect.andThen(
+              Effect.fail(
+                new CloneCleanupEmpty({
+                  operation: "discardClone",
+                  provider: SourceControlProviderKind.make("unknown"),
+                  detail: "Cleanup reported an error, but the clone directory is empty.",
+                  cause,
+                }),
+              ),
+            ),
+          ),
       ),
     );
-    yield* verifyRemaining(new Set());
+    yield* verifyEmpty;
   });
 
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(

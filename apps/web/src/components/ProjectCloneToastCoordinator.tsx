@@ -46,6 +46,7 @@ export function ProjectCloneToastCoordinator() {
 interface TrackedToast {
   readonly toastId: ReturnType<typeof toastManager.add>;
   readonly renderedKey: string;
+  readonly retryBlocked: boolean;
   readonly phase: ProjectCloneSnapshot["phase"];
   readonly startedAt: ProjectCloneSnapshot["startedAt"];
   readonly closed?: true;
@@ -102,6 +103,7 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
     for (const clone of clones) {
       seen.add(clone.projectId);
       const key = renderKey(clone);
+      const retryBlocked = clone.retryBlocked !== undefined;
       const tracked = toasts.current.get(clone.projectId);
       const sameAttempt = tracked?.startedAt === clone.startedAt;
       const name = projectCloneDisplayName(clone);
@@ -124,17 +126,21 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
         closeToast();
         continue;
       }
-      if (sameAttempt && tracked.renderedKey === key) continue;
-      if (
-        sameAttempt &&
-        tracked.closed &&
-        (tracked.phase !== "running" || clone.phase !== "failed")
-      ) {
-        continue;
+      if (sameAttempt) {
+        if (tracked.renderedKey === key && tracked.retryBlocked === retryBlocked) continue;
+        // A dismissed progress or failure toast did not include this new recovery guidance.
+        const newFailure = tracked.phase === "running" && clone.phase === "failed";
+        const newlyBlocked = retryBlocked && !tracked.retryBlocked;
+        if (tracked.closed && !newFailure && !newlyBlocked) continue;
       }
 
       const showToast = (options: ReturnType<typeof stackedThreadToast>) => {
-        const rendered = { renderedKey: key, phase: clone.phase, startedAt: clone.startedAt };
+        const rendered = {
+          renderedKey: key,
+          retryBlocked,
+          phase: clone.phase,
+          startedAt: clone.startedAt,
+        };
         if (tracked && !tracked.closed) {
           toastManager.update(tracked.toastId, options);
           toasts.current.set(clone.projectId, { toastId: tracked.toastId, ...rendered });
@@ -199,21 +205,29 @@ function EnvironmentCloneToasts({ environmentId }: { environmentId: EnvironmentI
         title: cancelled
           ? m(msg`Cancelled cloning ${{ name }}`)
           : m(msg`Failed to clone ${{ name }}`),
-        description: cancelled
-          ? (clone.error ?? clone.destinationPath)
-          : (clone.error ?? m(msg("The clone failed."))),
+        description:
+          clone.error ??
+          (retryBlocked
+            ? m(msg("Retry is unavailable. Check the original checkout before continuing."))
+            : cancelled
+              ? clone.destinationPath
+              : m(msg("The clone failed."))),
         timeout: 0,
-        actionProps: {
-          children: m(msg("Retry")),
-          onClick: () => {
-            unsilenceProjectCloneToasts(ref);
-            void runCloneAction(m(msg("Failed to retry clone")), () =>
-              retryClone({ environmentId, input: { projectId: clone.projectId } }),
-            );
-          },
-        },
+        // Toast updates merge with the previous actions. Explicitly clear a stale Retry.
+        actionProps: retryBlocked
+          ? { children: null }
+          : {
+              children: m(msg("Retry")),
+              onClick: () => {
+                unsilenceProjectCloneToasts(ref);
+                void runCloneAction(m(msg("Failed to retry clone")), () =>
+                  retryClone({ environmentId, input: { projectId: clone.projectId } }),
+                );
+              },
+            },
         data: {
           ...(cancelled ? { hideCopyButton: true } : {}),
+          fullDescription: retryBlocked,
           secondaryActionProps: {
             children: m(msg("Remove project")),
             onClick: () => {

@@ -4,6 +4,7 @@ import {
   CommandId,
   OrchestrationDispatchCommandError,
   ProjectId,
+  ProjectCloneListEvent,
   type SourceControlCloneProtocol,
   SourceControlRepositoryError,
 } from "@t3tools/contracts";
@@ -12,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -25,6 +27,8 @@ vi.mock("effect/Scope", async (importOriginal) => ({
   ...(await importOriginal<typeof import("effect/Scope")>()),
 }));
 
+const encodeCloneList = Schema.encodeEffect(ProjectCloneListEvent);
+const decodeCloneList = Schema.decodeEffect(ProjectCloneListEvent);
 const projectId = ProjectId.make("project-1");
 const deleteId = CommandId.make("delete-project");
 const receipt = (id = projectId, committed = true) => ({
@@ -167,6 +171,7 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       const failed = yield* tracker.get(projectId);
       expect(failed).toMatchObject({ phase: "failed", error: "fatal: repository not found" });
+      expect(failed?.retryBlocked).toBeUndefined();
 
       expect(yield* tracker.retry(projectId)).toBe(true);
       expect(harness.discarded).toEqual(["/workspace/t3code"]);
@@ -545,7 +550,8 @@ describe("ProjectCloneTracker", () => {
       yield* Effect.yieldNow;
       expect(yield* tracker.get(projectId)).toMatchObject({
         phase: "failed",
-        error: destinationError.detail,
+        retryBlocked: "checkout-complete",
+        error: expect.stringContaining(destinationError.detail),
       });
       yield* tracker.discardAfter(projectId, () => Effect.succeed(receipt()), deleteId);
       expect(harness.discarded).toEqual([]);
@@ -581,7 +587,8 @@ describe("ProjectCloneTracker", () => {
       expect(harness.cloned).toEqual([projectId]);
       expect(yield* tracker.get(projectId)).toMatchObject({
         phase: "failed",
-        error: destinationError.detail,
+        retryBlocked: "checkout-complete",
+        error: expect.stringContaining(destinationError.detail),
       });
       const refused = yield* Effect.flip(tracker.retry(projectId));
       expect(refused.detail).toContain("clone completed");
@@ -622,6 +629,85 @@ describe("ProjectCloneTracker", () => {
     },
   );
 
+  it.effect(
+    "finishes retiring retry cleanup even when the caller disconnects during discard",
+    () => {
+      const started = Deferred.makeUnsafe<void>();
+      const finish = Deferred.makeUnsafe<void>();
+      let releases = 0;
+      let discards = 0;
+      const harness = makeHarness({
+        clone: () => Effect.fail(destinationError),
+        release: () => {
+          releases++;
+        },
+        discard: () =>
+          Effect.gen(function* () {
+            discards++;
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(finish);
+          }),
+      });
+      return Effect.gen(function* () {
+        const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+        yield* tracker.start(startInput, harness.hooks);
+        yield* Effect.yieldNow;
+        const retry = yield* tracker.retry(projectId).pipe(Effect.forkChild);
+        yield* Deferred.await(started);
+        const interrupt = yield* Fiber.interrupt(retry).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(interrupt);
+        expect(releases).toBe(1);
+        const deleted = yield* tracker.discardAfter(
+          projectId,
+          () => Effect.succeed(receipt()),
+          deleteId,
+        );
+        expect(deleted.cloneCleanup).toBeUndefined();
+        expect(discards).toBe(1);
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+
+  it.effect("retires the pin after retry cleanup even if fresh verification fails", () => {
+    let releases = 0;
+    let prepares = 0;
+    const harness = makeHarness({
+      clone: () => Effect.fail(destinationError),
+      prepareIdentity: () =>
+        Effect.suspend(() => {
+          prepares++;
+          if (prepares > 2) return Effect.fail(destinationError);
+          return Effect.succeed("same-directory");
+        }),
+      verify: () => Effect.fail(destinationError),
+      release: () => {
+        releases++;
+      },
+    });
+    return Effect.gen(function* () {
+      const tracker = yield* ProjectCloneTracker.ProjectCloneTracker;
+      yield* tracker.start(startInput, harness.hooks);
+      yield* Effect.yieldNow;
+      expect(yield* Effect.flip(tracker.retry(projectId))).toEqual(destinationError);
+      expect(releases).toBe(2);
+      expect((yield* tracker.get(projectId))?.retryBlocked).toBeUndefined();
+      // The next prepare refuses a newly occupied checkout even if the
+      // name and directory identity still match the old claim.
+      expect(yield* Effect.flip(tracker.retry(projectId))).toEqual(destinationError);
+      const deleted = yield* tracker.discardAfter(
+        projectId,
+        () => Effect.succeed(receipt()),
+        deleteId,
+      );
+      expect(deleted.cloneCleanup).toBeUndefined();
+      expect(prepares).toBe(3);
+      expect(harness.discarded).toEqual([startInput.destinationPath]);
+    }).pipe(Effect.provide(harness.layer));
+  });
+
   it.effect.each(["cancel", "retry"] as const)(
     "stops discarding after %s discovers an unconfirmed checkout",
     (action) => {
@@ -650,6 +736,12 @@ describe("ProjectCloneTracker", () => {
         if (action === "cancel") expect(yield* tracker.cancel(projectId)).toBe(true);
         else expect(yield* Effect.flip(tracker.retry(projectId))).toEqual(unconfirmed);
         expect(releases).toBe(1);
+        const first = yield* tracker.stream.pipe(Stream.runHead, Effect.flatMap(Effect.fromOption));
+        const wire = yield* encodeCloneList(first);
+        const [snapshot] = yield* decodeCloneList(wire);
+        expect(snapshot?.retryBlocked).toBe("cleanup-unknown");
+        expect(snapshot?.error).toContain("original checkout");
+        expect(snapshot).toEqual(yield* tracker.get(projectId));
         expect((yield* Effect.flip(tracker.retry(projectId))).detail).toContain(
           "original checkout",
         );

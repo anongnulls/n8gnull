@@ -98,13 +98,21 @@ export function useProjectCloneBanner(activeProjectRef: ScopedProjectRef | null)
       };
     }
     const cancelled = activeProjectClone.phase === "cancelled";
+    const retryBlocked = activeProjectClone.retryBlocked !== undefined;
     return {
       id: `project-clone:${projectId}`,
       variant: cancelled ? "warning" : "error",
       icon: <DownloadIcon />,
       title: cancelled ? gt`Cancelled cloning ${{ name }}` : gt`Failed to clone ${{ name }}`,
-      description:
-        activeProjectClone.error ?? (cancelled ? gt`Retry to bring in the repository.` : null),
+      description: retryBlocked
+        ? null
+        : (activeProjectClone.error ?? (cancelled ? gt`Retry to bring in the repository.` : null)),
+      children: retryBlocked ? (
+        <p className="wrap-break-word text-muted-foreground">
+          {activeProjectClone.error ??
+            gt`Retry is unavailable. Check the original checkout before continuing.`}
+        </p>
+      ) : null,
       actions: (
         <>
           <Button
@@ -119,17 +127,19 @@ export function useProjectCloneBanner(activeProjectRef: ScopedProjectRef | null)
           >
             <T>Remove project</T>
           </Button>
-          <Button
-            size="xs"
-            variant="ghost"
-            onClick={() =>
-              void runProjectCloneActionStable(m(msg("Failed to retry clone")), () =>
-                retryProjectClone({ environmentId, input: { projectId } }),
-              )
-            }
-          >
-            <T context="verb, retries the clone">Retry</T>
-          </Button>
+          {!retryBlocked ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              onClick={() =>
+                void runProjectCloneActionStable(m(msg("Failed to retry clone")), () =>
+                  retryProjectClone({ environmentId, input: { projectId } }),
+                )
+              }
+            >
+              <T context="verb, retries the clone">Retry</T>
+            </Button>
+          ) : null}
         </>
       ),
     };

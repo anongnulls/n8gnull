@@ -13,6 +13,8 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
@@ -392,6 +394,7 @@ function rejectingSsh(
           command: "git",
           cwd: input.cwd,
           reason,
+          exitCode: 128,
           detail: "Git command exited with a non-zero status.",
         });
       }),
@@ -580,6 +583,7 @@ function rejectingHttps(
           command: "git",
           cwd: input.cwd,
           reason,
+          exitCode: 128,
           detail: "Git command exited with a non-zero status.",
         });
       }),
@@ -864,6 +868,229 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
 );
 
+it.effect("never discards a destination occupied before Git starts", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const tracker = yield* ProjectCloneTracker.make;
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "preparation-" }),
+    );
+    const projectId = ProjectId.make("fresh");
+    const destinationPath = path.join(parent, "occupied");
+    const note = path.join(destinationPath, "notes");
+    yield* tracker.start(
+      {
+        projectId,
+        title: "clone",
+        destinationPath,
+        remoteUrl: CLONE_URLS.url,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+      {
+        createProject: () =>
+          Effect.gen(function* () {
+            yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+            yield* fs.writeFileString(note, "mine");
+          }).pipe(Effect.orDie),
+        onCloned: () => Effect.void,
+      },
+    );
+    yield* tracker.stream.pipe(
+      Stream.takeUntil((items) => items[0]?.phase === "failed"),
+      Stream.runDrain,
+    );
+    const deleted = yield* tracker.discardAfter(
+      projectId,
+      () =>
+        Effect.succeed({
+          projectId,
+          committed: true,
+          readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+        }),
+      CommandId.make("delete"),
+    );
+    assert.deepEqual(deleted.cloneCleanup, { status: "unknown" });
+    assert.equal(yield* fs.readFileString(note), "mine");
+  }).pipe(Effect.provide(Layer.merge(layer({}), NodeServices.layer))),
+);
+
+it.effect.each(["cancel", "delete"] as const)(
+  "preserves a completed or uncertain clone when its output drain is interrupted by %s",
+  (action) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "drain-" }));
+      for (const outcome of ["success", "unknown", "failure"]) {
+        const projectId = ProjectId.make(outcome);
+        const destinationPath = path.join(parent, outcome);
+        const file = path.join(destinationPath, "notes");
+        const draining = yield* Deferred.make<void>();
+        const git: Partial<GitVcsDriver.GitVcsDriver["Service"]> = {
+          execute: (input) =>
+            Effect.gen(function* () {
+              yield* fs.makeDirectory(path.join(destinationPath, ".git")).pipe(Effect.orDie);
+              yield* fs.writeFileString(file, "mine").pipe(Effect.orDie);
+              if (outcome !== "unknown")
+                yield* input.onProcessExit?.(outcome === "success" ? 0 : 128) ?? Effect.void;
+              yield* Deferred.succeed(draining, undefined);
+              return yield* Effect.never;
+            }),
+        };
+        yield* Effect.gen(function* () {
+          const tracker = yield* ProjectCloneTracker.make;
+          yield* tracker.start(
+            {
+              projectId,
+              title: "clone",
+              destinationPath,
+              remoteUrl: CLONE_URLS.url,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            },
+            { createProject: () => Effect.void, onCloned: () => Effect.void },
+          );
+          yield* Deferred.await(draining);
+          if (action === "cancel") {
+            assert.isTrue(yield* tracker.cancel(projectId));
+            const snapshot = yield* tracker.get(projectId);
+            assert.equal(
+              snapshot?.retryBlocked,
+              outcome === "success"
+                ? "checkout-complete"
+                : outcome === "unknown"
+                  ? "checkout-unknown"
+                  : undefined,
+            );
+            if (outcome !== "failure") {
+              assert.include(snapshot?.error ?? "", "original checkout");
+              assert.isTrue(yield* Effect.isFailure(tracker.retry(projectId)));
+            }
+          }
+          const settled: Array<string | null> = [];
+          const deleted = yield* tracker.discardAfter(
+            projectId,
+            () =>
+              Effect.succeed({
+                projectId,
+                committed: true,
+                readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+                settleCleanup: (status: string | null) =>
+                  Effect.sync(() => {
+                    settled.push(status);
+                  }),
+              }),
+            CommandId.make("delete"),
+          );
+          const expected =
+            outcome === "unknown"
+              ? "unknown"
+              : outcome === "failure" && action === "delete"
+                ? "removed"
+                : null;
+          assert.equal(deleted.cloneCleanup?.status ?? null, expected);
+          assert.deepEqual(settled, [expected]);
+          if (outcome === "failure") assert.isFalse(yield* fs.exists(file));
+          else assert.equal(yield* fs.readFileString(file), "mine");
+        }).pipe(Effect.provide(layer({ git })));
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "leaves new notes in a surviving directory alone after a failed recursive discard",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({
+          directory: HostProcess.Platform.defaultValue() === "linux" ? "/dev/shm" : process.cwd(),
+          prefix: "nested-failure-",
+        }),
+      );
+      for (const mode of HostProcess.Platform.defaultValue() === "linux"
+        ? ["darwin", "entry"]
+        : ["darwin"]) {
+        const projectId = ProjectId.make(mode);
+        const destinationPath = path.join(parent, mode);
+        const src = path.join(destinationPath, "src");
+        const note = path.join(src, "notes.txt");
+        let attempts = 0;
+        const arrive = Effect.gen(function* () {
+          attempts++;
+          yield* fs.writeFileString(note, "mine");
+        });
+        const fileSystem = FileSystem.makeNoop({
+          realPath: fs.realPath,
+          makeDirectory: () => Effect.void,
+          readDirectory: fs.readDirectory,
+          remove: () =>
+            arrive.pipe(
+              Effect.andThen(
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "remove",
+                    pathOrDescriptor: src,
+                  }),
+                ),
+              ),
+            ),
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+          const tracker = yield* ProjectCloneTracker.make.pipe(
+            Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+              ...service,
+              cloneRepository: () => Effect.never,
+            }),
+          );
+          yield* tracker.start(
+            {
+              projectId,
+              title: "clone",
+              destinationPath,
+              remoteUrl: CLONE_URLS.url,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            },
+            { createProject: () => Effect.void, onCloned: () => Effect.void },
+          );
+          yield* Effect.yieldNow;
+          yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+          yield* fs.makeDirectory(src);
+          assert.isTrue(yield* tracker.cancel(projectId));
+          assert.equal((yield* tracker.get(projectId))?.retryBlocked, "cleanup-unknown");
+          assert.isTrue(yield* Effect.isFailure(tracker.retry(projectId)));
+          const deleted = yield* tracker.discardAfter(
+            projectId,
+            () =>
+              Effect.succeed({
+                projectId,
+                committed: true,
+                readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+              }),
+            CommandId.make("delete"),
+          );
+          assert.deepEqual(deleted.cloneCleanup, { status: "unknown" });
+          assert.equal(attempts, 1);
+          assert.equal(yield* fs.readFileString(note), "mine");
+        }).pipe(
+          Effect.provide(
+            layer({
+              fileSystem,
+              baseDir: path.join(parent, "state"),
+              ...(mode === "darwin"
+                ? { darwinExit: () => arrive.pipe(Effect.as(ChildProcessSpawner.ExitCode(1))) }
+                : {}),
+            }),
+          ),
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
   "distinguishes Darwin cwd refusal and vanished cwd from ordinary cleanup failures",
   () =>
@@ -876,13 +1103,15 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           prefix: "darwin-cwd-",
         }),
       );
-      for (const phase of ["refused", "failed", "missing", "spawn", "moved", "arrived"]) {
+      for (const phase of ["refused", "failed", "missing", "spawn", "moved", "arrived", "empty"]) {
         const destinationPath = path.join(parent, phase);
         const moved = destinationPath + "-moved";
         let calls = 0;
         const darwinExit = () =>
           Effect.gen(function* () {
             calls++;
+            if (phase === "empty")
+              yield* fs.remove(path.join(destinationPath, ".git"), { recursive: true });
             if (phase === "arrived")
               yield* fs.writeFileString(path.join(destinationPath, "arrived"), "mine");
             if (phase === "missing" || phase === "moved") yield* fs.rename(destinationPath, moved);
@@ -908,15 +1137,23 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
           assert.equal(calls, 1);
           assert.equal(
             SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
-            phase === "failed" || phase === "spawn" ? "failed" : "unknown",
+            phase === "empty" ? "failed" : "unknown",
           );
           if (phase === "arrived")
             assert.equal(yield* fs.readFileString(path.join(destinationPath, "arrived")), "mine");
-          assert.isTrue(
-            yield* fs.exists(
-              path.join(phase === "missing" || phase === "moved" ? moved : destinationPath, ".git"),
-            ),
+          assert.equal(
+            SourceControlRepositoryService.cleanupVerifiedEmpty(error),
+            phase === "empty",
           );
+          if (phase !== "empty")
+            assert.isTrue(
+              yield* fs.exists(
+                path.join(
+                  phase === "missing" || phase === "moved" ? moved : destinationPath,
+                  ".git",
+                ),
+              ),
+            );
         }).pipe(Effect.provide(layer({ baseDir: path.join(parent, "state"), darwinExit })));
       }
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -931,7 +1168,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       const parent = yield* fs.realPath(
         yield* fs.makeTempDirectoryScoped({ prefix: "discard-failure-" }),
       );
-      for (const phase of ["unchanged", "arrived", "unreadable", "during", "recreated"]) {
+      for (const phase of ["empty", "unchanged", "arrived", "unreadable", "during", "recreated"]) {
         const destinationPath = path.join(parent, phase);
         const added = path.join(destinationPath, "arrived");
         let calls = 0;
@@ -955,6 +1192,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
           remove: (file) =>
             Effect.gen(function* () {
               calls++;
+              if (phase === "empty") yield* fs.remove(file, { recursive: true });
               if (phase === "recreated" && calls === 1) return yield* fs.remove(file);
               if (phase === "arrived" || phase === "recreated")
                 yield* fs.writeFileString(added, "mine");
@@ -974,7 +1212,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
           );
           assert.equal(
             SourceControlRepositoryService.cleanupFailureStatus(error, "failed"),
-            phase === "unchanged" ? "failed" : "unknown",
+            phase === "empty" ? "failed" : "unknown",
             phase,
           );
           assert.equal(calls, phase === "recreated" ? 2 : 1);

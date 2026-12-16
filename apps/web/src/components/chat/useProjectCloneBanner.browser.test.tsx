@@ -3,29 +3,47 @@ import {
   EnvironmentAuthorizationError,
   AuthOrchestrationOperateScope,
   ProjectId,
+  type ProjectCloneSnapshot,
   ProjectMutationError,
   CommandId,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
-import { expect, it, vi } from "vite-plus/test";
+import { createContext, use } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { render } from "../../../test/render";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
+import { ProjectCloneToastCoordinator } from "../ProjectCloneToastCoordinator";
 import { ToastProvider } from "../ui/toast";
 import { ComposerBannerStack } from "./ComposerBannerStack";
 import { useProjectCloneBanner } from "./useProjectCloneBanner";
 
 vi.mock("../../state/projectClones", () => ({
-  useProjectClone: () => ({
-    destinationPath: "/workspace/demo",
-    phase: "cancelled",
-    error: "Cleanup could not remove the partial checkout.",
-  }),
+  useProjectClone: () => use(CloneContext),
+  useEnvironmentProjectClones: () => [use(CloneContext)],
+  useProjectCloneToastHolds: () => new Set(),
+  isProjectCloneToastSilenced: () => false,
+  unsilenceProjectCloneToasts: () => {},
 }));
+vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({ environments: [{ environmentId: "test" }] }),
+}));
+vi.mock("../../hooks/useHandleNewThread", () => ({ useNewThreadHandler: () => () => {} }));
+
+const cancelled = {
+  projectId: ProjectId.make("demo"),
+  destinationPath: "/workspace/demo",
+  startedAt: "2026-01-01T10:00:00.000Z",
+  sequence: 1,
+  phase: "cancelled",
+  error: "Cleanup could not remove the partial checkout.",
+} as const;
+const CloneContext = createContext<Partial<ProjectCloneSnapshot>>(cancelled);
+
 const removal = vi.hoisted(() => ({ command: vi.fn(), release: vi.fn(), status: vi.fn() }));
 vi.mock("../../state/entities", () => ({ waitForProjectRemoval: async () => true }));
 vi.mock("../../state/projects", () => ({
@@ -52,6 +70,107 @@ function Banner() {
     </>
   );
 }
+
+function Toast() {
+  return (
+    <ToastProvider>
+      <ProjectCloneToastCoordinator />
+      <ConfirmDialogHost />
+    </ToastProvider>
+  );
+}
+
+const guidance = "Cleanup could not be verified. Check the original checkout before cloning again.";
+
+describe.each([
+  ["banner", Banner],
+  ["toast", Toast],
+] as const)("%s clone status", (_surface, View) => {
+  it.each(["failed", "cancelled"] as const)(
+    "shows recovery guidance without Retry after reconnecting to a %s clone",
+    async (phase) => {
+      await using _screen = await render(
+        <CloneContext
+          value={{ ...cancelled, phase, retryBlocked: "cleanup-unknown", error: guidance }}
+        >
+          <View />
+        </CloneContext>,
+      );
+      await expect.element(page.getByText(guidance)).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      await page.getByRole("button", { name: "Remove project" }).click();
+      const dialog = page.getByRole("alertdialog");
+      await expect
+        .element(dialog.getByText("Path: /workspace/demo", { exact: false }))
+        .toBeVisible();
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+    },
+  );
+
+  it("clears an existing Retry when only the cleanup outcome changes", async () => {
+    const failed = { ...cancelled, phase: "failed" } as const;
+    await using screen = await render(
+      <CloneContext value={failed}>
+        <View />
+      </CloneContext>,
+    );
+    const retry = page.getByRole("button", { name: "Retry" });
+    await expect.element(retry).toBeVisible();
+    await screen.rerender(
+      <CloneContext value={{ ...failed, retryBlocked: "cleanup-unknown", sequence: 2 }}>
+        <View />
+      </CloneContext>,
+    );
+    await expect.element(retry).not.toBeInTheDocument();
+    await expect.element(page.getByRole("button", { name: "Remove project" })).toBeVisible();
+  });
+
+  it.each(["checkout-complete", "checkout-unknown"] as const)(
+    "offers manual guidance when a %s snapshot has no error message",
+    async (retryBlocked) => {
+      await using _screen = await render(
+        <CloneContext value={{ ...cancelled, retryBlocked, error: null }}>
+          <View />
+        </CloneContext>,
+      );
+      await expect
+        .element(
+          page.getByText("Retry is unavailable. Check the original checkout before continuing."),
+        )
+        .toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps Retry after verified cancellation", async () => {
+    await using _screen = await render(
+      <CloneContext value={{ ...cancelled, error: null }}>
+        <View />
+      </CloneContext>,
+    );
+    await expect.element(page.getByRole("button", { name: "Retry" })).toBeVisible();
+  });
+});
+
+it("shows new recovery guidance after a retryable toast was dismissed", async () => {
+  await using screen = await render(
+    <CloneContext value={cancelled}>
+      <Toast />
+    </CloneContext>,
+  );
+  await page.getByRole("button", { name: "Dismiss notification" }).click();
+  const retry = page.getByRole("button", { name: "Retry" });
+  await expect.element(retry).not.toBeInTheDocument();
+  await screen.rerender(
+    <CloneContext
+      value={{ ...cancelled, sequence: 2, retryBlocked: "cleanup-unknown", error: guidance }}
+    >
+      <Toast />
+    </CloneContext>,
+  );
+  await expect.element(page.getByText(guidance)).toBeVisible();
+  await expect.element(retry).not.toBeInTheDocument();
+});
 
 it("shows a cleanup failure alongside the cancelled clone", async () => {
   await using screen = await render(<Banner />);
