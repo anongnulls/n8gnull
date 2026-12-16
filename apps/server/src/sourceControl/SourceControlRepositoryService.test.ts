@@ -2745,3 +2745,233 @@ it.effect("publish succeeds with status remote_added when the local repo has no 
     ),
   );
 });
+
+it.effect.each([
+  "before write",
+  "after write",
+  "completed",
+  "retry",
+  "parallel",
+  "moved",
+  "tracked",
+  "interrupted",
+] as const)("protects a direct clone from conflicting checkout owners (%s)", (phase) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    const destinationPath = path.join(parent, "clone");
+    const input = {
+      projectId: ProjectId.make("old"),
+      title: "empty",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      destinationPath,
+      remoteUrl: CLONE_URLS.url,
+    };
+    const entered = Deferred.makeUnsafe<void>();
+    const gate = Deferred.makeUnsafe<void>();
+    let launches = 0;
+    const write = fs
+      .makeDirectory(path.join(destinationPath, ".git"))
+      .pipe(
+        Effect.andThen(fs.writeFileString(path.join(destinationPath, "notes"), "new")),
+        Effect.orDie,
+      );
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+      Effect.provide(
+        layer({
+          git: {
+            execute: () =>
+              Effect.gen(function* () {
+                if (++launches > 1) return processOutput();
+                if (phase === "after write" || phase === "completed") yield* write;
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(gate);
+                if (phase === "before write") yield* write;
+                return processOutput();
+              }),
+          },
+        }),
+      ),
+    );
+    const tracker = yield* ProjectCloneTracker.make.pipe(
+      Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+        ...service,
+        cloneRepository: () =>
+          phase === "tracked"
+            ? Effect.never
+            : Effect.fail(
+                new SourceControlRepositoryError({
+                  operation: "cloneRepository",
+                  provider: SourceControlProviderKind.make("unknown"),
+                  detail: "failure",
+                }),
+              ),
+      }),
+    );
+    yield* tracker.start(input, {
+      createProject: () => Effect.void,
+      onCloned: () => Effect.void,
+    });
+    yield* Effect.yieldNow;
+    if (phase === "tracked") {
+      assert.isTrue(yield* Effect.isFailure(service.cloneRepository(input)));
+      assert.equal(launches, 0);
+      assert.isTrue(yield* tracker.cancel(input.projectId));
+      yield* Deferred.succeed(gate, undefined);
+      yield* service.cloneRepository(input);
+      return;
+    }
+    const clone = yield* service.cloneRepository(input).pipe(Effect.forkChild);
+    yield* Deferred.await(entered);
+    try {
+      if (phase === "completed") {
+        yield* Deferred.succeed(gate, undefined);
+        yield* Fiber.join(clone);
+      }
+      if (phase === "interrupted") {
+        yield* Fiber.interrupt(clone);
+        yield* service.cloneRepository(input);
+        assert.equal(launches, 2);
+        return;
+      }
+      if (phase === "after write") {
+        const pin = yield* Effect.acquireRelease(
+          Effect.promise(() => verifiedFiles.openPinnedDirectory(destinationPath)),
+          (pin) => Effect.promise(() => pin.close()),
+        );
+        assert.isTrue(yield* Effect.isFailure(service.discardClone(destinationPath, pin.identity)));
+      }
+      if (phase === "parallel") {
+        assert.isTrue(yield* Effect.isFailure(service.cloneRepository(input)));
+        const child = path.join(destinationPath, "nested");
+        assert.isTrue(
+          yield* Effect.isFailure(
+            tracker.start(
+              { ...input, projectId: ProjectId.make("nested"), destinationPath: child },
+              { createProject: () => Effect.void, onCloned: () => Effect.void },
+            ),
+          ),
+        );
+        assert.isFalse(yield* fs.exists(child));
+        assert.equal(launches, 1);
+      } else if (phase === "moved" && HostProcess.Platform.defaultValue() !== "win32") {
+        const moved = path.join(parent, "renamed");
+        yield* fs.rename(destinationPath, moved);
+        const child = path.join(moved, "child");
+        assert.isTrue(
+          yield* Effect.isFailure(service.cloneRepository({ ...input, destinationPath: child })),
+        );
+        assert.isFalse(yield* fs.exists(child));
+        yield* fs.rename(moved, destinationPath);
+      } else if (phase === "retry") {
+        assert.isTrue(yield* Effect.isFailure(tracker.retry(input.projectId)));
+        assert.equal((yield* tracker.get(input.projectId))?.retryBlocked, "cleanup-unknown");
+      } else {
+        const result = yield* tracker.discardAfter(
+          input.projectId,
+          () =>
+            Effect.succeed({
+              projectId: input.projectId,
+              committed: true,
+              readProject: Effect.succeed({ workspaceRoot: destinationPath }),
+            }),
+          CommandId.make("delete"),
+        );
+        assert.deepEqual(result.cloneCleanup, { status: "unknown" });
+      }
+    } finally {
+      yield* Deferred.succeed(gate, undefined);
+    }
+    yield* Fiber.join(clone);
+    if (phase === "before write" || phase === "after write" || phase === "completed")
+      assert.equal(yield* fs.readFileString(path.join(destinationPath, "notes")), "new");
+    else yield* service.cloneRepository(input);
+  }).pipe(
+    Effect.provideService(
+      SourceControlRepositoryService.CloneFilesystemAccess,
+      Effect.succeed("full"),
+    ),
+    Effect.provide(NodeServices.layer),
+  ),
+);
+
+it.effect("does not start an empty check after a timed-out removal returns an error", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({
+        directory: HostProcess.Platform.defaultValue() === "linux" ? "/dev/shm" : process.cwd(),
+      }),
+    );
+    const destinationPath = path.join(parent, "clone");
+    const entered = Deferred.makeUnsafe<void>();
+    const gate = Deferred.makeUnsafe<void>();
+    const released = Deferred.makeUnsafe<void>();
+    let late = false;
+    let lateOpens = 0;
+    const open = verifiedFiles.openPinnedDirectory;
+    const spy = vi
+      .spyOn(verifiedFiles, "openPinnedDirectory")
+      .mockImplementation(async (...args) => {
+        if (late) lateOpens++;
+        const pin = await open(...args);
+        return {
+          ...pin,
+          close: async () => {
+            await pin.close();
+            if (args[1] === true) Deferred.doneUnsafe(released, Effect.void);
+          },
+        };
+      });
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+    const projectId = ProjectId.make("late-error");
+    const service = yield* SourceControlRepositoryService.SourceControlRepositoryService.pipe(
+      Effect.provide(
+        layer({
+          baseDir: path.join(parent, "state"),
+          darwinExit: () =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(gate);
+              late = true;
+              return ChildProcessSpawner.ExitCode(1);
+            }),
+        }),
+      ),
+    );
+    const tracker = yield* ProjectCloneTracker.make.pipe(
+      Effect.provideService(SourceControlRepositoryService.SourceControlRepositoryService, {
+        ...service,
+        cloneRepository: () => Effect.never,
+      }),
+    );
+    yield* tracker.start(
+      {
+        projectId,
+        title: "clone",
+        destinationPath,
+        remoteUrl: CLONE_URLS.url,
+        createdAt: "2026-01-01T00:00:00.000Z",
+      },
+      { createProject: () => Effect.void, onCloned: () => Effect.void },
+    );
+    yield* Effect.yieldNow;
+    yield* fs.makeDirectory(path.join(destinationPath, ".git"));
+    const cancel = yield* tracker.cancel(projectId).pipe(Effect.forkChild);
+    yield* Deferred.await(entered);
+    yield* TestClock.adjust("6 seconds");
+    yield* Deferred.succeed(gate, undefined);
+    yield* Fiber.join(cancel);
+    yield* Deferred.await(released);
+    assert.equal((yield* tracker.get(projectId))?.retryBlocked, "cleanup-unknown");
+    assert.equal(lateOpens, 0);
+  }).pipe(
+    Effect.provideService(
+      SourceControlRepositoryService.CloneFilesystemAccess,
+      Effect.succeed("full"),
+    ),
+    Effect.provide(NodeServices.layer),
+  ),
+);

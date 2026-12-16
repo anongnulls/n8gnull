@@ -24,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Semaphore from "effect/Semaphore";
+import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -262,14 +263,21 @@ export interface EventSinkV2Shape {
     readonly error: string;
   }) => Effect.Effect<CommandReceiptStore.CommandReceiptV2, EventSinkV2Error>;
   readonly readProjectReceipt: CommandReceiptStore.CommandReceiptStoreV2Shape["getProjectByCommandId"];
+  /** Before a project command's external writes, reject IDs owned by thread commands. */
+  readonly checkProjectCommandReceipt: (
+    commandId: CommandId,
+  ) => Effect.Effect<
+    Option.Option<CommandReceiptStore.ProjectCommandReceiptV2>,
+    CommandReceiptStore.CommandReceiptStoreV2Error | string
+  >;
   readonly commitProjectCommand: (input: {
     readonly commandId: CommandId;
     readonly projectId: ProjectId;
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly event: UnsequencedProjectEvent;
-    /** Runs before a new command commits, outside the transaction; a failure commits nothing. */
-    readonly beforeCommit?: Effect.Effect<void, unknown>;
+    /** Runs outside the transaction for new commands. Reservations last through commit. */
+    readonly beforeCommit?: Effect.Effect<void, unknown, Scope.Scope>;
     readonly cloneCleanupDestination?: string;
     readonly deletionCascade?: ProjectDeletionCascade;
     /** A read-only filesystem check just before SQLite commits a new project root. */
@@ -980,6 +988,16 @@ const layerBase: Layer.Layer<
 
     const usedByThreadCommand = (commandId: CommandId) =>
       Effect.fail(`Command ${commandId} was already used by a thread command.` as const);
+    const checkProjectCommandReceipt = Effect.fnUntraced(function* (commandId: CommandId) {
+      const existing = yield* commandReceipts.getProjectByCommandId(commandId);
+      if (
+        Option.isNone(existing) &&
+        Option.isSome(yield* commandReceipts.getByCommandId(commandId))
+      ) {
+        return yield* usedByThreadCommand(commandId);
+      }
+      return existing;
+    });
     const existingProjectReceipt = (commandId: CommandId) =>
       commandReceipts.getProjectByCommandId(commandId).pipe(
         Effect.flatMap(
@@ -1064,14 +1082,11 @@ const layerBase: Layer.Layer<
         if (beforeCommit === undefined) return yield* commit;
         return yield* beforeCommitLane.withPermit(
           Effect.gen(function* () {
-            const existing = yield* commandReceipts.getProjectByCommandId(input.commandId);
+            const existing = yield* checkProjectCommandReceipt(input.commandId);
             if (Option.isSome(existing)) return { receipt: existing.value, committed: false };
-            if (Option.isSome(yield* commandReceipts.getByCommandId(input.commandId))) {
-              return yield* usedByThreadCommand(input.commandId);
-            }
             yield* beforeCommit;
             return yield* commit;
-          }),
+          }).pipe(Effect.scoped),
         );
       },
     );
@@ -1307,6 +1322,7 @@ const layerBase: Layer.Layer<
 
     return EventSinkV2.of({
       readProjectReceipt: commandReceipts.getProjectByCommandId,
+      checkProjectCommandReceipt,
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
       write: (input) =>

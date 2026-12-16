@@ -75,6 +75,16 @@ describe("agentWorkingDirectories", () => {
       { sourceThreadId: "thread", sourceItemId: `item-${commands.length}` },
     );
 
+  it("only follows a shell option bundle containing lowercase c", () => {
+    expect(
+      directories(
+        'bash -ecx "cd /work/selected"',
+        'bash -ex "cd /work/no-script"',
+        'bash -eCx "cd /work/uppercase"',
+      ),
+    ).toEqual(["/work/selected"]);
+  });
+
   it("lists the folders commands above the reply changed into, the latest first", () => {
     expect(
       directories(

@@ -32,7 +32,13 @@ import {
 } from "@t3tools/contracts";
 
 import * as ServerConfig from "../config.ts";
-import { cleanupPending, cleanupPendingAtPath } from "../project/PendingCloneCleanup.ts";
+import {
+  cleanupPending,
+  cleanupPendingAtPath,
+  ownsCleanup,
+  reserveCloneDestination,
+  tryReserveCleanup,
+} from "../project/PendingCloneCleanup.ts";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
@@ -123,6 +129,7 @@ export class SourceControlRepositoryService extends Context.Service<
     /** The caller owns the directory pin through all retries and cleanup. */
     readonly prepareClone: (
       input: SourceControlCloneRepositoryInput,
+      claimOwner?: Scope.Closeable,
     ) => Effect.Effect<SourceControlPreparedClone, SourceControlRepositoryError, Scope.Scope>;
     readonly cloneRepository: (
       input: SourceControlCloneRepositoryInput,
@@ -136,6 +143,7 @@ export class SourceControlRepositoryService extends Context.Service<
       destinationPath: string,
       destinationIdentity: string,
       signal?: AbortSignal,
+      reservation?: () => void,
     ) => Effect.Effect<void, SourceControlRepositoryError>;
     readonly publishRepository: (
       input: SourceControlPublishRepositoryInput,
@@ -631,6 +639,7 @@ export const make = Effect.gen(function* () {
     input: SourceControlCloneRepositoryInput,
     expected?: string,
     release?: "background",
+    claimOwner?: Scope.Closeable | "direct",
   ) {
     const destinationPath = yield* normalizeDestinationPath(input.destinationPath);
     let repository: SourceControlRepositoryInfo | null = null;
@@ -659,6 +668,22 @@ export const make = Effect.gen(function* () {
     // Keep the original inode pinned across Git, postchecks and recovery,
     // even on filesystems where birth time falls back to mutable ctime.
     yield* checkAvailable(destinationPath, expected);
+    // Reserve before opening or creating any folder. Direct WS and MCP
+    // calls own their reservation across both transports. A tracked Git
+    // launch uses the existing reservation from project registration.
+    const reservation = claimOwner
+      ? yield* reserveCloneDestination(
+          destinationPath,
+          claimOwner === "direct" ? undefined : claimOwner,
+        )
+      : null;
+    const conflict = () =>
+      new CloneDestinationUnconfirmed({
+        operation: "cloneRepository",
+        provider,
+        detail: "The clone destination is already in use.",
+      });
+    if (claimOwner && !reservation) return yield* conflict();
     const pin = yield* acquireDestination(destinationPath, "cloneRepository", expected, release);
     const entries = yield* fileSystem.readDirectory(pin.directory, { recursive: false });
     if (entries.length > 0) {
@@ -670,6 +695,7 @@ export const make = Effect.gen(function* () {
     }
 
     yield* checkAvailable(destinationPath, pin.identity);
+    if (reservation && !reservation.bind(pin.identity)) return yield* conflict();
     return {
       destinationPath,
       destinationIdentity: pin.identity,
@@ -857,7 +883,12 @@ export const make = Effect.gen(function* () {
     // preparation gives us no claim on the contents of that destination.
     // Keep this pin through the final public name check. Its release must
     // neither postpone that decision nor hold up an interrupted request.
-    const prepared = yield* prepareClone(input, options?.destinationIdentity, "background").pipe(
+    const prepared = yield* prepareClone(
+      input,
+      options?.destinationIdentity,
+      "background",
+      options?.destinationIdentity === undefined ? "direct" : undefined,
+    ).pipe(
       Effect.onExit((exit) =>
         Exit.isFailure(exit) ? (options?.onCheckoutUnconfirmed ?? Effect.void) : Effect.void,
       ),
@@ -907,6 +938,7 @@ export const make = Effect.gen(function* () {
     destinationPath: string,
     destinationIdentity: string,
     signal?: AbortSignal,
+    reservation?: () => void,
   ) {
     const normalized = yield* normalizeDestinationPath(destinationPath);
     const unconfirmed = (cause?: unknown) =>
@@ -916,6 +948,15 @@ export const make = Effect.gen(function* () {
         detail: "The clone destination could not be verified during cleanup.",
         cause,
       });
+    // Tracker calls transfer a live reservation from before deletion.
+    // Other service callers must acquire the same exclusion themselves.
+    const release =
+      reservation ??
+      (yield* Effect.acquireRelease(tryReserveCleanup(normalized, destinationIdentity), (release) =>
+        release ? Effect.sync(release) : Effect.void,
+      ));
+    if (!release || !ownsCleanup(release, normalized, destinationIdentity))
+      return yield* unconfirmed();
     // A caller can stop waiting during a native removal. Finish only the
     // in-flight operation; never start another batch on a late read.
     const stillActive = Effect.suspend(() =>
@@ -999,7 +1040,8 @@ export const make = Effect.gen(function* () {
           !isSourceControlRepositoryError(cause) ||
           cleanupFailureStatus(cause, "failed") !== "unknown",
         (cause) =>
-          verifyEmpty.pipe(
+          stillActive.pipe(
+            Effect.andThen(verifyEmpty),
             Effect.andThen(
               Effect.fail(
                 new CloneCleanupEmpty({
@@ -1015,7 +1057,7 @@ export const make = Effect.gen(function* () {
     );
     yield* stillActive;
     yield* verifyEmpty;
-  });
+  }, Effect.scoped);
 
   const publishRepository = Effect.fn("SourceControlRepositoryService.publishRepository")(
     function* (input: SourceControlPublishRepositoryInput) {
@@ -1114,8 +1156,8 @@ export const make = Effect.gen(function* () {
         mapRepositoryError("lookupRepository", input.provider),
       );
     }),
-    prepareClone: Effect.fnUntraced(function* (input) {
-      return yield* prepareClone(input).pipe(
+    prepareClone: Effect.fnUntraced(function* (input, owner) {
+      return yield* prepareClone(input, undefined, undefined, owner).pipe(
         mapRepositoryError(
           "cloneRepository",
           input.provider ?? SourceControlProviderKind.make("unknown"),
@@ -1147,11 +1189,13 @@ export const make = Effect.gen(function* () {
       );
     }),
     verifyCloneDestination,
-    discardClone: Effect.fnUntraced(function* (destinationPath, destinationIdentity, signal) {
-      return yield* discardClone(destinationPath, destinationIdentity, signal).pipe(
-        mapRepositoryError("discardClone", SourceControlProviderKind.make("unknown")),
-      );
-    }),
+    discardClone: Effect.fnUntraced(
+      function* (destinationPath, destinationIdentity, signal, reservation) {
+        return yield* discardClone(destinationPath, destinationIdentity, signal, reservation).pipe(
+          mapRepositoryError("discardClone", SourceControlProviderKind.make("unknown")),
+        );
+      },
+    ),
     publishRepository: Effect.fnUntraced(function* (input) {
       return yield* publishRepository(input).pipe(
         mapRepositoryError("publishRepository", input.provider),

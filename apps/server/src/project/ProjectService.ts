@@ -50,7 +50,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
-import { cleanupPending, cleanupPendingAtPath } from "./PendingCloneCleanup.ts";
+import { cleanupPending, cleanupPendingAtPath, reserveProjectRoot } from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
@@ -469,7 +469,7 @@ export const make = Effect.gen(function* () {
       // Runs under the same lock before the command first commits. A failure commits nothing,
       // so a retry runs it again, while a retry of a committed command skips it.
       readonly beforeCommit?:
-        | Effect.Effect<void, ProjectOperationError | SourceControlRepositoryError>
+        | Effect.Effect<void, ProjectOperationError | SourceControlRepositoryError, Scope.Scope>
         | undefined;
       readonly verifyWorkspaceRoot?: Effect.Effect<void, ProjectServiceError> | undefined;
       readonly cloneCleanupDestination?: string | undefined;
@@ -481,8 +481,8 @@ export const make = Effect.gen(function* () {
     const dispatchError = (cause: unknown) =>
       new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
     const workspaceRoot = initial.type === "project.delete" ? undefined : initial.workspaceRoot;
-    // Existing receipts skip both callbacks. A new root must be available
-    // before settings are written and still available when the transaction commits.
+    // Replays skip both callbacks. For a new command reserve the physical root
+    // before writing settings and hold it until the sink finishes the transaction.
     let refusal: ProjectInvalidError | undefined;
     const requireAvailable = (pending: boolean) => {
       if (!pending) return Effect.void;
@@ -498,9 +498,14 @@ export const make = Effect.gen(function* () {
         ? undefined
         : cleanupPendingAtPath(workspaceRoot).pipe(Effect.flatMap(requireAvailable));
     const beforeCommit =
-      available === undefined
+      workspaceRoot === undefined
         ? options.beforeCommit
-        : available.pipe(Effect.andThen(options.beforeCommit ?? Effect.void));
+        : Effect.acquireRelease(reserveProjectRoot(workspaceRoot), (release) =>
+            release === null ? Effect.void : Effect.sync(release),
+          ).pipe(
+            Effect.flatMap((release) => requireAvailable(release === null)),
+            Effect.andThen(options.beforeCommit ?? Effect.void),
+          );
     // Resolve aliases first. No additional filesystem waits may follow the
     // clone validator's final checks of the pinned checkout and selected root.
     const verifyWorkspaceRoot =
@@ -721,9 +726,32 @@ export const make = Effect.gen(function* () {
             // A cleared project default inherits the machine's setting again.
             if (input.defaultModelSelection === null) delete entry.defaultModelSelection;
             if (input.defaultThreadEnvMode === null) delete entry.defaultThreadEnvMode;
-            return serverSettings.updateSettings({
-              projectSettingsOverrides: { [projectId]: entry },
-            });
+            // The reservation excludes new cleanups, but an existing one can
+            // move onto the selected path while settings are being written.
+            return Effect.acquireRelease(
+              serverSettings.updateSettings({
+                projectSettingsOverrides: { [projectId]: entry },
+              }),
+              (saved, exit) =>
+                Exit.isSuccess(exit)
+                  ? Effect.void
+                  : serverSettings
+                      .updateSettings(
+                        {
+                          projectSettingsOverrides: {
+                            [projectId]: projectSettingsOverrides[projectId] ?? null,
+                          },
+                        },
+                        { projectId, written: saved.projectSettingsOverrides[projectId] },
+                      )
+                      .pipe(
+                        Effect.catch(() =>
+                          Effect.logWarning(
+                            "Could not restore project defaults after a failed command.",
+                          ),
+                        ),
+                      ),
+            );
           }),
           Effect.asVoid,
           Effect.mapError(
@@ -742,7 +770,7 @@ export const make = Effect.gen(function* () {
       // Normalizing a missing root can create directories. Resolve any
       // existing command receipt before allowing that filesystem change.
       if (input.createWorkspaceRootIfMissing) {
-        const previous = yield* eventSink.readProjectReceipt(input.commandId).pipe(
+        const previous = yield* eventSink.checkProjectCommandReceipt(input.commandId).pipe(
           Effect.mapError(
             (cause) =>
               new ProjectOperationError({
@@ -998,7 +1026,8 @@ export const make = Effect.gen(function* () {
       // A requested folder can be a symlink in the checkout. Only select a
       // real directory below the repository, excluding Git's own metadata.
       const nested =
-        selectsCloneSubdirectory(subdirectory) && !path.isAbsolute(subdirectory)
+        selectsCloneSubdirectory(subdirectory, yield* HostProcess.Platform) &&
+        !path.isAbsolute(subdirectory)
           ? path.resolve(checkout, subdirectory)
           : null;
       const selected =

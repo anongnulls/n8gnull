@@ -42,7 +42,7 @@ import {
 } from "../workspace/darwinDirectory.ts";
 import { nativeDirectoryWarning } from "../workspace/nativeDirectorySupport.ts";
 import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
-import { cleanupPending, cleanupPendingAtPath, reserveCleanup } from "./PendingCloneCleanup.ts";
+import { cleanupPending, finishCheckout, tryReserveCleanup } from "./PendingCloneCleanup.ts";
 import type { ProjectConflictError } from "./ProjectService.ts";
 import { cutGraphemes } from "./WorktreeSetupTracker.ts";
 
@@ -128,7 +128,10 @@ const checkNativeCloneSupport = Effect.fnUntraced(function* (
   subdirectory: string | null | undefined,
 ) {
   const platform = yield* HostProcess.Platform;
-  if (platform !== "win32" && !(platform === "darwin" && selectsCloneSubdirectory(subdirectory)))
+  if (
+    platform !== "win32" &&
+    !(platform === "darwin" && selectsCloneSubdirectory(subdirectory, platform))
+  )
     return;
   const warning = nativeDirectoryWarning(platform);
   if (warning) {
@@ -287,6 +290,7 @@ export const make = Effect.gen(function* () {
   ) {
     const current = (yield* Ref.get(clones)).get(projectId);
     if (!current) return;
+    finishCheckout(current.destinationScope);
     if (outcome !== "partial") yield* releaseClaim(current.destinationScope);
     const retryBlocked =
       outcome === "unknown"
@@ -573,7 +577,9 @@ export const make = Effect.gen(function* () {
             detail: "Cleanup is still in progress at the clone destination.",
           });
         const destinationScope = yield* Scope.fork(destinations);
-        const preparation = repositories.prepareClone(input).pipe(Scope.provide(destinationScope));
+        const preparation = repositories
+          .prepareClone(input, destinationScope)
+          .pipe(Scope.provide(destinationScope));
         const ready = retrying
           ? preparation.pipe(
               Effect.timeoutOrElse({ duration: "5 seconds", orElse: inspectionTimeout }),
@@ -626,18 +632,18 @@ export const make = Effect.gen(function* () {
 
   // Keep the original pin and reservation until all pending work settles
   // even when a caller has already received an unconfirmed outcome.
-  const discard = Effect.fnUntraced(function* (tracked: TrackedClone, reserved = false) {
+  const discard = Effect.fnUntraced(function* (
+    tracked: TrackedClone,
+    reserved?: (() => void) | null,
+  ) {
     const { destinationPath, destinationIdentity } = tracked.input;
-    if (
-      !reserved &&
-      (cleanupPending(destinationPath, destinationIdentity) ||
-        (yield* cleanupPendingAtPath(destinationPath)))
-    )
-      return yield* unconfirmed();
+    const release =
+      reserved ??
+      (yield* tryReserveCleanup(destinationPath, destinationIdentity, tracked.destinationScope));
+    if (!release) return yield* unconfirmed();
     const signal = yield* Effect.abortSignal;
-    const release = reserveCleanup(destinationPath, destinationIdentity);
     const worker = yield* repositories
-      .discardClone(destinationPath, destinationIdentity, signal)
+      .discardClone(destinationPath, destinationIdentity, signal, release)
       .pipe(
         Effect.ensuring(Effect.sync(release)),
         Effect.forkIn(cloneScope, { uninterruptible: true }),
@@ -835,25 +841,28 @@ export const make = Effect.gen(function* () {
         // the action lock, and never broaden a refused grant after deletion.
         const partial = tracked.cleanup !== "removed" && !tracked.checkoutComplete;
         let blocked: "unknown" | "refused" | null = "refused";
-        let releaseReservation: (() => void) | undefined;
-        if (tracked.cleanup === "unknown" || cleanupPending(destinationPath, destinationIdentity))
-          blocked = "unknown";
+        let reserved: (() => void) | null = null;
+        yield* Effect.addFinalizer(() => Effect.sync(() => reserved?.()));
+        if (tracked.cleanup === "unknown") blocked = "unknown";
         else if (partial) {
-          blocked = (yield* cleanupPendingAtPath(destinationPath).pipe(Effect.interruptible))
-            ? "unknown"
-            : yield* inspectDestination(destinationPath, destinationIdentity).pipe(
-                Effect.match({
-                  onSuccess: () => null,
-                  onFailure: (error) =>
-                    SourceControlRepositoryService.cleanupFailureStatus(error, "refused"),
-                }),
-              );
-          // Cover the gap between the deletion commit and starting the worker.
-          if (blocked === null)
-            releaseReservation = yield* Effect.acquireRelease(
-              Effect.sync(() => reserveCleanup(destinationPath, destinationIdentity)),
-              (release) => Effect.sync(release),
+          blocked = yield* inspectDestination(destinationPath, destinationIdentity).pipe(
+            Effect.match({
+              onSuccess: () => null,
+              onFailure: (error) =>
+                SourceControlRepositoryService.cleanupFailureStatus(error, "refused"),
+            }),
+          );
+          // Reserve after authorization and before commit. A direct clone
+          // admitted during inspection also invalidates the old attempt.
+          if (blocked === null) {
+            reserved = yield* tryReserveCleanup(
+              destinationPath,
+              destinationIdentity,
+              tracked.destinationScope,
+              true,
             );
+            if (!reserved) blocked = "unknown";
+          }
         }
         const receipt = yield* deletion(partial ? destinationPath : undefined);
         // A replay can return the same project ID after a different clone
@@ -865,12 +874,14 @@ export const make = Effect.gen(function* () {
         let report: CleanupReport | undefined;
         // A completed checkout's retention timer can also expire during deletion.
         if (after && after.cleanup !== "removed" && !after.checkoutComplete) {
-          // discardClone reopens and checks the identity again before removal.
+          // Transfer the reservation to the worker before starting removal.
+          const reservation = reserved;
+          if (after.cleanup !== "unknown" && blocked === null) reserved = null;
           const status =
             after.cleanup === "unknown"
               ? "unknown"
               : (blocked ??
-                (yield* discard(tracked, true).pipe(
+                (yield* discard(tracked, reservation).pipe(
                   Effect.provideService(
                     SourceControlRepositoryService.CloneFilesystemAccess,
                     Effect.succeed([destinationPath]),
@@ -898,7 +909,6 @@ export const make = Effect.gen(function* () {
             );
           }
         }
-        releaseReservation?.();
         yield* clearRetention(tracked.destinationScope);
         yield* remove(projectId, tracked.destinationScope);
         if (receipt.settleCleanup) yield* receipt.settleCleanup(report?.status ?? null);

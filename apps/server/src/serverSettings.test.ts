@@ -1502,6 +1502,33 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
+  it.effect("restores only defaults still owned by a failed project write", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const projectId = ProjectId.make("project-rollback");
+      const action = (name: string) => ({
+        id: "action",
+        name,
+        command: "echo action",
+        icon: "play" as const,
+        runOnWorktreeCreate: false,
+      });
+      const written = { defaultProjectScripts: [action("Failed")], defaultAutoPull: true };
+      const newer = {
+        defaultProjectScripts: [action("Newer")],
+        defaultThreadEnvMode: "worktree" as const,
+      };
+      yield* service.updateSettings({
+        projectSettingsOverrides: { [projectId]: { ...written, ...newer } },
+      });
+      yield* service.updateSettings(
+        { projectSettingsOverrides: { [projectId]: null } },
+        { projectId, written },
+      );
+      assert.deepEqual((yield* service.getSettings).projectSettingsOverrides[projectId], newer);
+    }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
+  );
+
   it.effect("sets one MCP server in a project's overrides and keeps the rest of the entry", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;

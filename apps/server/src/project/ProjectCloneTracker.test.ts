@@ -146,6 +146,7 @@ describe("ProjectCloneTracker", () => {
   it.effect.each([
     { platform: "darwin", subdirectory: "app" },
     { platform: "darwin", subdirectory: "./app" },
+    { platform: "darwin", subdirectory: "git~1" },
     { platform: "win32", subdirectory: "app" },
     { platform: "win32", subdirectory: "." },
   ] as const)(

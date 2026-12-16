@@ -16,9 +16,11 @@ import {
   ServerSettingsError,
   SourceControlProviderKind,
   SourceControlRepositoryError,
+  ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -45,7 +47,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as verifiedFiles from "../workspace/verifiedFiles.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { reserveCleanup } from "./PendingCloneCleanup.ts";
+import { reserveCleanup, tryReserveCleanup } from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
@@ -591,6 +593,9 @@ it.layer(layerTest)("ProjectService", (it) => {
       yield* fileSystem.makeDirectory(path.join(checkout, ".git"));
       assert.equal(yield* finish("metadata", ".git"), checkout);
       if (!(yield* HostProcess.isWindows)) {
+        const ordinary = path.join(checkout, "git~1");
+        yield* fileSystem.makeDirectory(ordinary);
+        assert.equal(yield* finish("ordinary", "git~1"), ordinary);
         const outside = yield* fileSystem.makeTempDirectoryScoped({ prefix: "project-outside-" });
         yield* fileSystem.symlink(outside, path.join(checkout, "alias"));
         assert.equal(yield* finish("link", "alias"), checkout);
@@ -1792,6 +1797,158 @@ it.effect.each(["at registration", "before commit", "through an aliased child"])
     }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
+it.effect.each(["create", "update"] as const)(
+  "keeps settings and the project row together when cleanup races %s",
+  (operation) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const checkout = path.join(parent, "checkout");
+      yield* fs.makeDirectory(checkout);
+      const pin = yield* pinCheckout(checkout);
+      const workspaceRoot = (yield* HostProcess.isWindows) ? checkout : path.join(parent, "alias");
+      if (workspaceRoot !== checkout) yield* fs.symlink(checkout, workspaceRoot);
+      const sink = yield* EventSink.EventSinkV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projectId = ProjectId.make("settings-race");
+      const commandId = CommandId.make("settings-race");
+      const script = {
+        id: "action",
+        name: "Action",
+        command: "echo action",
+        icon: "play" as const,
+        runOnWorktreeCreate: false,
+      };
+      const previousRoot = path.join(parent, "previous");
+      const reserve = tryReserveCleanup(checkout, pin.identity);
+      if (operation === "update") {
+        yield* (yield* ProjectService.make).create({
+          commandId: CommandId.make("initial-create"),
+          projectId,
+          title: "Previous",
+          workspaceRoot: previousRoot,
+          scripts: [{ ...script, command: "echo previous" }],
+        });
+      }
+      let attempted = false;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          // Simulate cleanup starting after the settings write but before SQL.
+          updateSettings: (patch) =>
+            settings.updateSettings(patch).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  attempted = true;
+                  const release = yield* reserve;
+                  release?.();
+                  assert.isNull(release);
+                }),
+              ),
+            ),
+        }),
+      );
+      const previous = (yield* settings.getSettings).projectSettingsOverrides[projectId];
+      const input = { projectId, title: "New", workspaceRoot, commandId, scripts: [script] };
+      const apply = operation === "create" ? service.create(input) : service.update(input);
+      const release = yield* Effect.acquireRelease(reserve, (release) =>
+        Effect.sync(() => release?.()),
+      );
+      assert.isNotNull(release);
+      assert.equal((yield* Effect.flip(apply))._tag, "ProjectInvalidError");
+      assert.deepEqual((yield* settings.getSettings).projectSettingsOverrides[projectId], previous);
+      assert.equal(
+        Option.getOrUndefined(yield* service.getById(projectId))?.workspaceRoot,
+        operation === "create" ? undefined : previousRoot,
+      );
+      assert.isTrue(Option.isNone(yield* sink.readProjectReceipt(commandId)));
+      release?.();
+
+      assert.equal((yield* apply).workspaceRoot, workspaceRoot);
+      assert.isTrue(attempted);
+      const saved = (yield* settings.getSettings).projectSettingsOverrides[projectId];
+      assert.deepEqual(saved?.defaultProjectScripts, [script]);
+      assert.isTrue(Option.isSome(yield* sink.readProjectReceipt(commandId)));
+      const after = yield* reserve;
+      assert.isNotNull(after);
+      after?.();
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
+it.effect.each(["create", "update", "later edit"] as const)(
+  "preserves settings on a late %s refusal when a pending checkout moves",
+  (scenario) =>
+    Effect.gen(function* () {
+      if (yield* HostProcess.isWindows) return;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const checkout = path.join(parent, "checkout");
+      const workspaceRoot = path.join(parent, "moved");
+      yield* fs.makeDirectory(checkout);
+      const pin = yield* pinCheckout(checkout);
+      const release = reserveCleanup(checkout, pin.identity);
+      yield* Effect.addFinalizer(() => Effect.sync(release));
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const projectId = ProjectId.make("late-refusal");
+      const previous = { defaultThreadEnvMode: "worktree" as const };
+      if (scenario !== "create") {
+        yield* (yield* ProjectService.make).create({
+          projectId,
+          title: "Previous",
+          workspaceRoot: path.join(parent, "previous"),
+          commandId: CommandId.make("previous"),
+        });
+        yield* settings.updateSettings({ projectSettingsOverrides: { [projectId]: previous } });
+      }
+      const later = { defaultAutoPull: true };
+      let moved = false;
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(ServerSettings.ServerSettingsService, {
+          ...settings,
+          updateSettings: (...args) =>
+            settings.updateSettings(...args).pipe(
+              Effect.tap(() =>
+                Effect.gen(function* () {
+                  if (moved) return;
+                  yield* fs.rename(checkout, workspaceRoot).pipe(Effect.orDie);
+                  moved = true;
+                  if (scenario === "later edit") {
+                    yield* settings.updateSettings({
+                      projectSettingsOverrides: { [projectId]: later },
+                    });
+                  }
+                }),
+              ),
+            ),
+        }),
+      );
+      const input = {
+        projectId,
+        workspaceRoot,
+        title: "New",
+        commandId: CommandId.make("move"),
+        scripts: [
+          {
+            id: "action",
+            name: "Action",
+            command: "echo new",
+            icon: "play" as const,
+            runOnWorktreeCreate: false,
+          },
+        ],
+      };
+      const apply = scenario === "create" ? service.create(input) : service.update(input);
+      assert.equal((yield* Effect.flip(apply))._tag, "ProjectInvalidError");
+      assert.isTrue(moved);
+      assert.deepEqual(
+        (yield* settings.getSettings).projectSettingsOverrides[projectId],
+        scenario === "create" ? undefined : scenario === "later edit" ? later : previous,
+      );
+    }).pipe(Effect.provide(layerProjectServiceDependencies)),
+);
+
 it.effect("rolls back a registration if pending clone cleanup starts during beforeCommit", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
@@ -2074,7 +2231,7 @@ it.effect("never creates a planned project root inside pending cleanup, even on 
   }).pipe(Effect.provide(layerProjectServiceDependencies)),
 );
 
-it.effect.each(["moved", "redirected", "rejected", "other project", "other operation"] as const)(
+it.effect.each(["moved", "redirected", "rejected", "other project", "update", "thread"] as const)(
   "checks the original receipt before creating any directory on %s replay",
   (scenario) =>
     Effect.gen(function* () {
@@ -2114,6 +2271,19 @@ it.effect.each(["moved", "redirected", "rejected", "other project", "other opera
       } else if (scenario === "other project") {
         assert.equal(
           (yield* Effect.flip(service.create({ ...replay, projectId: other })))._tag,
+          "ProjectOperationError",
+        );
+      } else if (scenario === "thread") {
+        const commandId = CommandId.make("thread-archive");
+        yield* (yield* EventSink.EventSinkV2).commitRejectedCommand({
+          commandId,
+          threadId: ThreadId.make("thread"),
+          commandType: "thread.archive",
+          rejectedAt: yield* DateTime.now,
+          error: "rejected",
+        });
+        assert.equal(
+          (yield* Effect.flip(service.create({ ...replay, projectId: other, commandId })))._tag,
           "ProjectOperationError",
         );
       } else {

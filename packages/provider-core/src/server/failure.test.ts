@@ -45,6 +45,15 @@ it("redacts credentials and URL secrets from provider failures", () => {
   assert.notInclude(failure.message, "sk-abcdefghijklmnop");
 });
 
+it("keeps punctuation after removing URL credentials, queries and fragments", () => {
+  for (const suffix of [")", ".", ";", "!", "?", "),", "!?"]) {
+    const failure = makeProviderFailure({
+      message: `Failed at https://user:pass@example.test/path?query=value#section${suffix}`,
+    });
+    assert.equal(failure.message, `Failed at https://example.test/path${suffix}`);
+  }
+});
+
 it("redacts credentials whose key names end in a credential word", () => {
   const failure = makeProviderFailure({
     code: '{"refresh_token":"code value"}',

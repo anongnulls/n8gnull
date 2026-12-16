@@ -356,6 +356,36 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+type RestoreProjectDefaults = {
+  readonly projectId: ProjectId;
+  readonly written: ProjectSettingsOverrides | undefined;
+};
+
+// A failed project transaction can race a newer settings edit. Compare each
+// changed default under the settings writer lock, preserving all other edits.
+function projectSettingsPatch(
+  current: ServerSettings,
+  patch: ServerSettingsPatch,
+  restore?: RestoreProjectDefaults,
+): ServerSettingsPatch {
+  if (!restore) return patch;
+  const { projectId, written } = restore;
+  const previous = patch.projectSettingsOverrides?.[projectId];
+  const entry = { ...current.projectSettingsOverrides[projectId] };
+  for (const key of [
+    "defaultProjectScripts",
+    "defaultModelSelection",
+    "defaultThreadEnvMode",
+    "defaultAutoPull",
+  ] as const) {
+    if (Equal.equals(previous?.[key], written?.[key]) || !Equal.equals(entry[key], written?.[key]))
+      continue;
+    if (previous?.[key] === undefined) delete entry[key];
+    else Object.assign(entry, { [key]: previous[key] });
+  }
+  return { projectSettingsOverrides: { [projectId]: Object.keys(entry).length ? entry : null } };
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -370,6 +400,7 @@ export class ServerSettingsService extends Context.Service<
 
     readonly updateSettings: (
       patch: ServerSettingsPatch,
+      restore?: RestoreProjectDefaults,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
 
     readonly updateProviderInstance: (
@@ -437,9 +468,14 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
-    updateSettings: (patch) =>
+    updateSettings: (patch, restore) =>
       updateTestSettings((currentSettings) =>
-        Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+        Effect.succeed(
+          applyServerSettingsPatch(
+            currentSettings,
+            projectSettingsPatch(currentSettings, patch, restore),
+          ),
+        ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateTestSettings((currentSettings) =>
@@ -1505,8 +1541,12 @@ const make = Effect.gen(function* () {
   };
 
   const updateAndPersistSettings = (
-    patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    requested: ServerSettingsPatch,
+    update: (
+      current: ServerSettings,
+      patch: ServerSettingsPatch,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    restore?: RestoreProjectDefaults,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1518,13 +1558,14 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
+        const patch = projectSettingsPatch(current, requested, restore);
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const updated = withoutRedirectedSecrets(
           current,
           withEchoedObservabilityUrls(
             current,
-            withEchoedSecretReferences(current, yield* update(current)),
+            withEchoedSecretReferences(current, yield* update(current, patch)),
           ),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
@@ -1745,11 +1786,14 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
-    updateSettings: (patch) =>
-      updateAndPersistSettings(patch, (current) =>
-        ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-          Effect.as(applyServerSettingsPatch(current, patch)),
-        ),
+    updateSettings: (patch, restore) =>
+      updateAndPersistSettings(
+        patch,
+        (current, updated) =>
+          ensureSecretProviderWritesAllowed(updated, settingsPath).pipe(
+            Effect.as(applyServerSettingsPatch(current, updated)),
+          ),
+        restore,
       ),
     updateProviderInstance: (mutation, patch = {}) =>
       updateAndPersistSettings(patch, (current) =>
