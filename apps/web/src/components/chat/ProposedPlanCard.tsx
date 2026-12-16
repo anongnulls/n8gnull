@@ -160,6 +160,16 @@ export const ProposedPlanCard = memo(function ProposedPlanCard({
       setIsSavingToWorkspace(false);
       if (result._tag === "Success") {
         setIsSaveDialogOpen(false);
+        if (result.value.pathChanged) {
+          setLastSavePath("");
+          toastManager.add({
+            type: "warning",
+            timeout: 0,
+            title: gt`Plan written, but the saved file could not be verified`,
+            description: gt`Check the contents and location of ${{ path: result.value.relativePath }} before saving again.`,
+          });
+          return;
+        }
         toastManager.add({
           type: "success",
           title: gt`Plan saved to workspace`,

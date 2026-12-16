@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 
-import { ProjectFaviconPath, ReceivedProjectIcon } from "./project.ts";
+import { ProjectFaviconPath, ProjectReadFileError, ReceivedProjectIcon } from "./project.ts";
 
 const decodeFaviconPath = Schema.decodeUnknownEffect(ProjectFaviconPath);
 
@@ -55,4 +55,30 @@ effectIt.effect("an icon kind from a newer server shows the default icon", () =>
     const broken = yield* Effect.exit(decodeReceivedIcon({ kind: "emoji" }));
     assert.strictEqual(broken._tag, "Failure");
   }),
+);
+
+const encodeReadError = Schema.encodeEffect(ProjectReadFileError);
+const decodeReadError = Schema.decodeUnknownEffect(ProjectReadFileError);
+
+effectIt.effect(
+  "round-trips an optional hard-link hint without changing the existing read failure",
+  () =>
+    Effect.gen(function* () {
+      const input = {
+        cwd: "/workspace",
+        relativePath: "notes.txt",
+        failure: "operation_failed",
+        operation: "open",
+      } as const;
+      const encoded = yield* encodeReadError(
+        new ProjectReadFileError({ ...input, hardLinked: true }),
+      );
+      const decoded = yield* decodeReadError(encoded);
+      assert.strictEqual(decoded.hardLinked, true);
+      assert.strictEqual(decoded.failure, "operation_failed");
+      assert.strictEqual(decoded.operation, "open");
+      const plain = yield* encodeReadError(new ProjectReadFileError(input));
+      assert.isFalse("hardLinked" in plain);
+      assert.isUndefined((yield* decodeReadError(plain)).hardLinked);
+    }),
 );

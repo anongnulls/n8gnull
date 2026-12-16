@@ -4,11 +4,14 @@ import {
   PROJECT_TRACKED_FOLDERS_MAX,
   ProjectId,
   type Project,
+  type ProjectCloneCleanup,
+  type ProjectCleanupStatus,
   type ProjectCreatePayload,
   type ProjectTrackedFolder,
   type ProjectUpdatePayload,
   type ProjectSnapshot,
   type ThreadId,
+  type SourceControlRepositoryError,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -18,16 +21,20 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
+import type { ProjectCommandReceiptV2 } from "../orchestration-v2/CommandReceiptStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as LegacyV1ThreadImporter from "../orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -44,8 +51,20 @@ import * as ServerSettings from "../serverSettings.ts";
 import { deletedProjectOverridePatch } from "../provider/ProjectSettingsOverrideSweep.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import {
+  cleanupPendingNow,
+  cleanupPendingAtPath,
+  reserveProjectRoot,
+} from "./PendingCloneCleanup.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
+import { selectsCloneSubdirectory } from "./cloneSubdirectory.ts";
 import { makeIsWorktreeContainer } from "./worktreeContainer.ts";
+import {
+  isMissingOrDisallowedDirectory,
+  namedCheckoutMatches,
+  namedDirectoryMatches,
+  openPinnedDirectory,
+} from "../workspace/verifiedFiles.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import {
   discoverFolders,
@@ -111,7 +130,11 @@ export class ProjectNotEmptyError extends Schema.TaggedError<ProjectNotEmptyErro
 /** A change the project's rules refuse, such as an invalid script ID: the caller's input is wrong, nothing failed. */
 export class ProjectInvalidError extends Schema.TaggedError<ProjectInvalidError>()(
   "ProjectInvalidError",
-  { projectId: ProjectId, detail: Schema.String },
+  {
+    projectId: ProjectId,
+    detail: Schema.String,
+    reason: Schema.optionalKey(Schema.Literal("clone-attempt-changed")),
+  },
 ) {
   override get message(): string {
     return this.detail;
@@ -159,14 +182,41 @@ export class ProjectService extends Context.Service<
     readonly update: (input: ProjectUpdateInput) => Effect.Effect<Project, ProjectServiceError>;
     /**
      * Settles a freshly cloned project on its folder: `subdirectory` when the checkout has it,
-     * the checkout itself otherwise.
+     * the checkout itself otherwise. Returns the root accepted by the new commit.
      */
-    readonly finishClone: (input: {
-      readonly projectId: ProjectId;
-      readonly workspaceRoot: string;
-      readonly subdirectory: string | null;
-    }) => Effect.Effect<Project, ProjectServiceError>;
+    readonly finishClone: (
+      input: {
+        readonly projectId: ProjectId;
+        readonly attemptId: string;
+        readonly workspaceRoot: string;
+        readonly destinationIdentity: string;
+        readonly subdirectory: string | null;
+      },
+      verifyDestination: Effect.Effect<void, SourceControlRepositoryError>,
+    ) => Effect.Effect<string, ProjectServiceError | SourceControlRepositoryError>;
+    /** Return a previous deletion result without planning or committing a command. */
+    readonly readDeletionReceipt: (
+      input: ProjectDeleteInput,
+    ) => Effect.Effect<Option.Option<Project>, ProjectServiceError>;
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
+    readonly getCleanupStatus: (
+      projectId: ProjectId,
+    ) => Effect.Effect<ProjectCleanupStatus, ProjectOperationError>;
+    /** Only a newly committed deletion may cancel a live clone. */
+    readonly deleteWithStatus: (
+      input: ProjectDeleteInput,
+      cloneCleanupDestination?: string,
+    ) => Effect.Effect<
+      {
+        readonly projectId: ProjectId;
+        readonly readProject: Effect.Effect<Project, ProjectServiceError>;
+        readonly committed: boolean;
+        readonly settleCleanup?: (
+          status: ProjectCloneCleanup["status"] | null,
+        ) => Effect.Effect<void>;
+      },
+      ProjectServiceError
+    >;
     readonly getById: (
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
@@ -420,14 +470,57 @@ export const make = Effect.gen(function* () {
     refine?: (
       current: ProjectStore.ProjectRow | undefined,
     ) => Effect.Effect<ProjectCommand | null, ProjectServiceError>,
-    // Runs under the same lock just before the command first commits; a failure commits nothing,
-    // so a retry runs it again, while a retry of a committed command skips it.
-    beforeCommit?: Effect.Effect<void, ProjectOperationError>,
+    options: {
+      // Runs under the same lock before the command first commits. A failure commits nothing,
+      // so a retry runs it again, while a retry of a committed command skips it.
+      readonly beforeCommit?:
+        | Effect.Effect<void, ProjectOperationError | SourceControlRepositoryError, Scope.Scope>
+        | undefined;
+      readonly verifyWorkspaceRoot?: Effect.Effect<void, ProjectServiceError> | undefined;
+      readonly cloneCleanupDestination?: string | undefined;
+      readonly deletionCascade?: EventSink.ProjectDeletionCascade;
+    } = {},
   ) {
     const { projectId } = initial;
+    const { cloneCleanupDestination, deletionCascade } = options;
     const dispatchError = (cause: unknown) =>
       new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
     const workspaceRoot = initial.type === "project.delete" ? undefined : initial.workspaceRoot;
+    // Replays skip both callbacks. For a new command reserve the physical root
+    // before writing settings and hold it until the sink finishes the transaction.
+    let refusal: ProjectInvalidError | undefined;
+    const requireAvailable = (pending: boolean) => {
+      if (!pending) return Effect.void;
+      refusal = new ProjectInvalidError({
+        projectId,
+        detail:
+          "This folder overlaps a clone being removed. Wait for cleanup to finish and try again.",
+      });
+      return Effect.fail(refusal);
+    };
+    const available =
+      workspaceRoot === undefined
+        ? undefined
+        : cleanupPendingAtPath(workspaceRoot).pipe(Effect.flatMap(requireAvailable));
+    const beforeCommit =
+      workspaceRoot === undefined
+        ? options.beforeCommit
+        : Effect.acquireRelease(reserveProjectRoot(workspaceRoot), (release) =>
+            release === null ? Effect.void : Effect.sync(release),
+          ).pipe(
+            Effect.flatMap((release) => requireAvailable(release === null)),
+            Effect.andThen(options.beforeCommit ?? Effect.void),
+          );
+    // Resolve aliases first. No additional filesystem waits may follow the
+    // clone validator's final checks of the pinned checkout and selected root.
+    const verifyWorkspaceRoot =
+      available === undefined || workspaceRoot === undefined
+        ? options.verifyWorkspaceRoot
+        : available.pipe(
+            Effect.andThen(options.verifyWorkspaceRoot ?? Effect.void),
+            Effect.andThen(cleanupPendingNow(workspaceRoot)),
+            Effect.flatMap(requireAvailable),
+          );
     const planAndCommit = Effect.gen(function* () {
       const project = Option.getOrUndefined(yield* readRow(projectId, { includeDeleted: true }));
       let command = initial;
@@ -456,7 +549,7 @@ export const make = Effect.gen(function* () {
         now,
       });
       if (Result.isSuccess(planned)) {
-        const { receipt } = yield* Effect.uninterruptible(
+        return yield* Effect.uninterruptible(
           Effect.gen(function* () {
             const committedCommand = yield* eventSink.commitProjectCommand({
               commandId: command.commandId,
@@ -465,6 +558,9 @@ export const make = Effect.gen(function* () {
               acceptedAt: now,
               event: planned.success,
               ...(beforeCommit === undefined ? {} : { beforeCommit }),
+              ...(cloneCleanupDestination === undefined ? {} : { cloneCleanupDestination }),
+              ...(deletionCascade === undefined ? {} : { deletionCascade }),
+              ...(verifyWorkspaceRoot === undefined ? {} : { verifyWorkspaceRoot }),
             });
             if (
               committedCommand.committed &&
@@ -478,7 +574,6 @@ export const make = Effect.gen(function* () {
             return committedCommand;
           }),
         );
-        return { receipt };
       }
       const receipt = yield* eventSink.commitRejectedProjectCommand({
         commandId: command.commandId,
@@ -487,7 +582,7 @@ export const make = Effect.gen(function* () {
         rejectedAt: now,
         error: encodeProjectCommandRejection(planned.failure),
       });
-      return { receipt };
+      return { receipt, committed: false };
     });
     const outcome = yield* projectLocks
       .withLock(
@@ -499,13 +594,29 @@ export const make = Effect.gen(function* () {
               planAndCommit,
             ),
       )
-      .pipe(Effect.mapError(dispatchError));
-    if (outcome === null) return;
+      .pipe(
+        Effect.mapError((cause) =>
+          refusal !== undefined && cause._tag === "EventSinkWriteError" && cause.cause === refusal
+            ? refusal
+            : dispatchError(cause),
+        ),
+      );
+    if (outcome === null) return false;
     if ("refused" in outcome) return yield* Effect.failCause(outcome.refused);
-    const { receipt } = outcome;
-    if (receipt.projectId !== projectId || receipt.commandType !== initial.type) {
+    yield* validateReceipt(outcome.receipt, projectId, initial.type);
+    return outcome.committed;
+  }, withCommandMetrics);
+
+  const validateReceipt = Effect.fnUntraced(function* (
+    receipt: ProjectCommandReceiptV2,
+    projectId: ProjectId,
+    commandType: ProjectCommand["type"],
+  ) {
+    const dispatchError = (cause: unknown) =>
+      new ProjectOperationError({ operation: "dispatch-project-command", projectId, cause });
+    if (receipt.projectId !== projectId || receipt.commandType !== commandType) {
       return yield* dispatchError(
-        `Command ${initial.commandId} was already used by ${receipt.commandType} for ${receipt.projectId}.`,
+        `Command ${receipt.commandId} was already used by ${receipt.commandType} for ${receipt.projectId}.`,
       );
     }
     // Retries re-plan against their own effects; the first receipt determines the outcome.
@@ -527,7 +638,7 @@ export const make = Effect.gen(function* () {
           rejection ?? receipt.error ?? "The command was previously rejected.",
         );
     }
-  }, withCommandMetrics);
+  });
 
   const readCommitted = Effect.fn("ProjectService.readCommitted")(function* (projectId: ProjectId) {
     const row = yield* readRow(projectId, { includeDeleted: true });
@@ -604,41 +715,64 @@ export const make = Effect.gen(function* () {
     input.defaultThreadEnvMode === undefined &&
     input.autoPull === undefined
       ? Effect.void
-      : serverSettings.getSettings.pipe(
-          // A patch replaces the project's whole entry, so its other overrides are carried over.
-          Effect.flatMap(({ projectSettingsOverrides }) => {
-            const entry = {
-              ...projectSettingsOverrides[projectId],
-              ...(input.scripts === undefined ? {} : { defaultProjectScripts: input.scripts }),
-              ...(input.defaultModelSelection == null
-                ? {}
-                : { defaultModelSelection: input.defaultModelSelection }),
-              ...(input.defaultThreadEnvMode == null
-                ? {}
-                : { defaultThreadEnvMode: input.defaultThreadEnvMode }),
-              ...(input.autoPull === undefined ? {} : { defaultAutoPull: input.autoPull }),
-            };
-            // A cleared project default inherits the machine's setting again.
-            if (input.defaultModelSelection === null) delete entry.defaultModelSelection;
-            if (input.defaultThreadEnvMode === null) delete entry.defaultThreadEnvMode;
-            return serverSettings.updateSettings({
-              projectSettingsOverrides: { [projectId]: entry },
-            });
-          }),
-          Effect.asVoid,
-          Effect.mapError(
-            (cause) =>
-              new ProjectOperationError({
-                operation: "dispatch-project-command",
-                projectId,
-                cause,
-              }),
-          ),
-        );
+      : serverSettings
+          .saveProjectDefaults(projectId, {
+            ...(input.scripts === undefined ? {} : { defaultProjectScripts: input.scripts }),
+            ...(input.defaultModelSelection === undefined
+              ? {}
+              : { defaultModelSelection: input.defaultModelSelection ?? undefined }),
+            ...(input.defaultThreadEnvMode === undefined
+              ? {}
+              : { defaultThreadEnvMode: input.defaultThreadEnvMode ?? undefined }),
+            ...(input.autoPull === undefined ? {} : { defaultAutoPull: input.autoPull }),
+          })
+          .pipe(
+            Effect.flatMap((undo) =>
+              Effect.addFinalizer((exit) =>
+                Exit.isSuccess(exit) &&
+                Predicate.hasProperty(exit.value, "committed") &&
+                exit.value.committed === true
+                  ? Effect.void
+                  : undo.pipe(
+                      Effect.catch(() =>
+                        Effect.logWarning(
+                          "Could not restore project defaults after a failed command.",
+                        ),
+                      ),
+                    ),
+              ),
+            ),
+            Effect.mapError(
+              (cause) =>
+                new ProjectOperationError({
+                  operation: "dispatch-project-command",
+                  projectId,
+                  cause,
+                }),
+            ),
+          );
 
   const create: ProjectService["Service"]["create"] = Effect.fn("ProjectService.create")(
     function* (input) {
       yield* rejectWslSharePath(input.projectId, input.workspaceRoot);
+      // Normalizing a missing root can create directories. Resolve any
+      // existing command receipt before allowing that filesystem change.
+      if (input.createWorkspaceRootIfMissing) {
+        const previous = yield* eventSink.checkProjectCommandReceipt(input.commandId).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProjectOperationError({
+                operation: "read-project",
+                projectId: input.projectId,
+                cause,
+              }),
+          ),
+        );
+        if (Option.isSome(previous)) {
+          yield* validateReceipt(previous.value, input.projectId, "project.create");
+          return yield* readCommitted(input.projectId);
+        }
+      }
       const workspaceRoot = yield* normalizeWorkspaceRoot({
         projectId: input.projectId,
         workspaceRoot: input.workspaceRoot,
@@ -664,18 +798,32 @@ export const make = Effect.gen(function* () {
           trackedFolders,
         },
         undefined,
-        saveProjectSettings(input.projectId, {
-          scripts: input.scripts,
-          defaultModelSelection: input.defaultModelSelection,
-        }),
+        {
+          beforeCommit: saveProjectSettings(input.projectId, {
+            scripts: input.scripts,
+            defaultModelSelection: input.defaultModelSelection,
+          }),
+        },
       );
       yield* projectEnrichment.invalidate([workspaceRoot]);
       return yield* readCommitted(input.projectId);
     },
   );
 
-  const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
-    function* (input) {
+  type UpdateWithCloneChecks = (
+    input: ProjectUpdateInput,
+    clone?: {
+      readonly checkout: string;
+      readonly verifyDestination: Effect.Effect<
+        void,
+        SourceControlRepositoryError | ProjectOperationError
+      >;
+      readonly verifyWorkspaceRoot: Effect.Effect<void, ProjectServiceError>;
+    },
+  ) => Effect.Effect<string, ProjectServiceError>;
+
+  const commitUpdate: UpdateWithCloneChecks = Effect.fn("ProjectService.commitUpdate")(
+    function* (input, clone) {
       const existing = yield* readRow(input.projectId);
       if (Option.isNone(existing)) {
         return yield* new ProjectNotFoundError({ projectId: input.projectId });
@@ -715,9 +863,21 @@ export const make = Effect.gen(function* () {
       } as const;
       // Checked against the row under the lock: an update that ran meanwhile may have moved the
       // project's folder or changed what it tracks.
-      yield* commit(
+      const committed = yield* commit(
         command,
         Effect.fnUntraced(function* (current) {
+          if (
+            clone &&
+            (current?.deletedAt !== null ||
+              previousRoot !== clone.checkout ||
+              current.workspaceRoot !== clone.checkout ||
+              workspaceRoot !== input.workspaceRoot)
+          ) {
+            return yield* new ProjectInvalidError({
+              projectId: input.projectId,
+              detail: "The project's folder changed during cloning.",
+            });
+          }
           if (current === undefined || current.deletedAt !== null) return command;
           if (input.expectedMissingWorkspaceRoot !== undefined) {
             const root = yield* fileSystem.stat(current.workspaceRoot).pipe(
@@ -774,40 +934,183 @@ export const make = Effect.gen(function* () {
           );
           return { ...command, trackedFolders };
         }),
-        saveProjectSettings(input.projectId, input),
+        {
+          beforeCommit: clone?.verifyDestination ?? saveProjectSettings(input.projectId, input),
+          verifyWorkspaceRoot: clone?.verifyWorkspaceRoot,
+        },
       );
+      // Replaying an accepted command skips both clone checks and may refer
+      // to a different root. Only a fresh write accepts this checkout.
+      if (clone && !committed) {
+        return yield* new ProjectInvalidError({
+          projectId: input.projectId,
+          detail: "The clone finalization command was already used.",
+        });
+      }
       if (workspaceRoot !== previousRoot || input.faviconPath !== undefined) {
         yield* projectEnrichment.invalidate([previousRoot, workspaceRoot]);
       }
+      return workspaceRoot;
+    },
+  );
+
+  const update: ProjectService["Service"]["update"] = Effect.fn("ProjectService.update")(
+    function* (input) {
+      yield* commitUpdate(input);
       return yield* readCommitted(input.projectId);
     },
   );
 
   const finishClone: ProjectService["Service"]["finishClone"] = Effect.fn(
     "ProjectService.finishClone",
-  )(function* (input) {
-    const nested =
-      input.subdirectory === null ? null : path.join(input.workspaceRoot, input.subdirectory);
-    const inside =
-      nested !== null &&
-      isWithinRoot(path, nested, input.workspaceRoot) &&
-      (yield* fileSystem.stat(nested).pipe(
-        Effect.map((stat) => stat.type === "Directory"),
-        Effect.orElseSucceed(() => false),
-      ));
-    const workspaceRoot = inside ? nested : input.workspaceRoot;
-    yield* projectEnrichment.refreshRepositoryIdentity(workspaceRoot);
-    const project = yield* update({
-      commandId: CommandId.make(`project-clone-done:${input.projectId}`),
-      projectId: input.projectId,
-      workspaceRoot,
+  )(function* (input, verifyDestination) {
+    const { projectId, workspaceRoot: checkout, destinationIdentity, subdirectory } = input;
+    const changed = () =>
+      new ProjectInvalidError({
+        projectId,
+        detail: "The checkout or its project folder changed during cloning.",
+      });
+    const inspectionError = (directory: string) => (cause: unknown) =>
+      new ProjectOperationError({
+        operation: "normalize-workspace",
+        projectId,
+        workspaceRoot: directory,
+        cause,
+      });
+    const open = (directory: string) =>
+      Effect.tryPromise({
+        try: () => openPinnedDirectory(directory),
+        catch: inspectionError(directory),
+      });
+    // A native close may release its descriptor before reporting failure.
+    // Never retry it or propagate a native error that can expose a pathname.
+    const close = (handle: Awaited<ReturnType<typeof openPinnedDirectory>>) =>
+      Effect.tryPromise({
+        try: () => handle.close(),
+        catch: () =>
+          new ProjectOperationError({
+            operation: "normalize-workspace",
+            projectId,
+            cause: "Could not confirm clone directory handle release.",
+          }),
+      });
+    const retain = (directory: string) =>
+      Effect.acquireRelease(open(directory), (handle) =>
+        close(handle).pipe(
+          Effect.catch(() =>
+            Effect.logWarning("Could not release a retained clone directory handle."),
+          ),
+        ),
+      );
+    const verify = (directory: string, matches: () => Promise<boolean>) =>
+      Effect.tryPromise({ try: matches, catch: inspectionError(directory) }).pipe(
+        Effect.flatMap((same) => (same ? Effect.void : Effect.fail(changed()))),
+      );
+
+    yield* Effect.interruptible(verifyDestination);
+    const inspect = Effect.gen(function* () {
+      const original = yield* retain(checkout);
+      if (original.identity !== destinationIdentity) return yield* changed();
+      // A requested folder can be a symlink in the checkout. Only select a
+      // real directory below the repository, excluding Git's own metadata.
+      const nested =
+        selectsCloneSubdirectory(subdirectory, yield* HostProcess.Platform) &&
+        !path.isAbsolute(subdirectory)
+          ? path.resolve(checkout, subdirectory)
+          : null;
+      const selected =
+        nested !== null && nested !== checkout && isWithinRoot(path, nested, checkout)
+          ? yield* retain(nested).pipe(
+              Effect.map((handle) => ({ workspaceRoot: nested, handle })),
+              Effect.catchIf(
+                (error) => isMissingOrDisallowedDirectory(error.cause),
+                () => Effect.succeed(null),
+              ),
+            )
+          : null;
+      const workspaceRoot = selected?.workspaceRoot ?? checkout;
+      const verifyNames = Effect.gen(function* () {
+        yield* verify(checkout, () => namedDirectoryMatches(checkout, destinationIdentity));
+        // Matching both inodes independently can accept a child that moved
+        // back to its old pathname under a replacement checkout.
+        if (selected) {
+          yield* verify(workspaceRoot, () =>
+            namedCheckoutMatches(original, checkout, workspaceRoot, selected.handle),
+          );
+        }
+      });
+      // A pending filesystem promise may still be using the checkout
+      // descriptor after the caller stops waiting.
+      yield* Effect.uninterruptible(verifyNames);
+      return { workspaceRoot, verifyNames };
     });
+    // The tracker masks cancellation after Git succeeds. Let it stop waiting
+    // on inspection, but keep both pins alive until the last read finishes.
+    // Only the waiting caller may enter the protected write transaction.
+    const pins = yield* Scope.make("parallel");
+    const readers = yield* Scope.make("parallel");
+    const worker = yield* Effect.acquireRelease(
+      inspect.pipe(Scope.provide(pins), Effect.forkIn(readers)),
+      (_, exit) =>
+        Scope.close(readers, exit).pipe(
+          Effect.ensuring(Scope.close(pins, exit)),
+          Effect.forkDetach({ startImmediately: true, uninterruptible: true }),
+          Effect.asVoid,
+        ),
+    );
+    const { workspaceRoot, verifyNames } = yield* Fiber.join(worker).pipe(
+      Effect.tap(({ workspaceRoot }) => projectEnrichment.refreshRepositoryIdentity(workspaceRoot)),
+      Effect.interruptible,
+    );
+    // Bound the wait across both protected checks. A timed-out filesystem
+    // read may still own a descriptor. The readers scope waits for it off the
+    // publication lane before releasing the retained directory handles.
+    let deadline: bigint | undefined;
+    const bounded = Effect.fnUntraced(function* <E>(check: Effect.Effect<void, E>) {
+      const now = yield* Clock.monotonicTimeNanos;
+      deadline ??= now + 5_000_000_000n;
+      const timeout = () =>
+        Effect.fail(
+          inspectionError(workspaceRoot)(new Error("Clone destination verification timed out.")),
+        );
+      if (now >= deadline) return yield* timeout();
+      const reader = yield* Effect.forkIn(check, readers, { uninterruptible: true });
+      yield* Fiber.join(reader).pipe(
+        Effect.timeoutOrElse({ duration: deadline - now, orElse: timeout }),
+      );
+      if ((yield* Clock.monotonicTimeNanos) >= deadline) return yield* timeout();
+    });
+    // Finish the temporary traversal and close before entering the write
+    // transaction. Inside it, recheck both names and their relationship.
+    const traverse = Effect.gen(function* () {
+      // The bounded reader runs uninterruptibly from open through close.
+      // Report a failed close before admitting the write.
+      const pin = yield* open(checkout);
+      yield* close(pin);
+      if (pin.identity !== destinationIdentity) return yield* inspectionError(checkout)(changed());
+    });
+    // A response read can fail after commit. The clone worker needs only
+    // the root it verified and committed, never a rehydrated project.
+    const committedRoot = yield* commitUpdate(
+      {
+        // Keep replay protection per attempt. A later clone may legitimately
+        // reuse this project and choose a different subdirectory.
+        commandId: CommandId.make(`project-clone-done:${projectId}:${input.attemptId}`),
+        projectId,
+        workspaceRoot,
+      },
+      {
+        checkout,
+        verifyDestination: bounded(verifyDestination).pipe(Effect.andThen(bounded(traverse))),
+        verifyWorkspaceRoot: bounded(verifyNames),
+      },
+    );
     // The folder was empty when the project was created, so the cached
     // enrichment says "no repository" and clients cannot group it yet.
     yield* projectEnrichment.invalidate([workspaceRoot]);
     yield* projectEnrichment.request(workspaceRoot);
-    return project;
-  });
+    return committedRoot;
+  }, Effect.scoped);
 
   const bootstrap: ProjectService["Service"]["bootstrap"] = Effect.fn("ProjectService.bootstrap")(
     function* (input) {
@@ -821,7 +1124,6 @@ export const make = Effect.gen(function* () {
     input: ProjectDeleteInput,
     threadId: ThreadId,
   ) {
-    yield* legacyImporter.ensureTranscript(threadId);
     const projection = yield* threadProjections.getThreadRecords(
       threadId,
       ["runs", "attempts", "nodes", "runtimeRequests", "subagents", "providerSessions"],
@@ -865,7 +1167,7 @@ export const make = Effect.gen(function* () {
     }
   });
 
-  const deleteChildThreads = Effect.fn("ProjectService.deleteChildThreads")(function* (
+  const listDeletionTargets = Effect.fn("ProjectService.listDeletionTargets")(function* (
     input: ProjectDeleteInput,
   ) {
     const { projectId } = input;
@@ -883,19 +1185,56 @@ export const make = Effect.gen(function* () {
     if (projectThreads.length > 0 && input.force !== true) {
       return yield* new ProjectNotEmptyError({ projectId });
     }
-    // Delete children durably before the project so a failed cascade can be retried.
-    yield* Effect.forEach(
-      projectThreads,
-      (thread) =>
-        threadCommands
-          .withDeletionLock(threadCommands.withLock(thread.id, deleteChildThread(input, thread.id)))
-          .pipe(
-            Effect.mapError(
-              (cause) =>
-                new ProjectOperationError({ operation: "delete-thread", projectId, cause }),
-            ),
-          ),
-      { concurrency: 1, discard: true },
+    return [...new Set(projectThreads.map(({ id }) => id))];
+  });
+
+  const commitDeletion = Effect.fn("ProjectService.commitDeletion")(function* (
+    input: ProjectDeleteInput,
+    threadIds: ReadonlyArray<ThreadId>,
+    cloneCleanupDestination?: string,
+  ) {
+    const { projectId, commandId } = input;
+    const command = { type: "project.delete" as const, projectId, commandId };
+    const prepare = (id: ThreadId) => legacyImporter.ensureTranscript(id);
+    const childError = (cause: unknown) =>
+      new ProjectOperationError({ operation: "delete-thread", projectId, cause });
+    if (cloneCleanupDestination === undefined || threadIds.length === 0) {
+      // Preserve separately retryable child commands for ordinary deletions.
+      yield* Effect.forEach(
+        threadIds,
+        (id) =>
+          threadCommands
+            .withDeletionLock(
+              threadCommands.withLock(
+                id,
+                prepare(id).pipe(Effect.andThen(deleteChildThread(input, id))),
+              ),
+            )
+            .pipe(Effect.mapError(childError)),
+        { concurrency: 1, discard: true },
+      );
+      return yield* commit(command, undefined, { cloneCleanupDestination });
+    }
+
+    // Acquire locks and hydrate legacy threads before opening the transaction.
+    // The sink runs the cascade only after reserving a fresh parent receipt.
+    const deletion = Effect.forEach(threadIds, prepare, { concurrency: 1, discard: true }).pipe(
+      Effect.mapError(childError),
+      Effect.andThen(
+        commit(command, undefined, {
+          cloneCleanupDestination,
+          deletionCascade: {
+            threadIds,
+            run: Effect.forEach(threadIds, (id) => deleteChildThread(input, id), {
+              concurrency: 1,
+              discard: true,
+            }),
+          },
+        }),
+      ),
+    );
+    return yield* threadCommands.withDeletionLock(
+      [...threadIds].sort().reduceRight((work, id) => threadCommands.withLock(id, work), deletion),
     );
   });
 
@@ -918,27 +1257,86 @@ export const make = Effect.gen(function* () {
       ),
     );
 
-  const deleteProject: ProjectService["Service"]["delete"] = Effect.fn("ProjectService.delete")(
-    function* (input) {
-      const { projectId } = input;
-      // Read deleted rows so retries replay receipts and other command ids fail as not found.
-      const existing = yield* readRow(projectId, { includeDeleted: true });
-      if (Option.isNone(existing)) {
-        return yield* new ProjectNotFoundError({ projectId });
-      }
+  const getCleanupStatus = (projectId: ProjectId, commandId?: CommandId) =>
+    projects
+      .getCleanupStatus(projectId, commandId)
+      .pipe(
+        Effect.mapError(
+          (cause) => new ProjectOperationError({ operation: "read-project", projectId, cause }),
+        ),
+      );
 
-      const isFirstDelete = existing.value.deletedAt === null;
-      if (isFirstDelete) {
-        yield* deleteChildThreads(input);
-      }
-      yield* commit({ type: "project.delete", commandId: input.commandId, projectId });
-      if (isFirstDelete) {
-        yield* clearProjectSettingsOverrides(projectId);
-      }
-      yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
-      return yield* readCommitted(projectId);
-    },
-  );
+  const deletionResult = Effect.fn("ProjectService.deletionResult")(function* (
+    input: ProjectDeleteInput,
+  ) {
+    const project = yield* readCommitted(input.projectId);
+    const { cloneCleanup } = yield* getCleanupStatus(input.projectId, input.commandId);
+    return cloneCleanup === null ? project : { ...project, cloneCleanup };
+  });
+
+  const readDeletionReceipt: ProjectService["Service"]["readDeletionReceipt"] = Effect.fn(
+    "ProjectService.readDeletionReceipt",
+  )(function* (input) {
+    const receipt = yield* eventSink.readProjectReceipt(input.commandId).pipe(
+      Effect.mapError(
+        (cause) =>
+          new ProjectOperationError({
+            operation: "read-project",
+            projectId: input.projectId,
+            cause,
+          }),
+      ),
+    );
+    if (
+      Option.isNone(receipt) ||
+      receipt.value.status !== "accepted" ||
+      receipt.value.commandType !== "project.delete" ||
+      receipt.value.projectId !== input.projectId
+    )
+      return Option.none();
+    const project = yield* deletionResult(input);
+    return project.deletedAt === null ? Option.none() : Option.some(project);
+  });
+
+  const deleteWithStatus: ProjectService["Service"]["deleteWithStatus"] = Effect.fn(
+    "ProjectService.deleteWithStatus",
+  )(function* (input, cloneCleanupDestination) {
+    const { projectId } = input;
+    // Read deleted rows so retries replay receipts and other command ids fail as not found.
+    const existing = yield* readRow(projectId, { includeDeleted: true });
+    if (Option.isNone(existing)) {
+      return yield* new ProjectNotFoundError({ projectId });
+    }
+
+    const threadIds = existing.value.deletedAt === null ? yield* listDeletionTargets(input) : [];
+    const committed = yield* commitDeletion(input, threadIds, cloneCleanupDestination);
+    if (committed) {
+      yield* clearProjectSettingsOverrides(projectId);
+    }
+    yield* projectEnrichment.invalidate([existing.value.workspaceRoot]);
+    // Deliver the receipt before the fallible response read. A committed deletion
+    // must release the original clone even when the caller has to retry the read.
+    const readProject = committed ? readCommitted(projectId) : deletionResult(input);
+    if (!committed || cloneCleanupDestination === undefined)
+      return { projectId, readProject, committed };
+    return {
+      projectId,
+      readProject,
+      committed,
+      // If settlement fails, the transaction's unknown outcome still asks the
+      // operator to inspect the checkout without ever granting a second discard.
+      settleCleanup: (status: ProjectCloneCleanup["status"] | null) =>
+        Effect.suspend(() => projects.settleCloneCleanup(projectId, input.commandId, status)).pipe(
+          // Retry only the idempotent write for this original receipt.
+          // Neither replay nor a status read can run filesystem cleanup again.
+          Effect.tapError(() => Effect.yieldNow),
+          Effect.retry({ times: 2 }),
+          Effect.catch(() =>
+            Effect.logWarning("Could not confirm partial clone cleanup.", { projectId }),
+          ),
+        ),
+    };
+  });
 
   const enrichShell = (shell: OrchestrationProjectShell) =>
     projectEnrichment.getAvailable(shell.workspaceRoot).pipe(
@@ -1015,7 +1413,12 @@ export const make = Effect.gen(function* () {
     bootstrap,
     update,
     finishClone,
-    delete: deleteProject,
+    delete: Effect.fn("ProjectService.delete")(function* (input) {
+      return yield* (yield* deleteWithStatus(input)).readProject;
+    }),
+    deleteWithStatus,
+    readDeletionReceipt,
+    getCleanupStatus,
     getById,
     getByWorkspaceRoot,
     workspaceScanDirectory,

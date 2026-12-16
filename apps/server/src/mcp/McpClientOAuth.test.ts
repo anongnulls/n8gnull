@@ -24,6 +24,7 @@ interface TokenRequest {
  */
 const oauthServer = (
   options: {
+    readonly authorizationEndpoint?: string;
     readonly tokenEndpointBase?: string;
     readonly authorizationServer?: string;
     readonly issuer?: string;
@@ -88,7 +89,7 @@ const oauthServer = (
                 }
                 return json(200, {
                   issuer,
-                  authorization_endpoint: `${base}/authorize`,
+                  authorization_endpoint: options.authorizationEndpoint ?? `${base}/authorize`,
                   token_endpoint: `${options.tokenEndpointBase ?? base}/token`,
                   registration_endpoint: `${options.tokenEndpointBase ?? base}/register`,
                   ...(options.basicOnly
@@ -149,6 +150,29 @@ const layer = McpClientOAuth.layer.pipe(
   Layer.provideMerge(ServerSecretStore.layer),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-test-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
+
+it.effect("requests offline consent only on Google authorization hosts", () =>
+  Effect.gen(function* () {
+    const oauth = yield* McpClientOAuth.McpClientOAuth;
+    for (const [host, google] of [
+      ["accounts.google.com", true],
+      ["google.com", true],
+      ["evilgoogle.com", false],
+      ["google.com.evil.example", false],
+    ] as const) {
+      // Only discovery and registration run, both against the local fixture.
+      const mock = yield* oauthServer({ authorizationEndpoint: `https://${host}/authorize` });
+      const { authorizationUrl } = yield* oauth.start({
+        name: "logs",
+        transport: { type: "http", url: mock.url, headers: [] },
+      });
+      const url = new URL(authorizationUrl);
+      assert.strictEqual(url.hostname, host);
+      assert.strictEqual(url.searchParams.get("access_type"), google ? "offline" : null, host);
+      assert.strictEqual(url.searchParams.get("prompt"), google ? "consent" : null, host);
+    }
+  }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
 it.effect("signs a server in, hands sessions its token and refreshes it before it expires", () =>

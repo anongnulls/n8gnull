@@ -23,6 +23,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import type { SourceControlProcessInput } from "@t3tools/source-control-core/server/SourceControlHost";
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
+import { checkedCwdCommand } from "../process/checkedCwd.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
 export interface VcsProcessInput {
@@ -31,8 +32,11 @@ export interface VcsProcessInput {
   readonly args: ReadonlyArray<string>;
   readonly cwd: string;
   readonly spawnCwd?: string;
+  /** macOS pathname pins must also be verified in the child after chdir. */
+  readonly cwdIdentity?: string;
   readonly stdin?: string;
   readonly onStdoutChunk?: (chunk: Uint8Array) => void;
+  readonly consumeStdoutChunk?: ProcessRunner.ProcessRunInput["consumeStdoutChunk"];
   readonly onSpawn?: () => void;
   readonly env?: NodeJS.ProcessEnv;
   readonly allowNonZeroExit?: boolean;
@@ -257,13 +261,20 @@ export const make = Effect.gen(function* () {
     baseError: VcsProcessErrorContext,
   ) {
     let failedExit = false;
+    // Keep Git's environment, error reporting and accounting bound to the
+    // requested executable. Only the child invocation needs the cwd guard.
+    const invocation =
+      hostPlatform === "darwin" && input.cwdIdentity !== undefined
+        ? checkedCwdCommand(hostPlatform, input.cwdIdentity, input.command, input.args)
+        : input;
     const execution = processRunner
       .run({
-        command: input.command,
-        args: input.args,
+        command: invocation.command,
+        args: invocation.args,
         cwd: input.cwd,
         ...(input.spawnCwd !== undefined ? { spawnCwd: input.spawnCwd } : {}),
         ...(input.stdin !== undefined ? { stdin: input.stdin } : {}),
+        consumeStdoutChunk: input.consumeStdoutChunk,
         ...(input.onStdoutChunk !== undefined ? { onStdoutChunk: input.onStdoutChunk } : {}),
         ...(input.onSpawn !== undefined ? { onSpawn: input.onSpawn } : {}),
         env: {
@@ -415,6 +426,7 @@ export const make = Effect.gen(function* () {
     if (
       input.command === "git" &&
       input.operation === CHECKPOINT_CAPTURE_OPERATION &&
+      input.consumeStdoutChunk === undefined &&
       input.onStdoutChunk === undefined
     ) {
       return yield* bounded.pipe(

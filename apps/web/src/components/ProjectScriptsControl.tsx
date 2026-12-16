@@ -25,6 +25,7 @@ import { readEnvironmentScope } from "~/state/session";
 import {
   EMPTY_PROJECT_SCRIPT_INPUT,
   editorRequestForScript,
+  invalidScriptPreview,
   ProjectScriptEditorDialog,
   ScriptIcon,
   type NewProjectScriptInput,
@@ -165,6 +166,11 @@ export default function ProjectScriptsControl({
       previewUrl: fileScript.previewUrl ?? null,
       autoOpenPreview: fileScript.previewUrl ? (fileScript.autoOpenPreview ?? false) : false,
     };
+    const invalid = invalidScriptPreview(payload);
+    if (invalid) {
+      setEditorRequest(invalid);
+      return;
+    }
     const result = await onAddScript(payload);
     if (result._tag !== "Failure" || isAtomCommandInterrupted(result)) return;
 

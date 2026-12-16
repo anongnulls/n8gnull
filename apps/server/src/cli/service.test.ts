@@ -2,6 +2,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Path from "effect/Path";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -12,6 +14,9 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../service/bootService.ts";
+import { runMigrations } from "../persistence/Migrations.ts";
+import { runServicePreflight } from "../service/servicePreflight.ts";
+import { SERVICE_LAUNCHER_PROTOCOL } from "../service/serviceProtocol.ts";
 import { resolveHostCliCommand } from "./invocation.ts";
 import { serviceCommand } from "./service.ts";
 
@@ -60,6 +65,39 @@ function makeTestService(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NetService.layer))("service commands", (it) => {
+  it.effect("repairs the non-default profile that passed preflight in a fresh shell", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      const profile = path.join(home, "custom profile");
+      const databasePath = path.join(profile, "userdata", "statev2.sqlite");
+      yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+      yield* runMigrations().pipe(
+        Effect.provide(NodeSqliteClient.layer({ filename: databasePath })),
+      );
+      expect(
+        runServicePreflight({ databasePath, launcherProtocol: SERVICE_LAUNCHER_PROTOCOL }).status,
+      ).toBe("ready");
+      const { service, installOptions } = makeTestService({ ...status, current: false });
+      const manager = vi
+        .spyOn(BootService, "layer")
+        .mockReturnValue(Layer.succeed(BootService.BootService, service));
+      yield* Command.runWith(serviceCommand, { version: packageJson.version })([
+        "install",
+        "--base-dir",
+        profile,
+      ]).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, {}),
+        Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+      );
+      expect(manager).toHaveBeenCalledWith(expect.objectContaining({ baseDir: profile }));
+      expect(installOptions).toHaveLength(1);
+      expect(yield* fs.exists(path.join(home, ".n8gnull"))).toBe(false);
+    }),
+  );
+
   it.effect.each(
     (["install", "update"] as const).flatMap((command) => [
       {

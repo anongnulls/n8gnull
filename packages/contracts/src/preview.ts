@@ -335,6 +335,8 @@ export type PreviewEvent = typeof PreviewEvent.Type;
 const LocalServerPort = Schema.Int.check(Schema.isGreaterThan(0)).check(Schema.isLessThan(65536));
 
 export const DiscoveredLocalServer = Schema.Struct({
+  /** Per-subscriber result. Passive discovery does not validate any configured URL. */
+  probeStatus: Schema.optionalKey(Schema.Literals(["not-probed", "failed", "succeeded"])),
   host: TrimmedNonEmptyString,
   port: LocalServerPort,
   url: Url,

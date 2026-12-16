@@ -17,6 +17,11 @@ Ensure the following tools are installed before cloning the repository.
 - `curl`, `tar` with `xz` support, and `shasum` or `sha256sum`
 - Network access during initial dependency installation and first terminal WASM build (see [Offline / pre-seeded terminal build](#offline--pre-seeded-terminal-build) to supply Zig and terminal sources locally)
 
+The standard Node.js 26.15.0 build enables the experimental `node:ffi` module by default. No extra flags or `NODE_OPTIONS` are needed. The macOS desktop launcher clears `NODE_OPTIONS`. The server checks its native bindings at startup and warns if the runtime lacks FFI or a permission policy prevents access. Operations that require these checks stop if the bindings are unavailable.
+
+- On macOS, selecting the checkout root (`.`) in an existing empty destination needs no FFI. Creating missing parent directories requires `mkdirat`. Selecting a folder such as `app` inside a cloned repository also requires FFI to verify the folder against the original checkout with `openat`, even when the destination and nested folder already exist.
+- On Windows, workspace saves and clones require `kernel32.dll` bindings to hold directory handles. Use local drive paths without reparse points. Clones also require a filesystem that provides a native file ID for the destination directory.
+
 ### macOS (targets macOS 14 or later)
 
 - Xcode Command Line Tools (`xcode-select --install`) and `sandbox-exec`
@@ -131,6 +136,16 @@ Additional targeted checks (optional):
 
 ## 5. Upgrading and rebuilding
 
+### Protect the profile before upgrading
+
+The first server start can commit database migrations before the app becomes usable. The macOS replacement script keeps the previous app bundle, but it does not save a matching profile. After migration `135_ProjectCloneCleanup`, managed-service preflight blocks a server that supports only migrations through 134. Swapping the bundle back leaves the migrated database and the separately installed service CLI in place. The managed service checks compatibility even when the migration runner would skip a later entry.
+
+1. Find the profile on the **server host**. Check any explicit `--base-dir` or `N8GNULL_HOME` setting. The default is `~/.n8gnull`. If you use a managed service, check `n8gnull service status` and record its CLI and profile.
+2. Quit the app and stop all servers using that profile before upgrading. Keep the service manager from restarting them during backup and recovery.
+3. Save a private, consistent copy of the **entire stopped profile** outside that directory. Preserve permissions, settings, attachments and all SQLite files together, including any WAL and shared-memory sidecars. Keep the matching app and server build. Check that the copy contains your expected data before upgrading.
+
+### Rebuild from source
+
 `n8gnull` has no built-in updater. Update by pulling source changes and rebuilding:
 
 ```sh
@@ -159,6 +174,30 @@ Useful flags:
 
 When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictly in non-destructive mode: it installs only into an empty path and never replaces, quits, registers, or launches an app.
 
+### Recover if startup fails after migration
+
+Keep all writers stopped and preserve the upgraded profile separately. Choose one recovery path.
+
+- **Keep newer writes.** Use a working server build that supports the recorded migration history and installed launcher protocol. For a profile through migration 135, use a build containing that migration. Run preflight on the upgraded profile before resuming the service.
+- **Return to the previous build.** Restore the complete pre-upgrade copy into the original, now empty profile location. Use its matching app and server build. **The restored copy excludes all writes made after the backup.** Keep the upgraded profile for any later recovery. Do not mix files from different snapshots or edit the migration ledger.
+
+Two builds can report the same version and support different migrations. Run the candidate server CLI from the root of its built checkout. This example assumes a standard production profile and a protocol 4 launcher. Set `profile` to the actual profile path and use the installed launcher's protocol if it differs.
+
+```sh
+profile="${N8GNULL_HOME:-$HOME/.n8gnull}"
+db="$profile/userdata/statev2.sqlite"
+test -s "$db" && node apps/server/dist/bin.mjs __service-preflight \
+  --database-path "$db" --launcher-protocol 4
+```
+
+Check for `"status":"ready"` in the JSON. A blocked result can also exit successfully, and a missing database is treated as a fresh install. Stop if the expected database is absent or preflight is blocked. If preflight reports ready and the managed service needs repair, keep the same shell and checkout. Pass the verified profile explicitly to the same candidate CLI, including when that profile differs from the default.
+
+```sh
+node apps/server/dist/bin.mjs service install --base-dir "$profile"
+```
+
+Check that the server starts with the expected profile. Verify your projects, history and attachments before resuming normal use.
+
 ## 6. Uninstalling cleanly
 
 `n8gnull` never silently modifies shell startup files, system Keychain entries, or LaunchAgents. If you explicitly installed the optional background login service via `n8gnull service install`, remove `~/Library/LaunchAgents/dev.n8gnull.server.plist` first with `n8gnull service uninstall`. To remove `n8gnull` completely:
@@ -176,6 +215,24 @@ When `N8GNULL_APP_INSTALL_DIR` is set, `scripts/rebuild-app.sh` operates strictl
    ```
 
 ## 7. Troubleshooting
+
+### Recover a completed checkout
+
+If Git finished but project registration failed, verify the original checkout on disk. Restore a compatible runtime if the server reported missing FFI. Restarting alone does not register the checkout.
+
+1. If the intended folder already has a usable project, open that project.
+2. If a failed project registration still owns the folder, preserve any threads and drafts you need first. Removing a project can delete its threads, including archived threads, and clear drafts. Use **Remove project** on the failed clone only after confirming the path and that the checkout completed. A completed checkout stays on disk. Removal can delete files in an unfinished clone.
+3. Once the folder is free, use **Add project** to select the existing folder or the intended nested folder. Avoid cloning again into the populated folder.
+
+### Opening and saving workspace files
+
+The editor cannot open a hard-linked file, even for read-only inspection. It also refuses to save one. Multiple names can refer to the same data, and the server cannot verify that every name is inside an authorized workspace. The restriction applies even when all links are in one workspace.
+
+If you have permission to read the file, make an independent copy in your workspace and open that copy. Creating another hard link leaves the restriction in place. If you already have unsaved edits, copy your draft before closing the editor.
+
+If a write succeeds but the editor cannot verify the saved file, for example because the file is write-only, the editor warns you and keeps the draft. Check the destination and its contents before saving again.
+
+### Other issues
 
 - **`scriptc` not found on macOS:** Install `scriptc@0.5.2` (`npm install --global scriptc@0.5.2`) and confirm `command -v scriptc` succeeds before running `just install` or `just build`.
 - **`Refusing to replace ...` / `Refusing to overwrite ...` during `just install`:** `N8GNULL_BIN_DIR` and `N8GNULL_APP_INSTALL_DIR` fail closed by design. Remove the existing symlink or `.app` bundle first, pick a fresh directory, or use `bash scripts/rebuild-app.sh` (without `N8GNULL_APP_INSTALL_DIR`) to replace `/Applications/n8gnull.app`.

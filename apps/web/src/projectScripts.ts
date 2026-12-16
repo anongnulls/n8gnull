@@ -6,9 +6,23 @@ import {
   type ProjectScript,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { normalizePreviewUrl } from "@t3tools/shared/preview";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import * as Schema from "effect/Schema";
 const isScriptRunCommand = Schema.is(SCRIPT_RUN_COMMAND_PATTERN);
+
+/** Older settings can contain user information. Never pass it to the browser. */
+export function scriptPreviewNavigationUrl(raw: string): string | null {
+  try {
+    const url = new URL(normalizePreviewUrl(raw));
+    if (!url.username && !url.password) return raw;
+    url.username = "";
+    url.password = "";
+    return url.href;
+  } catch {
+    return null;
+  }
+}
 
 export interface ProjectScriptInput {
   readonly name: ProjectScript["name"];

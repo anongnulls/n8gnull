@@ -14,6 +14,7 @@ import * as Path from "effect/Path";
 
 import type { ShellEnvironmentPatch } from "@t3tools/contracts";
 import * as HostProcess from "./HostProcess.ts";
+import { trimEndChars } from "./String.ts";
 import * as Context from "effect/Context";
 import { routineSpan } from "./observability.ts";
 const SHELL_ENV_NAME_PATTERN = /^[A-Z0-9_]+$/;
@@ -535,7 +536,7 @@ function trimPathEntry(entry: string, platform: NodeJS.Platform): string {
 
 // POSIX PATH entries are literal: whitespace and quotes are part of the directory name.
 function normalizePathEntry(entry: string, platform: NodeJS.Platform): string {
-  return platform === "win32" ? entry.trim().replace(/^"+|"+$/g, "") : entry;
+  return platform === "win32" ? trimEndChars(entry.trim().replace(/^"+/, ""), '"') : entry;
 }
 
 function pathDelimiterForPlatform(platform: NodeJS.Platform): string {

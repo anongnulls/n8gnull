@@ -45,7 +45,7 @@ const fencedCode = (char: "`" | "~", name: string) => {
 // A code span may wrap lines until its paragraph ends: a blank line, heading, list item, fence, rule,
 // setext underline, or deeper blockquote.
 const SPAN_BREAK_LINE =
-  /[ \t>]*(?:\r?$|#{1,6}(?:[ \t]|\r?$)|(?:[-*+]|\d{1,9}[.)])[ \t]|`{3,}[^`\r\n]*\r?$|~{3,})/my;
+  /^[ \t>]*(?:\r?$|#{1,6}(?:[ \t]|\r?$)|(?:[-*+]|\d{1,9}[.)])[ \t]|`{3,}[^`\r\n]*\r?$|~{3,})/;
 const LINE_PREFIX = /([ \t]*)(>|(?:[-*+]|\d{1,9}[.)])[ \t]+)?/y;
 const THEMATIC_BREAK = /^(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})\r?$/;
 const SETEXT_UNDERLINE = /^(?:-+|=+)[ \t]*\r?$/;
@@ -93,7 +93,7 @@ function codeSpanLines(markdown: string) {
   let paragraphDepth: number | undefined;
   let start = 0;
   for (const rawLine of markdown.split(/(?<=\n)|(?<=\r)(?!\n)/u)) {
-    const line = rawLine.replace(/[\r\n]+$/u, "");
+    const line = rawLine.replace(/(?:\r\n?|\n)$/u, "");
     let offset = 0;
     let depth = 0;
     let hasList = false;
@@ -140,7 +140,11 @@ function codeSpanLines(markdown: string) {
       breaksSpan ||
       /^(?:[ \t\r]*$|[ \t]*#{1,6}(?:[ \t]|$)|[ \t]*`{3,}[^`]*$|[ \t]*~{3,})/.test(content);
     const effectiveDepth = endsParagraph || hasList ? depth : Math.max(depth, paragraphDepth ?? 0);
-    lines.push({ start, depth: effectiveDepth, breaksSpan });
+    lines.push({
+      start,
+      depth: effectiveDepth,
+      breaksSpan: breaksSpan || SPAN_BREAK_LINE.test(line),
+    });
     paragraphDepth = endsParagraph ? undefined : effectiveDepth;
     start += rawLine.length;
   }
@@ -163,9 +167,8 @@ function findCodeSpanEnd(
       i = runEnd - 1;
     } else if (i + 1 === lines[lineIndex + 1]?.start) {
       lineIndex++;
-      SPAN_BREAK_LINE.lastIndex = i + 1;
       const line = lines[lineIndex]!;
-      if (SPAN_BREAK_LINE.test(markdown) || line.breaksSpan || line.depth > openDepth) return -1;
+      if (line.breaksSpan || line.depth > openDepth) return -1;
     }
   }
   return -1;
@@ -593,10 +596,11 @@ export function replaceThreadLinks(
   let lineIndex = 0;
   let rangeIndex = 0;
   for (let match = pattern.exec(source); match !== null; match = pattern.exec(source)) {
-    while (skippedRanges?.[rangeIndex] && skippedRanges[rangeIndex]!.end <= match.index) {
+    let range = skippedRanges?.[rangeIndex];
+    while (range && range.end <= match.index) {
       rangeIndex++;
+      range = skippedRanges?.[rangeIndex];
     }
-    const range = skippedRanges?.[rangeIndex];
     if (range && range.start <= match.index) {
       pattern.lastIndex = range.end;
       continue;

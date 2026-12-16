@@ -28,6 +28,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { reviewGuideInputFromPullRequest } from "./pullRequestReviewGuideInput.ts";
 import * as PullRequestReviewGuideService from "./PullRequestReviewGuideService.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 
@@ -112,6 +113,36 @@ const activity: PullRequestActivity = {
   reviewThreads: [],
   commits: [],
 };
+
+it("separates text on either side of removed HTML comments in settled review remarks", () => {
+  const input = reviewGuideInputFromPullRequest(
+    detail("/workspace", "head"),
+    {
+      ...activity,
+      reviewThreads: [
+        {
+          id: "thread",
+          path: "src/app.ts",
+          line: 1,
+          side: "right",
+          isResolved: true,
+          isOutdated: false,
+          comments: [
+            {
+              id: "comment",
+              author: null,
+              body: "keep<!-- -->words<!-- hidden\ntext -->apart",
+              createdAt: "2026-01-01T00:00:00.000Z",
+              url: null,
+            },
+          ],
+        },
+      ],
+    },
+    "base",
+  );
+  assert.equal(input.settledReview, "- src/app.ts (resolved, ghost): keep words apart");
+});
 
 const stack = (repositories: {
   readonly headSha: string;

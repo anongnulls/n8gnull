@@ -14,6 +14,7 @@ import {
   resolvePathLinkTarget,
   splitFilePathPosition,
 } from "./fileLinks.ts";
+import { trimEndChars } from "./String.ts";
 
 const RELATIVE_PATH_PREFIX_PATTERN = /^(~\/|\.{1,2}\/)/;
 // Escaped currency (`\$0.50`, `~\$235/mo`), not a rooted or home path.
@@ -258,11 +259,7 @@ export function inlineCodeFilePathCandidate(codeText: string): string | null {
     if (/[&',!#%?]/.test(decodedPath)) return null;
     const firstSegment = withoutPosition.split("/")[0] ?? withoutPosition;
     if (looksLikeHostname(firstSegment, hasPosition)) return null;
-    const basename =
-      withoutPosition
-        .replace(/[/\\]+$/, "")
-        .split(/[\\/]/)
-        .at(-1) ?? "";
+    const basename = trimEndChars(withoutPosition, "/\\").split(/[\\/]/).at(-1) ?? "";
     if (VERSION_SUFFIX_PATTERN.test(basename)) return null;
     if (!FILE_EXTENSION_PATTERN.test(basename)) {
       if (!hasPosition) return EXTENSIONLESS_FILE_NAMES.has(basename) ? candidate : null;
@@ -353,9 +350,9 @@ export type MarkdownImageSource =
 // A POSIX filename may contain a backslash, so only Windows roots treat it as a separator.
 function joinWorkspacePath(workspaceRoot: string, relativePath: string): string {
   if (!isWindowsAbsolutePath(workspaceRoot)) {
-    return `${workspaceRoot.replace(/\/+$/, "")}/${relativePath.replace(/^\/+/, "")}`;
+    return `${trimEndChars(workspaceRoot, "/")}/${relativePath.replace(/^\/+/, "")}`;
   }
-  const root = workspaceRoot.replace(/[\\/]+$/, "");
+  const root = trimEndChars(workspaceRoot, "/\\");
   return `${root}\\${relativePath.replace(/[\\/]/g, "\\").replace(/^\\+/, "")}`;
 }
 
@@ -413,7 +410,7 @@ export function isMarkdownFileLinkLabel(label: string, href: string): boolean {
   const destination = parseMarkdownFileLink(href);
   if (!destination) return false;
   const normalize = (path: string) =>
-    path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    trimEndChars(path.replaceAll("\\", "/").replace(/^\.\//, ""), "/");
   const trimmed = label.trim();
   const isWindowsDestination = isWindowsAbsolutePath(destination.path);
   const destinationPath = isWindowsDestination

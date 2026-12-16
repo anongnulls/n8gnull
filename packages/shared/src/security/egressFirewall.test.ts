@@ -9,7 +9,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeTls from "node:tls";
 import * as NodeWorkerThreads from "node:worker_threads";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   EgressBlockedError,
@@ -19,6 +19,7 @@ import {
   isAllowedLoopbackHost,
   isAllowedLoopbackUrl,
   isStrictEgressEnabled,
+  parseAllowedEgressHosts,
 } from "./egressFirewall.ts";
 
 describe("n8gnull preload egressFirewall", () => {
@@ -350,6 +351,25 @@ describe("n8gnull preload egressFirewall", () => {
       await expect(fetch(`http://127.0.0.1:${addr.port}/`)).rejects.toThrow();
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("applies the same host policy with and without trailing dots", () => {
+    vi.stubEnv("N8GNULL_STRICT_EGRESS", undefined);
+    // A broad suffix would include the metadata host without the explicit block.
+    vi.stubEnv(
+      "N8GNULL_ALLOWED_EGRESS_HOSTS",
+      "api.example.test.,.google.internal,metadata.google.internal.",
+    );
+    try {
+      expect(parseAllowedEgressHosts()).toEqual(["api.example.test", ".google.internal"]);
+      for (const suffix of ["", "."]) {
+        expect(isAllowedEgressHost(`metadata.google.internal${suffix}`)).toBe(false);
+        expect(isAllowedEgressHost(`api.example.test${suffix}`)).toBe(true);
+        expect(isAllowedEgressHost(`other.example.test${suffix}`)).toBe(false);
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

@@ -19,6 +19,16 @@ export function normalizeMcpHttpUrl(value: unknown): string | undefined {
   }
 }
 
+/** Split at the first separator after a nonempty server name. Tool names can contain "__". */
+export function parseQualifiedMcpToolName(name: unknown) {
+  if (typeof name !== "string" || !/^mcp__/i.test(name) || /[\r\n\u2028\u2029]/.test(name)) {
+    return undefined;
+  }
+  const separator = name.indexOf("__", "mcp__".length + 1);
+  if (separator < 0 || separator + 2 >= name.length) return undefined;
+  return { server: name.slice("mcp__".length, separator), tool: name.slice(separator + 2) };
+}
+
 export function mcpToolPresentation(input: {
   readonly toolName?: unknown;
   readonly serverName?: unknown;
@@ -34,10 +44,9 @@ export function mcpToolPresentation(input: {
 } {
   const source =
     typeof input.source === "object" && input.source !== null ? input.source : undefined;
-  const qualified =
-    typeof input.toolName === "string" ? /^mcp__(.+?)__(.+)$/i.exec(input.toolName) : null;
-  const server = normalizeMcpText(input.serverName ?? qualified?.[1] ?? input.serverDisplayName);
-  const tool = normalizeMcpText(qualified?.[2] ?? input.toolName);
+  const qualified = parseQualifiedMcpToolName(input.toolName);
+  const server = normalizeMcpText(input.serverName ?? qualified?.server ?? input.serverDisplayName);
+  const tool = normalizeMcpText(qualified?.tool ?? input.toolName);
   if (server && tool && resolveT3McpToolDefinition(`${server}.${tool}`)) return {};
   const title =
     normalizeMcpText(input.title) ??

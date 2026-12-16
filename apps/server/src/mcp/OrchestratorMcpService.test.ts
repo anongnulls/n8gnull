@@ -541,7 +541,7 @@ describe("OrchestratorMcpService", () => {
       let pendingRequest: "live" | "message" | null = null;
       const parentProjection = () =>
         ({
-          thread: { id: parentThreadId },
+          thread: { id: parentThreadId, projectId: liveThreadShell(parentThreadId).projectId },
           runs: [],
           contextTransfers: [],
           subagents: [
@@ -569,6 +569,7 @@ describe("OrchestratorMcpService", () => {
         ({
           thread: {
             id: childThreadId,
+            projectId: liveThreadShell(childThreadId).projectId,
             title: "Child task",
             forkedFrom: { type: "node", nodeId: taskId },
           },

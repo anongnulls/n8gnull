@@ -220,6 +220,9 @@ function makeHarness(options: HarnessOptions = {}) {
       update: () => Effect.die("unused"),
       finishClone: () => Effect.die("unused"),
       delete: () => Effect.die("unused"),
+      getCleanupStatus: () => Effect.die("unused"),
+      deleteWithStatus: () => Effect.die("unused"),
+      readDeletionReceipt: () => Effect.die("unused"),
       listPage: () => Effect.die("unused"),
       getById: (id) =>
         Effect.succeed(

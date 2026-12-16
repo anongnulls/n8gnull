@@ -33,10 +33,10 @@ const INLINE_MATH_LINE = /^ {0,3}(\${2,})[^$\r\n].*?(?<!\$)\1(?!\$)(?=[ \t]*[^ \
 // A run starts only after a non-`$` (or an escaped `$`), so a long `$` run is not retried at every offset.
 const INLINE_MATH_CLOSE = /(?:^|[^\\$]|\\\$)(?:\\\\)*\${2,}(?!\$)[ \t]*[^ \t\r\n]/;
 // CommonMark HTML blocks of types 1-5 and display math run past blank lines until their closer.
-const SPANNING_BLOCKS: ReadonlyArray<readonly [open: RegExp, close: RegExp]> = [
+const SPANNING_BLOCKS: ReadonlyArray<readonly [open: RegExp, close: RegExp | string]> = [
   [/^ {0,3}<(?:script|pre|style|textarea)(?=[ \t>]|\r?$)/i, /<\/(?:script|pre|style|textarea)>/i],
   // "<!-->" and "<!--->" close themselves, so the closer is searched from just after "<!".
-  [/^ {0,3}<!(?=--)/, /-->/],
+  [/^ {0,3}<!--/, "-->"],
   [/^ {0,3}<\?/, /\?>/],
   [/^ {0,3}<!\[CDATA\[/, /\]\]>/],
   [/^ {0,3}<![A-Za-z]/, />/],
@@ -201,7 +201,11 @@ function blockCloser(line: string, math: boolean): ((line: string) => boolean) |
   for (const [open, close] of spanningBlocks(math)) {
     const opener = open.exec(line)?.[0];
     if (opener === undefined) continue;
-    return close.test(line.slice(opener.length)) ? null : (next) => close.test(next);
+    const offset = opener.endsWith("<!--") ? opener.length - 2 : opener.length;
+    // Match the Markdown renderer, which treats --!> as comment content.
+    const closes = (text: string) =>
+      typeof close === "string" ? text.includes(close) : close.test(text);
+    return closes(line.slice(offset)) ? null : closes;
   }
   return HTML_BLOCK_TAG.test(line) ? closesAtBlankLine : undefined;
 }
@@ -423,7 +427,7 @@ function readContainedFootnotes(lines: readonly string[], start: number) {
     const parsed = lines.map((line) => {
       const content = containedContent(line);
       return INLINE_MATH_LINE.test(content)
-        ? line.slice(0, line.length - content.length) + content.replace("$", "x")
+        ? line.slice(0, line.length - content.length) + content.replace(/^( {0,3})\$/, "$1x")
         : line;
     });
     tree = parseMarkdownWithMath(parsed.join("\n"));

@@ -1,3 +1,4 @@
+import { trimEndChars } from "@t3tools/shared/String";
 import type {
   EnvironmentId,
   ProjectId,
@@ -139,7 +140,7 @@ export function resolvePullRequestPreviewTarget({
 }
 
 function trimmedRepositoryPath(path: string): string {
-  return canonicalRepositoryPath(path.replace(/^\/+|\/+$/g, ""));
+  return canonicalRepositoryPath(trimEndChars(path.replace(/^\/+/, ""), "/"));
 }
 
 function webUrlRepositoryPath(webUrl: string | undefined): string | null {

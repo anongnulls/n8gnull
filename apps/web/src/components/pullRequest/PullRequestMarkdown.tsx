@@ -1,3 +1,4 @@
+import { parseUrl } from "@t3tools/shared/url";
 import { T, useGT, Var } from "gt-react";
 import { ExternalLinkIcon, PaperclipIcon } from "lucide-react";
 import { useAtomValue } from "@effect/atom-react";
@@ -239,10 +240,12 @@ function PullRequestAttachmentLink({
   sourceControlHostLabel: string | undefined;
   label: string | undefined;
 }) {
+  const url = parseUrl(attachmentUrl);
+  if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) return null;
   return (
     // Desktop converts blocked _blank navigation to openExternal.
     <a
-      href={attachmentUrl}
+      href={url.href}
       rel="noreferrer noopener"
       target="_blank"
       className="flex items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-sm hover:bg-muted/60"
@@ -251,8 +254,7 @@ function PullRequestAttachmentLink({
       <span className="min-w-0 flex-1 truncate">
         {label ?? (
           <T>
-            Open attachment on{" "}
-            <Var>{sourceControlHostLabel ?? new URL(attachmentUrl).hostname}</Var>
+            Open attachment on <Var>{sourceControlHostLabel ?? url.hostname}</Var>
           </T>
         )}
       </span>

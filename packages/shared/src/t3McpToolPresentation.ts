@@ -460,6 +460,10 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),
   t3_project_update: tool(["Update", "Updating", "Updated", "a project"], "project-update"),
+  t3_project_cleanup_status: tool(
+    ["Read", "Reading", "Read", "project cleanup status"],
+    "project-read",
+  ),
   t3_project_delete: tool(["Delete", "Deleting", "Deleted", "a project"], "project-delete"),
   t3_project_clone: tool(["Clone", "Cloning", "Cloned", "a repository"], "project-clone"),
   t3_attachment_prepare_upload: tool(
@@ -479,7 +483,10 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
 export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
 
 function normalizeT3McpToolLabel(value: string): string {
-  return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
+  return value
+    .trimEnd()
+    .replace(/\scompleted?$/i, "")
+    .trim();
 }
 
 // Timelines resolve every work row's tool name on each update; names repeat across updates.
@@ -501,18 +508,18 @@ function resolveT3McpToolName(value: string): string | null {
 // ACP tool prefixes vary; match loosely but require a known display-name entry.
 function parseT3McpToolName(value: string): string | null {
   const label = normalizeT3McpToolLabel(value);
-  const mcpMatch = /^mcp__(?<server>.+?)__(?<tool>.+)$/i.exec(label);
-  if (mcpMatch?.groups) {
-    const { server, tool } = mcpMatch.groups;
-    return server !== undefined &&
-      tool !== undefined &&
-      T3_MCP_SERVER_ALIASES.has(server.toLowerCase())
-      ? tool
-      : null;
+  if (/[\r\n\u2028\u2029]/.test(label)) return null;
+  if (/^mcp__/i.test(label)) {
+    const prefix = "mcp__";
+    const separator = label.indexOf("__", prefix.length + 1);
+    if (separator > 0 && separator + 2 < label.length) {
+      const server = label.slice(prefix.length, separator).toLowerCase();
+      return T3_MCP_SERVER_ALIASES.has(server) ? label.slice(separator + 2) : null;
+    }
   }
 
   const namespaceMatch =
-    /^(?<server>0[-_]local(?:[-_]direct)?|t3[-_]code[-_]direct|t3-code|t3_code|t3code|n8gnull)(?:[.:/]|\s*·\s*)(?<tool>.+)$/i.exec(
+    /^(?<server>0[-_]local(?:[-_]direct)?|t3[-_]code[-_]direct|t3-code|t3_code|t3code|n8gnull)(?:[.:/]|\s*·\s*)(?<tool>\S.*)$/i.exec(
       label,
     );
   if (namespaceMatch?.groups) {

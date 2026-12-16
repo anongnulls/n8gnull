@@ -16,7 +16,7 @@ import {
 const THEME_STORAGE_KEY = "n8gnull:theme";
 
 const bootScript = (() => {
-  const match = indexHtml.match(/<script>([\s\S]*?)<\/script>/);
+  const match = indexHtml.match(/<script>([\s\S]*?)<\/script>/i);
   if (!match?.[1]) throw new Error("Could not find the inline boot script in index.html");
   return match[1];
 })();

@@ -271,10 +271,9 @@ function shellCommandArgument(
       : SHELL_OPTION_BUNDLE_WITH_VALUE.test(option);
     const flags = attachesName ? option.split("o", 1)[0]! : option;
     // zsh honors `c` in `+` bundles too (`zsh +bc 'git status'`).
-    const hasShortCommand = (
-      shell === "zsh" ? /^[-+][a-zA-Z]*c[a-zA-Z]*$/ : /^-[a-zA-Z]*c[a-zA-Z]*$/
-    ).test(flags);
-    if (shell === "zsh" && /^[-+][a-zA-Z]*b[a-zA-Z]*$/.test(flags)) {
+    const isBundle = (shell === "zsh" ? /^[-+][a-zA-Z]+$/ : /^-[a-zA-Z]+$/).test(flags);
+    const hasShortCommand = isBundle && flags.includes("c");
+    if (shell === "zsh" && isBundle && flags.includes("b")) {
       return commandMode || hasShortCommand ? index + 1 + Number(takesValue) : null;
     }
     if (hasShortCommand) {
@@ -397,11 +396,10 @@ function shellPayloadProgram(
   }
 }
 
-const QUOTED_DEFAULT_PARAM = /(?:[A-Za-z_]\w*(?:\[[^\]${]*\])?|\d+|[*@#?$!-]):?[-=+?]/uy;
+const QUOTED_DEFAULT_PARAM = /^(?:[A-Za-z_]\w*(?:\[[^\]${]*\])?|\d+|[*@#?$!-]):?[-=+?]/u;
 
 function quotedParamFrame(text: string, braceIndex: number) {
-  QUOTED_DEFAULT_PARAM.lastIndex = braceIndex + 1;
-  return QUOTED_DEFAULT_PARAM.test(text) ? '"}' : "}";
+  return QUOTED_DEFAULT_PARAM.test(text.slice(braceIndex + 1)) ? '"}' : "}";
 }
 
 // Like bash, `$((`/`((` is arithmetic only when its first inner `)` is directly followed by `)`.

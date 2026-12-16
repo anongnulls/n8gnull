@@ -204,10 +204,12 @@ describe("mcpAppFromToolItem", () => {
 });
 
 describe("MCP App cookie bootstrap", () => {
-  const vendor = `<script>document.cookie.split(";");document.cookie="analytics=1";document.root="rendered";</script>`;
+  const vendor = `<SCRIPT>document.cookie.split(";");document.cookie="analytics=1";document.root="rendered";</script>`;
   const execute = (html: string, document: object) => {
-    for (const script of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
-      NodeVM.runInNewContext(script[1]!, { document });
+    for (const block of html.split(/<script>/i).slice(1)) {
+      const end = block.search(/<\/script\s*>/i);
+      expect(end).toBeGreaterThanOrEqual(0);
+      NodeVM.runInNewContext(block.slice(0, end), { document });
     }
   };
 

@@ -51,8 +51,15 @@ import {
   writePullRequestDetailSnapshot,
   samePullRequestReadExceptStamps,
   seenPullRequestHead,
+  visibleBody,
 } from "./pullRequestDetail.logic";
 import type { ReviewCommentContext } from "~/reviewCommentContext";
+
+it("hides complete marker-only bodies and retains unclosed markers and prose", () => {
+  expect(visibleBody(" <!-- bot -->\n<!-- second --> ")).toBeNull();
+  expect(visibleBody(" <!-- bot --> ok ")).toBe("<!-- bot --> ok");
+  expect(visibleBody("<!-- open")).toBe("<!-- open");
+});
 
 describe("pull request checkout commands", () => {
   it("quotes shell metacharacters in Forgejo repository URLs", () => {

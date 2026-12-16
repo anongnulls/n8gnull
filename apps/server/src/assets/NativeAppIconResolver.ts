@@ -3,9 +3,7 @@ import type { NativeAppIconReference } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
-import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Exit from "effect/Exit";
@@ -15,11 +13,13 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
 import * as Hex from "effect/encoding/Hex";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
+import { mediaFileRevision, openIconFile, streamMediaFile } from "./MediaFile.ts";
 
 const ICON_SIZE = 128;
 const COMMAND_TIMEOUT = "5 seconds";
@@ -167,36 +167,46 @@ const resolveNativeAppIconUncached = Effect.fn("NativeAppIconResolver.resolveUnc
         )
       : null);
   if (!sourceIconCandidate) return null;
-  const sourceIconPath = yield* fileSystem.realPath(sourceIconCandidate);
-  const relativeSource = path.relative(resourcesDirectory, sourceIconPath);
-  if (
-    relativeSource === ".." ||
-    relativeSource.startsWith(`..${path.sep}`) ||
-    path.isAbsolute(relativeSource)
-  ) {
-    return null;
-  }
+  // The chosen name is a direct child of Resources. Never follow a link at
+  // that name or in a bundle directory, even if it points back inside.
+  const file = yield* openIconFile(sourceIconCandidate).pipe(Effect.orElseSucceed(() => null));
+  if (!file) return null;
 
   const appVersion =
     (yield* plistValue(infoPlistPath, "CFBundleVersion")) ||
     (yield* plistValue(infoPlistPath, "CFBundleShortVersionString"));
-  const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const cacheKey = yield* digest
     .digest(
       Digest.sha256,
-      new TextEncoder().encode(`${canonicalAppPath}\0${appVersion}\0${sourceIconPath}`),
+      new TextEncoder().encode(
+        `${canonicalAppPath}\0${appVersion}\0${sourceIconCandidate}\0${mediaFileRevision(file.info)}`,
+      ),
     )
     .pipe(Effect.map(Hex.encode), Effect.orDie);
-  const cacheDirectory = path.join(config.providerStatusCacheDir, "native-app-icons");
+  yield* fileSystem.makeDirectory(config.providerStatusCacheDir, { recursive: true });
+  const cacheDirectory = path.join(
+    yield* fileSystem.realPath(config.providerStatusCacheDir),
+    "native-app-icons",
+  );
   const cachePath = path.join(cacheDirectory, `${cacheKey}-${ICON_SIZE}.png`);
   if (yield* existingFile(cachePath)) return cachePath;
 
   yield* fileSystem.makeDirectory(cacheDirectory, { recursive: true });
-  const temporaryPath = path.join(
-    cacheDirectory,
-    `.${cacheKey}-${process.pid}-${(yield* Clock.currentTimeMillis).toString(36)}-${yield* random.uuidV4()}.png`,
-  );
+  // sips reopens its input by name. Give it a private snapshot, with
+  // both the input and partial output owned by this resolution's scope.
+  const temporaryDirectory = yield* fileSystem.makeTempDirectoryScoped({
+    directory: cacheDirectory,
+  });
+  const inputPath = path.join(temporaryDirectory, "input" + path.extname(sourceIconCandidate));
+  const temporaryPath = path.join(temporaryDirectory, "output.png");
+  const bytes = streamMediaFile(file, 0n, file.info.size);
+  if (!bytes) return null;
+  const copied = yield* Stream.run(
+    bytes,
+    fileSystem.sink(inputPath, { flag: "wx", mode: 0o600 }),
+  ).pipe(Effect.isSuccess);
+  if (!copied) return null;
   yield* commandOutput("/usr/bin/sips", [
     "-z",
     String(ICON_SIZE),
@@ -204,17 +214,13 @@ const resolveNativeAppIconUncached = Effect.fn("NativeAppIconResolver.resolveUnc
     "-s",
     "format",
     "png",
-    sourceIconPath,
+    inputPath,
     "--out",
     temporaryPath,
-  ]).pipe(
-    Effect.tap(() => fileSystem.rename(temporaryPath, cachePath)),
-    Effect.ensuring(
-      fileSystem.remove(temporaryPath).pipe(Effect.catchTags({ PlatformError: () => Effect.void })),
-    ),
-  );
+  ]);
+  yield* fileSystem.rename(temporaryPath, cachePath);
   return yield* existingFile(cachePath);
-});
+}, Effect.scoped);
 
 /** @public */
 export const make = Effect.gen(function* () {

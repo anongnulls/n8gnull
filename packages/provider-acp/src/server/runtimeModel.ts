@@ -10,6 +10,7 @@ import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
 } from "@t3tools/shared/toolActivity";
+import { parseQualifiedMcpToolName } from "@t3tools/provider-core/server/mcpToolPresentation";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import {
   acpChangedPathsOfToolCall,
@@ -1115,7 +1116,23 @@ export interface AcpMcpToolCallIdentity {
   readonly input?: Record<string, unknown>;
 }
 
-const ACP_MCP_FALLBACK_CALL = /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?:\s+(.+?))?\s*$/u;
+function acpMcpFallbackCall(command: string) {
+  const text = command.trimEnd();
+  // Input must fit on one line. Only whitespace may separate it from the tool.
+  const lastBreak = Math.max(
+    ...["\n", "\r", "\u2028", "\u2029"].map((char) => text.lastIndexOf(char)),
+  );
+  const earliestEnd = lastBreak < 0 ? 0 : text.slice(0, lastBreak).trimEnd().length;
+  const prefix = /(?:^|[\s"'=])acp-mcp-call[\s"']+([A-Za-z0-9_.-]+)(?=\s|$)/gu;
+  for (let match = prefix.exec(text); match; match = prefix.exec(text)) {
+    if (prefix.lastIndex >= earliestEnd) {
+      return { tool: match[1]!, input: text.slice(prefix.lastIndex).trimStart() || undefined };
+    }
+    // The apparent tool may itself be the next command.
+    prefix.lastIndex = match.index + 1;
+  }
+  return undefined;
+}
 
 function acpMcpFallbackInput(value: string | undefined): Record<string, unknown> | undefined {
   if (value === undefined) return undefined;
@@ -1301,18 +1318,16 @@ export function extractMcpToolCallIdentity(
   ].filter((value): value is string => typeof value === "string");
   for (const candidate of candidates) {
     const trimmed = candidate.trim();
-    const qualified = /^mcp__(.+?)__(.+)$/i.exec(trimmed);
+    const qualified = parseQualifiedMcpToolName(trimmed);
     // Hermes renames client MCP servers to editor_<sanitized name>_<8 hex of a per-session hash>.
     if (
-      qualified?.[1] &&
-      qualified[2] &&
-      /^editor_(?:0_?local|t3_?code)_[0-9a-f]{8}$/.test(qualified[1]) &&
-      T3_MCP_TOOL_NAMES.has(qualified[2])
+      qualified &&
+      /^editor_(?:0_?local|t3_?code)_[0-9a-f]{8}$/.test(qualified.server) &&
+      T3_MCP_TOOL_NAMES.has(qualified.tool)
     ) {
-      return { server: "0-local", tool: qualified[2] };
+      return { server: "0-local", tool: qualified.tool };
     }
-    if (qualified?.[1] && qualified[2] && !LOCAL_MCP_SERVER.test(qualified[1]))
-      return { server: qualified[1], tool: qualified[2] };
+    if (qualified && !LOCAL_MCP_SERVER.test(qualified.server)) return qualified;
     const name = ANTIGRAVITY_TOOL_TITLE.exec(trimmed)?.groups?.name ?? trimmed;
     const qualifiedMatch = T3_MCP_TITLE_CALL.exec(name) ?? T3_MCP_TITLE_SUFFIX_CALL.exec(name);
     if (qualifiedMatch?.groups?.tool === T3_MCP_TOOL_CALL_PROXY) {
@@ -1331,11 +1346,11 @@ export function extractMcpToolCallIdentity(
     ...(options?.embeddedTerminalCommands ?? []),
   ];
   for (const command of commands) {
-    const match = ACP_MCP_FALLBACK_CALL.exec(command);
-    if (match?.[1] !== undefined) {
-      const input = acpMcpFallbackInput(match[2]);
+    const match = acpMcpFallbackCall(command);
+    if (match) {
+      const input = acpMcpFallbackInput(match.input);
       return unwrapT3ToolCallProxy(
-        { server: "0-local", tool: match[1], ...(input === undefined ? {} : { input }) },
+        { server: "0-local", tool: match.tool, ...(input === undefined ? {} : { input }) },
         input,
       );
     }

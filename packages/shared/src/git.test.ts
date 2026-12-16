@@ -104,6 +104,12 @@ describe("normalizeGitRemoteUrl", () => {
 });
 
 describe("isBareGitConfig", () => {
+  it("matches the whole core section and reads a setting on the header line", () => {
+    expect(isBareGitConfig("[  CoRe\t] bare = yes\n[remote] bare = no")).toBe(true);
+    expect(isBareGitConfig('[core "subsection"] bare = yes')).toBe(false);
+    expect(isBareGitConfig("[core] bare = no\n[  core.extra ] bare = yes")).toBe(false);
+  });
+
   it("reads Git's numeric booleans without accepting invalid or overflowing values", () => {
     for (const value of [
       "true",
@@ -275,14 +281,15 @@ describe("resolveAutoFeatureBranchName", () => {
 });
 
 describe("formatGeneratedBranchName", () => {
-  it.each([[" Team / Jules.lock/", "Team/Jules-lock/add-search"]])(
-    "normalizes invalid static prefix %s",
-    (prefix, expected) => {
-      expect(
-        formatGeneratedBranchName("Add Search", { mode: "static", prefix, instructions: "" }),
-      ).toBe(expected);
-    },
-  );
+  it.each([
+    [" Team / Jules.lock/", "Team/Jules-lock/add-search"],
+    ["---Team---/---/--fix---it--/", "Team/fix-it/add-search"],
+    ["---/!!!/", "add-search"],
+  ])("normalizes invalid static prefix %s", (prefix, expected) => {
+    expect(
+      formatGeneratedBranchName("Add Search", { mode: "static", prefix, instructions: "" }),
+    ).toBe(expected);
+  });
   it("uses the model's semantic prefix without the stored static prefix", () => {
     expect(
       formatGeneratedBranchName("feat/Add Search", {

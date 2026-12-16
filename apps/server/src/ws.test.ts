@@ -9,6 +9,8 @@ import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
+  AuthFilesystemWriteScope,
+  AuthPreviewOperateScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -19,6 +21,7 @@ import {
   AuthSessionId,
   AuthSourceControlWriteScope,
   AuthTerminalOperateScope,
+  CommandId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -158,6 +161,7 @@ import * as PreviewManager from "./preview/Manager.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
+import { partialClone } from "./project/testkit/partialClone.ts";
 import * as ProjectSetupScriptRunner from "./project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "./provider/ProviderAuthService.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
@@ -1797,7 +1801,7 @@ it.live.each([
             new WebSocket(
               `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}${framed ? `&${SOCKET_FRAME_PARTS_QUERY_PARAM}=1` : ""}`,
               {
-                origin: "t3code://app",
+                origin: "n8gnull://app",
               },
             ),
         ),
@@ -3397,6 +3401,7 @@ it.effect(
         const exits = yield* Queue.unbounded<string>();
         const services = Layer.mergeAll(
           layerUnusedConfigRpcServices,
+          Layer.mock(ProjectStore.ProjectStoreV2)({ get: () => Effect.succeedNone }),
           Layer.mock(TaskFolders.TaskFolders)({
             layoutCommands: () => Effect.succeed({ commands: [{ ...approval, approved: true }] }),
           }),
@@ -7020,5 +7025,190 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
       { cwd: "/repo", localOnly: false },
       { cwd: "/repo", localOnly: true },
     ]);
+  }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
+);
+
+const discoveryAndCloneRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      | typeof WS_METHODS.subscribeDiscoveredLocalServers
+      | typeof WS_METHODS.projectsMutate
+      | typeof WS_METHODS.sourceControlCloneRepository
+    > =>
+      tag !== WS_METHODS.subscribeDiscoveredLocalServers &&
+      tag !== WS_METHODS.projectsMutate &&
+      tag !== WS_METHODS.sourceControlCloneRepository,
+  ),
+);
+
+it.effect("uses authenticated grants and stored projects for clone and preview requests", () =>
+  Effect.gen(function* () {
+    const previewUrl = "http://localhost:4321/preview";
+    const workspaceRoot = "/workspace";
+    const browser = yield* ServerBrowser.ServerBrowser;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const exercise = Effect.fnUntraced(function* (
+      scopes: AuthEnvironmentScope[],
+      archiveDuring?: "initial" | "refresh",
+    ) {
+      const observed: unknown[] = [];
+      const clone = yield* partialClone(workspaceRoot);
+      let phase: "initial" | "refresh" | null = null;
+      let archived = false;
+      const snapshot = settings.getSettings.pipe(
+        Effect.map((saved) => {
+          // Simulate an archive followed by a settings save at the moment the
+          // policy reads settings. The new URL never belonged to an active project.
+          if (phase === archiveDuring) archived = true;
+          return {
+            ...saved,
+            projectSettingsFolded: true,
+            defaultProjectScripts: [
+              {
+                id: "dev",
+                name: "dev",
+                command: "start",
+                icon: "play" as const,
+                runOnWorktreeCreate: false,
+                previewUrl: archived ? "http://localhost:4321/after-archive" : previewUrl,
+              },
+            ],
+          };
+        }),
+      );
+      const services = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        clone.services,
+        Layer.succeed(ServerSettings.ServerSettingsService, {
+          ...settings,
+          getSettings: snapshot,
+          withSettingsSnapshot: (use) => snapshot.pipe(Effect.flatMap(use)),
+        }),
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          listShells: () =>
+            Effect.sync(() => [
+              {
+                id: ProjectId.make("preview"),
+                archivedAt: archived ? "2026-01-06T00:00:00.000Z" : null,
+                title: "Preview",
+                workspaceRoot,
+                defaultModelSelection: null,
+                scripts: [
+                  {
+                    id: "dev",
+                    name: "dev",
+                    command: "start",
+                    icon: "play",
+                    runOnWorktreeCreate: false,
+                    previewUrl: "http://localhost:4321/private",
+                  },
+                ],
+                createdAt: "2026-01-05T00:00:00.000Z",
+                updatedAt: "2026-01-05T00:00:00.000Z",
+              },
+            ]),
+        }),
+        Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({
+          cloneRepository: (input) =>
+            Effect.gen(function* () {
+              const access = yield* SourceControlRepositoryService.CloneFilesystemAccess;
+              observed.push(yield* access);
+              return { cwd: input.destinationPath, remoteUrl: input.remoteUrl!, repository: null };
+            }),
+        }),
+        Layer.mock(PortScanner.PortDiscovery)({
+          trackAgent: () => () => undefined,
+          retain: Effect.void,
+          scan: (urls) =>
+            Effect.gen(function* () {
+              phase = "initial";
+              assert.isTrue(Effect.isEffect(urls));
+              observed.push(Effect.isEffect(urls) ? yield* urls : urls);
+              return [];
+            }),
+          subscribe: (input) =>
+            Effect.gen(function* () {
+              phase = "refresh";
+              observed.push(
+                Effect.isEffect(input.configuredUrls)
+                  ? yield* input.configuredUrls
+                  : input.configuredUrls,
+              );
+            }),
+        }),
+        Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({}),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ThreadWorkspaceService.ThreadWorkspaceService)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      );
+      const client = yield* RpcTest.makeClient(discoveryAndCloneRpcs).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("route-grants"),
+              subject: "route-grants",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            browser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(services), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+      yield* client[WS_METHODS.sourceControlCloneRepository]({
+        destinationPath: "/workspace/repo",
+        remoteUrl: "https://example.com/demo.git",
+      });
+      yield* client[WS_METHODS.subscribeDiscoveredLocalServers]({
+        configuredUrls: [
+          previewUrl,
+          "http://localhost:4321/private",
+          "http://localhost:4321/after-archive",
+        ],
+      }).pipe(Stream.runHead);
+      yield* clone.start;
+      const stale = yield* Effect.flip(
+        client[WS_METHODS.projectsMutate]({
+          type: "project.delete",
+          commandId: CommandId.make("stale-project"),
+          projectId: clone.project.id,
+          expectedCloneAttemptId: "stale",
+        }),
+      );
+      assert.equal(stale._tag, "ProjectMutationError");
+      assert.equal(stale._tag === "ProjectMutationError" && stale.reason, "clone-attempt-changed");
+      assert.deepEqual(clone.grants, []);
+      const deleted = yield* client[WS_METHODS.projectsMutate]({
+        type: "project.delete",
+        commandId: CommandId.make("delete-project"),
+        projectId: clone.project.id,
+      });
+      assert.deepEqual(deleted.cloneCleanup, {
+        status: scopes.includes(AuthFilesystemWriteScope) ? "removed" : "refused",
+        destinationPath: workspaceRoot,
+      });
+      return observed;
+    }, Effect.scoped);
+    const limited = [
+      AuthOrchestrationReadScope,
+      AuthOrchestrationOperateScope,
+      AuthSourceControlWriteScope,
+    ];
+    assert.deepEqual(yield* exercise(limited), [[], [], []]);
+    const permitted = [...limited, AuthFilesystemWriteScope, AuthPreviewOperateScope];
+    assert.deepEqual(yield* exercise(permitted), [[workspaceRoot], [previewUrl], [previewUrl]]);
+    assert.deepEqual(yield* exercise(permitted, "initial"), [[workspaceRoot], [], []]);
+    assert.deepEqual(yield* exercise(permitted, "refresh"), [[workspaceRoot], [previewUrl], []]);
   }).pipe(Effect.provide(layerWorkflowRpcTest), Effect.scoped),
 );

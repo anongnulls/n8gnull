@@ -539,7 +539,16 @@ export function groupPullRequestTimelineConversations(
 
 /** Marker-only bodies are empty; otherwise retain text, including fenced HTML comments. */
 export function visibleBody(body: string): string | null {
-  return body.replace(/<!--[\s\S]*?-->/gu, "").trim().length === 0 ? null : body.trim();
+  const trimmed = body.trim();
+  let at = 0;
+  while (at < trimmed.length) {
+    if (!trimmed.startsWith("<!--", at)) return trimmed;
+    const end = trimmed.indexOf("-->", at + 4);
+    if (end < 0) return trimmed;
+    at = end + 3;
+    while (at < trimmed.length && /\s/u.test(trimmed[at]!)) at++;
+  }
+  return null;
 }
 
 function commentTimelineEvent(comment: PullRequestComment): PullRequestTimelineEvent {

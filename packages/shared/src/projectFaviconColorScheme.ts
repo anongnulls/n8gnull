@@ -2,16 +2,14 @@ import * as Base64 from "effect/encoding/Base64";
 import * as Result from "effect/Result";
 
 const SVG_DATA_URL_PREFIX = "data:image/svg+xml;base64,";
-const STYLE_ELEMENT_RE = /<!--[\s\S]*?-->|(<style\b[^>]*>)([\s\S]*?)(<\/style>)/gi;
-const CSS_COMMENT_RE = /\/\*[\s\S]*?\*\//g;
+const MARKUP_START = /<!--|<!\[CDATA\[|<\?|<(svg|style)(?=[\s/>])/gi;
+const STYLE_END = /<\/style\s*>/iy;
 const COLOR_SCHEME_MEDIA_RE = /@media\s*\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)\s*\{/gi;
-const AT_RULE_BLOCK_RE = /@[^{};]*\{/g;
-const RULE_RE = /([^{}]*)\{([^{}]*)\}/g;
+const AT_RULE_BLOCK_RE = /@[^@{};]*\{/g;
+const RULE_RE = /(?:^|(?<=[{}]))([^{}]*)\{([^{}]*)\}/g;
 const IMPORTANT_RE = /!\s*important$/i;
 const PLAIN_COLOR_RE = /^(?:#[\da-f]{3,8}|[a-z]+|(?:rgba?|hsla?)\([\d\s.,%/]+\))$/i;
-const COMMENT_OR_SVG_TAG_RE = /<!--[\s\S]*?-->|<svg\b[^>]*>/gi;
-const COLOR_ATTRIBUTE_RE = /\s+color\s*=\s*(?:"[^"]*"|'[^']*')/i;
-const MEDIA_ATTRIBUTE_RE = /\s+media\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const ATTRIBUTE = /\s+([^\s"'=<>/]+)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/y;
 const COLOR_SCHEME_CONDITION_RE = /^\(\s*prefers-color-scheme\s*:\s*(light|dark)\s*\)$/i;
 
 export type FaviconColorScheme = "light" | "dark";
@@ -29,39 +27,121 @@ export function resolveProjectFaviconColorScheme(url: string, scheme: FaviconCol
 /** {@link resolveProjectFaviconColorScheme} for SVG source text. */
 export function resolveSvgColorScheme(svg: string, scheme: FaviconColorScheme) {
   let stylesheet = "";
-  const styled = svg.replace(
-    STYLE_ELEMENT_RE,
-    (match, open: string, css: string | undefined, close: string) => {
-      if (css === undefined) return match;
-      const mediaAttribute = open.match(MEDIA_ATTRIBUTE_RE);
-      const media = (mediaAttribute?.[1] ?? mediaAttribute?.[2])?.trim();
-      if (media) {
-        const condition = media.match(COLOR_SCHEME_CONDITION_RE);
-        if (!condition) return match;
-        if (condition[1]?.toLowerCase() !== scheme) return "";
-        open = open.replace(MEDIA_ATTRIBUTE_RE, "");
+  let result = "";
+  let cursor = 0;
+  let root: { index: number; tag: string; updated: string } | undefined;
+  const tags = new RegExp(MARKUP_START);
+  const closeStyle = new RegExp(STYLE_END);
+  // Only rewrite complete styles, walking past comments and literal data once.
+  for (let tag = tags.exec(svg); tag; tag = tags.exec(svg)) {
+    if (!tag[1]) {
+      const close = tag[0] === "<!--" ? "-->" : tag[0] === "<?" ? "?>" : "]]>";
+      const end = svg.indexOf(close, tags.lastIndex);
+      if (end < 0) return svg;
+      tags.lastIndex = end + close.length;
+      continue;
+    }
+    const start = tag.index;
+    const isRoot = tag[1].toLowerCase() === "svg";
+    const attribute = readOpeningTag(svg, start, tags.lastIndex, isRoot ? "color" : "media");
+    if (!attribute) return svg;
+    tags.lastIndex = attribute.end;
+    let open = svg.slice(start, attribute.end);
+    if (isRoot) {
+      root ??= { index: start, tag: open, updated: attribute.without };
+      continue;
+    }
+    if (!root || open.endsWith("/>")) continue;
+    const closeIndex = nextStyleMarkup(svg, attribute.end);
+    if (closeIndex < 0) return svg;
+    closeStyle.lastIndex = closeIndex;
+    const close = closeStyle.exec(svg);
+    if (!close) return svg;
+    tags.lastIndex = closeStyle.lastIndex;
+    const css = svg.slice(attribute.end, close.index);
+    const media = attribute.value?.trim();
+    if (media) {
+      const condition = media.match(COLOR_SCHEME_CONDITION_RE);
+      if (!condition) continue;
+      if (condition[1]?.toLowerCase() !== scheme) {
+        result += svg.slice(cursor, start);
+        cursor = tags.lastIndex;
+        continue;
       }
-      // Comments can hold braces or a commented-out `@media`, which the block matcher would count.
-      const resolvedCss = replaceBlocks(
-        css.replace(CSS_COMMENT_RE, ""),
-        COLOR_SCHEME_MEDIA_RE,
-        (match, body) => (match[1]?.toLowerCase() === scheme ? body : ""),
-      );
-      stylesheet += `${resolvedCss}\n`;
-      return `${open}${resolvedCss}${close}`;
-    },
-  );
-  const rootColor = lastRootColor(stylesheet);
-  return rootColor === undefined ? styled : withRootColor(styled, rootColor);
+      open = attribute.without;
+    }
+    const resolvedCss = replaceBlocks(stripCssComments(css), COLOR_SCHEME_MEDIA_RE, (match, body) =>
+      match[1]?.toLowerCase() === scheme ? body : "",
+    );
+    // A CSS rewrite must never expose markup from a removed CDATA wrapper.
+    if (nextStyleMarkup(resolvedCss, 0) !== resolvedCss.length) return svg;
+    stylesheet += resolvedCss + "\n";
+    result += svg.slice(cursor, start) + open + resolvedCss + close[0];
+    cursor = tags.lastIndex;
+  }
+  const styled = result + svg.slice(cursor);
+  const color = lastRootColor(stylesheet);
+  if (!root || color === undefined) return styled;
+  const updated = root.tag.slice(0, 4) + ' color="' + color + '"' + root.updated.slice(4);
+  return styled.slice(0, root.index) + updated + styled.slice(root.index + root.tag.length);
 }
 
-function withRootColor(svg: string, color: string) {
-  let applied = false;
-  return svg.replace(COMMENT_OR_SVG_TAG_RE, (match) => {
-    if (applied || match.startsWith("<!--")) return match;
-    applied = true;
-    return `${match.slice(0, 4)} color="${color}"${match.slice(4).replace(COLOR_ATTRIBUTE_RE, "")}`;
-  });
+// CDATA can appear between ordinary CSS fragments. Only the closing style tag
+// is valid markup outside those sections.
+function nextStyleMarkup(svg: string, offset: number) {
+  const boundary = /<|\]\]>/g;
+  boundary.lastIndex = offset;
+  for (let match = boundary.exec(svg); match; match = boundary.exec(svg)) {
+    // A close marker is valid only when consumed with its opener below.
+    if (match[0] === "]]>") return -1;
+    const start = match.index;
+    if (!svg.startsWith("<![CDATA[", start)) return start;
+    const end = svg.indexOf("]]>", start + 9);
+    if (end < 0) return -1;
+    boundary.lastIndex = end + 3;
+  }
+  return svg.length;
+}
+
+// Consume whole quoted attributes before looking for the tag terminator.
+function readOpeningTag(svg: string, start: number, offset: number, name: string) {
+  const pattern = new RegExp(ATTRIBUTE);
+  let value: string | undefined;
+  let from = start;
+  let to = start;
+  while (offset < svg.length) {
+    pattern.lastIndex = offset;
+    const match = pattern.exec(svg);
+    if (!match) {
+      let end = offset;
+      while (end < svg.length && /\s/.test(svg.charAt(end))) end++;
+      if (svg.charAt(end) === "/") end++;
+      if (svg.charAt(end) !== ">") return;
+      end++;
+      return { value, end, without: svg.slice(start, from) + svg.slice(to, end) };
+    }
+    if (match[1]?.toLowerCase() === name) {
+      if (value !== undefined) return;
+      value = match[2] ?? match[3];
+      from = offset;
+      to = pattern.lastIndex;
+    }
+    offset = pattern.lastIndex;
+  }
+}
+
+function stripCssComments(css: string) {
+  let result = "";
+  let cursor = 0;
+  while (cursor < css.length) {
+    const start = css.indexOf("/*", cursor);
+    if (start < 0) break;
+    const end = css.indexOf("*/", start + 2);
+    if (end < 0) break;
+    result += css.slice(cursor, start);
+    cursor = end + 2;
+  }
+  return result + css.slice(cursor);
 }
 
 function replaceBlocks(

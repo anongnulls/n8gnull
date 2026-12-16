@@ -17,6 +17,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
 import { VcsProcessExitError, VcsProcessSpawnError } from "@t3tools/contracts";
+import { checkedCwdCommand } from "../process/checkedCwd.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 
@@ -53,6 +54,39 @@ const captureProcessResult = (
   );
 
 describe("VcsProcess.run", () => {
+  it.effect("binds a pinned macOS Git command to the child's working directory", () =>
+    Effect.gen(function* () {
+      const expected = checkedCwdCommand("darwin", "123:456", "git", baseInput.args);
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(
+          ProcessRunner.ProcessRunner,
+          ProcessRunner.ProcessRunner.of({
+            run: (input) =>
+              Effect.sync(() => {
+                expect(input).toMatchObject({
+                  ...expected,
+                  spawnCwd: "/verified",
+                  env: { LANGUAGE: "C" },
+                });
+                return {
+                  stdout: "",
+                  stderr: "",
+                  code: ChildProcessSpawner.ExitCode(0),
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }),
+          }),
+        ),
+      );
+      yield* service.run({ ...baseInput, spawnCwd: "/verified", cwdIdentity: "123:456" });
+    }),
+  );
+
   it.effect("explains a locked Git index and allows restore after the lock is released", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

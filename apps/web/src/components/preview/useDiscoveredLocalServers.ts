@@ -1,8 +1,9 @@
-import type { DiscoveredLocalServer } from "@t3tools/contracts";
+import { PREVIEW_URL_MAX_LENGTH, type DiscoveredLocalServer } from "@t3tools/contracts";
 import { isLoopbackHost } from "@t3tools/shared/preview";
 
 import type { EnvironmentId } from "@t3tools/contracts";
 import { resolveDiscoveredServerUrl } from "~/browser/browserTargetResolver";
+import { scriptPreviewNavigationUrl } from "~/projectScripts";
 import { useDiscoveredPortsState } from "~/portDiscoveryState";
 
 export interface PreviewableServer extends DiscoveredLocalServer {
@@ -24,12 +25,15 @@ export function useDiscoveredLocalServers(
   return mergeServers({
     scanner: scannerState.servers.map((server) => ({
       ...server,
-      url: resolveDiscoveredServerUrl(input.environmentId, server.url),
       requestedUrl: server.url,
     })),
+    // The RPC probe budget does not limit the targets of explicit clicks.
     configuredUrls: input.configuredUrls ?? [],
     configuredUrlProbing: scannerState.configuredUrlProbing,
-  });
+  }).map((server) => ({
+    ...server,
+    url: resolveDiscoveredServerUrl(input.environmentId, server.requestedUrl),
+  }));
 }
 
 export function mergeServers(input: {
@@ -50,10 +54,20 @@ export function mergeServers(input: {
   for (const server of input.scanner) {
     const key = canonicalKey(server.host, server.port);
     const configured = configuredByServer.get(key);
+    // Only a successful probe can override the first requested path. Approval
+    // for a later URL must not change the click target when that probe failed.
+    const useConfiguredFallback =
+      server.probeStatus === "failed" ||
+      server.probeStatus === "not-probed" ||
+      (server.probeStatus === undefined && input.configuredUrlProbing === false);
+    const requestedUrl = scriptPreviewNavigationUrl(
+      configured && useConfiguredFallback ? configured.url : server.requestedUrl,
+    );
+    if (!requestedUrl) continue;
     live.push({
       ...server,
-      requestedUrl:
-        configured && input.configuredUrlProbing === false ? configured.url : server.requestedUrl,
+      url: requestedUrl,
+      requestedUrl,
       source: configured ? "configured" : "scanner",
     });
   }
@@ -77,9 +91,12 @@ function canonicalKey(host: string, port: number): string {
 
 function parseLocalUrl(raw: string): { host: string; port: number; url: string } | null {
   try {
+    if (raw.length > PREVIEW_URL_MAX_LENGTH || raw.trim() !== raw) return null;
     const parsed = new URL(raw);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
-    if (!isLoopbackHost(parsed.hostname)) return null;
+    if (!isLoopbackHost(parsed.hostname) || parsed.href.length > PREVIEW_URL_MAX_LENGTH)
+      return null;
+    if (parsed.hostname === "0.0.0.0") parsed.hostname = "localhost";
     const port = parsed.port
       ? Number.parseInt(parsed.port, 10)
       : parsed.protocol === "http:"

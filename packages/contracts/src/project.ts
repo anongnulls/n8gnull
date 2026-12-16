@@ -178,6 +178,19 @@ export const ReceivedProjectIcon = ForwardCompatibleUnion(projectIconMembers, "k
   ),
 );
 
+export const ProjectCloneCleanup = Schema.Struct({
+  status: Schema.Literals(["removed", "refused", "failed", "unknown"]),
+  // Only disclose the original checkout when it is also this project's visible root.
+  destinationPath: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProjectCloneCleanup = typeof ProjectCloneCleanup.Type;
+
+export const ProjectCleanupStatus = Schema.Struct({
+  projectState: Schema.Literals(["present", "deleted", "missing"]),
+  cloneCleanup: Schema.NullOr(ProjectCloneCleanup),
+});
+export type ProjectCleanupStatus = typeof ProjectCleanupStatus.Type;
+
 export const Project = Schema.Struct({
   id: ProjectId,
   title: TrimmedNonEmptyString,
@@ -197,6 +210,8 @@ export const Project = Schema.Struct({
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   deletedAt: Schema.NullOr(IsoDateTime),
+  // Only returned by deletion when an incomplete checkout needed cleanup.
+  cloneCleanup: Schema.optional(ProjectCloneCleanup),
 });
 export type Project = typeof Project.Type;
 
@@ -257,6 +272,8 @@ export const ProjectMutation = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("project.delete"),
+    /** Only delete the failed or cancelled attempt the operator confirmed. */
+    expectedCloneAttemptId: Schema.optionalKey(TrimmedNonEmptyString),
     commandId: CommandId,
     projectId: ProjectId,
     force: Schema.optional(Schema.Boolean),
@@ -268,6 +285,7 @@ export class ProjectMutationError extends Schema.TaggedError<ProjectMutationErro
   "ProjectMutationError",
   {
     commandId: CommandId,
+    reason: Schema.optionalKey(Schema.Literal("clone-attempt-changed")),
     message: Schema.String,
     cause: Schema.optional(Schema.Defect()),
   },
@@ -535,6 +553,8 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
     cwd: Schema.optional(TrimmedNonEmptyString),
     relativePath: Schema.optional(Schema.NonEmptyString),
     failure: Schema.optional(ProjectFileFailure),
+    /** Older clients keep the generic operation_failed fallback. */
+    hardLinked: Schema.optionalKey(Schema.Literal(true)),
     resolvedPath: Schema.optional(Schema.NonEmptyString),
     resolvedWorkspaceRoot: Schema.optional(TrimmedNonEmptyString),
     operation: Schema.optional(ProjectFileOperation),
@@ -544,7 +564,7 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
   },
 ) {
   // @effect-diagnostics-next-line overriddenSchemaConstructor:off
-  constructor(props: ProjectFileFailureContext) {
+  constructor(props: ProjectFileFailureContext & { readonly hardLinked?: true }) {
     super({
       ...props,
       message:
@@ -563,6 +583,8 @@ export type ProjectWriteFileInput = typeof ProjectWriteFileInput.Type;
 
 export const ProjectWriteFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
+  /** Contents were saved but the destination could no longer be verified. Do not retry. */
+  pathChanged: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
 

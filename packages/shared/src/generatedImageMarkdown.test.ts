@@ -35,6 +35,12 @@ it.each([
 ![](</tmp/C.png>)`,
   },
   {
+    name: "imageEmbed escapes angle brackets and percent-encodes reserved path characters",
+    text: "",
+    saved: ["/images/<%?#&\\>&lt;&gt;.png"],
+    expected: "![](</images/\\<%25%3F%23%26%5C\\>%26lt;%26gt;.png>)",
+  },
+  {
     name: "Windows, UNC and reserved characters keep their path",
     text: "",
     saved: [

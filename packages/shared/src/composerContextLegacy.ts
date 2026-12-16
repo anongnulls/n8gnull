@@ -7,6 +7,7 @@ import {
   type TerminalContextRecord,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
+import { trimEndChars } from "./String.ts";
 
 import { formatComposerContextReference } from "./composerContextReferences.ts";
 
@@ -18,15 +19,9 @@ export interface UpgradedLegacyContext {
 }
 
 const PLACEHOLDER = "￼";
-const TRAILING_TERMINAL =
-  /\n*<terminal_context>\n((?:(?!\n<\/terminal_context>)[\s\S])*)\n<\/terminal_context>\s*$/;
-const TRAILING_ELEMENT =
-  /\n*<element_context>\n((?:(?!\n<\/element_context>)[\s\S])*)\n<\/element_context>\s*$/;
-const TRAILING_PREVIEW =
-  /\n*<preview_annotation>\n((?:(?!\n<\/preview_annotation>)[\s\S])*)\n<\/preview_annotation>\s*$/;
 const REVIEW_OR_CONTEXT_BLOCK =
-  /<review_comment\b([^>]*)>|^<(terminal_context|element_context|preview_annotation)>\n[\s\S]*?\n<\/\2>/gm;
-const REVIEW_ATTRIBUTE = /([a-zA-Z][a-zA-Z0-9_-]*)="([^"]*)"/g;
+  /<review_comment\b([^<>]*)>|^<(terminal_context|element_context|preview_annotation)>\n/gm;
+const REVIEW_ATTRIBUTE = /(?:^|\s)([a-zA-Z][a-zA-Z0-9_-]*)="([^"]*)"/g;
 const REVIEW_FENCE = /(`{3,})([^\s`]*)[^\n]*\n([\s\S]*?)\n\1/g;
 const REVIEW_TOKEN = "\uE000";
 const LEGACY_MARKERS =
@@ -181,8 +176,16 @@ function previewRecord(body: string, index: number): PreviewAnnotationContextRec
   const page = read("Page: ");
   const pageIsUrl = /^https?:\/\//i.test(page);
   const elements: NonNullable<PreviewAnnotationContextRecord["elements"]>[number][] = [];
-  for (const match of body.matchAll(/<element_context>\n([\s\S]*?)\n<\/element_context>/g)) {
-    const entries = parseEntries(match[1] ?? "");
+  const open = "<element_context>\n";
+  const close = "\n</element_context>";
+  let cursor = 0;
+  while (cursor < body.length) {
+    const start = body.indexOf(open, cursor);
+    if (start < 0) break;
+    const end = body.indexOf(close, start + open.length);
+    if (end < 0) break;
+    const entries = parseEntries(body.slice(start + open.length, end));
+    cursor = end + close.length;
     if (entries === null) return null;
     for (const entry of entries) {
       const record = elementRecord(entry, elements.length + 1);
@@ -257,13 +260,21 @@ function reviewRecord(
   };
 }
 
-function stripTrailing(
-  text: string,
-  pattern: RegExp,
-): { text: string; match: RegExpExecArray } | null {
-  const match = pattern.exec(text);
-  if (!match) return null;
-  return { text: text.slice(0, match.index).replace(/\n+$/, ""), match };
+function stripTrailing(text: string, tag: string) {
+  const close = "\n</" + tag + ">";
+  const trimmed = text.trimEnd();
+  if (!trimmed.endsWith(close)) return null;
+  const end = trimmed.length - close.length;
+  // A block starts at the first opener following the previous matching closer.
+  if (end === 0) return null;
+  const previous = trimmed.lastIndexOf(close, end - 1);
+  const open = "<" + tag + ">\n";
+  const start = trimmed.indexOf(open, previous < 0 ? 0 : previous + close.length);
+  if (start < 0 || start + open.length > end) return null;
+  return {
+    text: trimEndChars(text.slice(0, start), "\n"),
+    body: text.slice(start + open.length, end),
+  };
 }
 
 /** Review source can contain literal closing tags inside its dynamically sized code fence. */
@@ -274,9 +285,18 @@ function replaceReviewBlocks(
   const parts: string[] = [];
   const openings = new RegExp(REVIEW_OR_CONTEXT_BLOCK);
   let consumed = 0;
+  const unclosed = new Set<string>();
   for (let opening = openings.exec(text); opening; opening = openings.exec(text)) {
     // Other context blocks own their payload, including any review-shaped source text.
-    if (opening[2]) continue;
+    if (opening[2]) {
+      const tag = opening[2];
+      if (unclosed.has(tag)) continue;
+      const close = "\n</" + tag + ">";
+      const end = text.indexOf(close, openings.lastIndex);
+      if (end < 0) unclosed.add(tag);
+      else openings.lastIndex = end + close.length;
+      continue;
+    }
     const bodyStart = openings.lastIndex;
     const boundaries = /^(`{3,})([^\n]*)$|<\/review_comment>/gm;
     boundaries.lastIndex = bodyStart;
@@ -317,7 +337,6 @@ export function upgradeLegacyContextMessage(text: string): UpgradedLegacyContext
   let reviewToken = REVIEW_TOKEN;
   while (text.includes(reviewToken)) reviewToken += reviewToken;
   const reviewTokenPattern = new RegExp(`${reviewToken}(\\d+)${reviewToken}`, "g");
-  const trailingReviewTokenPattern = new RegExp(`(?:\\s*${reviewToken}\\d+${reviewToken})+\\s*$`);
 
   let rest = replaceReviewBlocks(text, (whole, attributes, rawBody) => {
     const record = reviewRecord(attributes, rawBody, reviews.length + 1);
@@ -328,39 +347,46 @@ export function upgradeLegacyContextMessage(text: string): UpgradedLegacyContext
 
   // Peel appended blocks in reverse send order. Peel reviews only to expose context blocks, preserving inline prose spacing.
   const trailingReviewTokens: number[] = [];
-  const tokens = trailingReviewTokenPattern.exec(rest);
-  if (tokens && tokens[0].length > 0) {
-    const preceding = rest.slice(0, tokens.index);
+  if (reviews.length > 0) {
+    const tokens = Array.from(rest.matchAll(reviewTokenPattern));
+    let end = rest.trimEnd().length;
+    let first = tokens.length;
+    while (first > 0) {
+      const token = tokens[first - 1]!;
+      if (token.index + token[0].length !== end) break;
+      end = rest.slice(0, token.index).trimEnd().length;
+      first--;
+    }
+    const preceding = rest.slice(0, end);
     if (
-      TRAILING_PREVIEW.test(preceding) ||
-      TRAILING_ELEMENT.test(preceding) ||
-      TRAILING_TERMINAL.test(preceding)
+      first < tokens.length &&
+      ["preview_annotation", "element_context", "terminal_context"].some((tag) =>
+        stripTrailing(preceding, tag),
+      )
     ) {
-      trailingReviewTokens.push(
-        ...Array.from(tokens[0].matchAll(reviewTokenPattern), (m) => Number(m[1])),
-      );
+      trailingReviewTokens.push(...tokens.slice(first).map((token) => Number(token[1])));
       rest = preceding;
     }
   }
   for (;;) {
-    const preview = stripTrailing(rest, TRAILING_PREVIEW);
+    const preview = stripTrailing(rest, "preview_annotation");
     if (preview) {
       rest = preview.text;
-      previewBodies.unshift(preview.match[1] ?? "");
+      previewBodies.unshift(preview.body);
       continue;
     }
-    const element = stripTrailing(rest, TRAILING_ELEMENT);
+    const element = stripTrailing(rest, "element_context");
     if (element) {
-      const entries = parseEntries(element.match[1] ?? "");
+      const entries = parseEntries(element.body);
       if (!entries?.length || entries.some((entry) => elementRecord(entry, 1) === null))
         return { text, records: [] };
       rest = element.text;
       elementEntries.unshift(...entries);
       continue;
     }
-    const terminal = stripTrailing(rest, TRAILING_TERMINAL);
+    const terminal = stripTrailing(rest, "terminal_context");
     if (terminal) {
-      const entries = parseEntries(terminal.match[1] ?? "");
+      const entries = parseEntries(terminal.body);
       if (!entries?.length || entries.some((entry) => terminalRecord(entry, 1) === null))
         return { text, records: [] };
       rest = terminal.text;

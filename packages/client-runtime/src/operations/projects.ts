@@ -1,3 +1,4 @@
+import { trimEndChars } from "@t3tools/shared/String";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import type {
   CommandId,
@@ -310,7 +311,7 @@ export function getAddProjectInitialQuery(baseDirectory: string | null | undefin
  */
 export function projectSubdirectory(repositoryRoot: string | undefined, workspaceRoot: string) {
   if (!repositoryRoot) return "";
-  const prefix = repositoryRoot.replace(/[\\/]+$/, "");
+  const prefix = trimEndChars(repositoryRoot, "/\\");
   const rest = workspaceRoot.slice(prefix.length);
   return workspaceRoot.startsWith(prefix) && /^[\\/]/.test(rest)
     ? rest.slice(1).replaceAll("\\", "/")
@@ -322,15 +323,16 @@ export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | und
   // Local paths keep both delimiters. SSH remotes keep a literal # in the repository path.
   const isLocalPath =
     !trimmed.includes("://") && (isHostPath(trimmed) || isExplicitRelativePath(trimmed));
+  const isScp = !isLocalPath && isScpLikeCloneUrl(trimmed);
   const withoutQuery = isLocalPath
     ? trimmed
-    : isScpLikeCloneUrl(trimmed)
+    : isScp
       ? withoutScpQuery(trimmed)
       : trimmed.split(cloneUrlProtocol(trimmed) === "ssh" ? "?" : /[?#]/, 1)[0]!;
   const schemeIndex = withoutQuery.indexOf("://");
   const hasHost =
     (schemeIndex >= 0 && !/^file:\/\/\//i.test(withoutQuery)) ||
-    /^[^/\\:]+@[^/\\:]+:/.test(withoutQuery);
+    /^[^/\\:][^/\\:@]*@[^/\\:]+:/.test(withoutQuery);
   const pathPart = schemeIndex >= 0 ? withoutQuery.slice(schemeIndex + "://".length) : withoutQuery;
   const segments = pathPart.split(/[/\\:]+/).filter((segment) => segment.trim().length > 0);
   if (hasHost && segments.length < 2) {
@@ -338,7 +340,8 @@ export function getCloneDirectoryName(repositoryOrRemoteUrl: string | null | und
   }
 
   const lastSegment = segments.at(-1)?.trim() ?? "";
-  if (hasHost && segments.length === 2 && /^\d+$/.test(lastSegment)) {
+  // A colon introduces a path in SCP syntax. Only a URL authority can end in a port.
+  if (hasHost && !isScp && /^[^/\\:]+:\d+[/\\]*$/.test(pathPart)) {
     return "";
   }
   const name = lastSegment.endsWith(".git") ? lastSegment.slice(0, -".git".length) : lastSegment;

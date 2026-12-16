@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - the index swap holds Git's lock, so it runs synchronously
 import * as NodeFS from "node:fs";
+import { checkedCwdCommand } from "../process/checkedCwd.ts";
 
 import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
@@ -1319,14 +1320,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
    * Every hook Git's configuration defines, from all of its files and whatever they include.
    * Asked with hooks on and not through `execute`, as the hooks directory is below.
    */
-  const readConfiguredHooks = Effect.fnUntraced(function* (cwd: string) {
+  const readConfiguredHooks = Effect.fnUntraced(function* (
+    cwd: string,
+    cwdIdentity?: string,
+    cwdParents?: readonly string[],
+  ) {
     const args = ["config", "--null", "--get-regexp", "^hook\\..+\\.(command|event|enabled)$"];
     // `git config` alone reads only the file `GIT_CONFIG` names, and a push reads all of them.
     const env = { GIT_CONFIG: undefined };
     const command = { operation: "GitVcsDriver.configuredHooks", cwd, args, env };
-    const listed = yield* executeRaw({ ...command, allowNonZeroExit: true }).pipe(
-      Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
-    );
+    const listed = yield* executeRaw({
+      ...command,
+      ...(cwdIdentity === undefined ? {} : { cwdIdentity }),
+      ...(cwdParents === undefined ? {} : { cwdParents }),
+      allowNonZeroExit: true,
+    }).pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }));
     // Git exits 1 when no key matches.
     if (listed.exitCode === 1 && listed.stdout === "") return [];
     const unreadable = new GitCommandError({
@@ -1550,7 +1558,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       off: configured.map((hook) => hook.name),
     });
     if (policy._tag === "none" || input.pushes !== true) {
-      return none(yield* readConfiguredHooks(input.cwd));
+      return none(yield* readConfiguredHooks(input.cwd, input.cwdIdentity, input.cwdParents));
     }
     const { configured, run } = yield* readPushHooks(input.cwd);
     if (run === null) return none(configured);
@@ -1582,6 +1590,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const maxOutputBytes = input.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
       const appendTruncationMarker = input.appendTruncationMarker ?? false;
 
+      // Preparation (including a separate git config process) cannot have started
+      // this command. Once dispatched, a lost launcher reply is inconclusive.
+      let mayHaveStarted = false;
       const runGitCommand = Effect.fn("runGitCommand")(function* () {
         const trace2Monitor = yield* createTrace2Monitor(commandInput, input.progress).pipe(
           Effect.provideService(Path.Path, path),
@@ -1626,9 +1637,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
+        const invocation =
+          commandInput.cwdIdentity === undefined
+            ? { command: executable, args: spawnArgs }
+            : checkedCwdCommand(
+                hostPlatform,
+                commandInput.cwdIdentity,
+                executable,
+                spawnArgs,
+                commandInput.cwdParents,
+              );
+        mayHaveStarted = true;
         const child = yield* commandSpawner
           .spawn(
-            ChildProcess.make(executable, spawnArgs, {
+            ChildProcess.make(invocation.command, invocation.args, {
               cwd: commandInput.cwd,
               env: spawnEnv,
               // SIGTERM first lets git remove its lock files; SIGKILL ends one that ignores it.
@@ -1639,7 +1661,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             }),
           )
           .pipe(
-            Effect.mapError(spawnError),
+            Effect.mapError((cause) => {
+              const reason = cause.reason;
+              if (
+                reason.module === "ChildProcess" &&
+                reason.method === "spawn" &&
+                (reason._tag === "NotFound" ||
+                  reason._tag === "PermissionDenied" ||
+                  reason._tag === "BadArgument" ||
+                  reason._tag === "BadResource")
+              ) {
+                mayHaveStarted = false;
+              }
+              return spawnError(cause);
+            }),
             // Synchronous spawn throws (such as E2BIG) arrive as defects.
             Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),
           );
@@ -1662,6 +1697,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 return Effect.ignore(child.kill({ forceKillAfter: "1 second" }));
               })
             : undefined;
+
+        // A descendant can keep Git's pipes open after Git exits. Deliver a
+        // known result in the exit wait's uninterruptible finalizer, before
+        // output-limit handling can replace a nonzero exit with success.
+        const { onProcessExit } = commandInput;
+        const waitForExit =
+          onProcessExit === undefined
+            ? child.exitCode
+            : child.exitCode.pipe(
+                Effect.onExit((exit) =>
+                  Exit.isSuccess(exit) ? onProcessExit(exit.value) : Effect.void,
+                ),
+              );
 
         const [stdout, stderr, exitCode] = yield* Effect.all(
           [
@@ -1686,7 +1734,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                 input.keepLineCallbacksAfterTruncation,
               ),
             ),
-            child.exitCode.pipe(
+            waitForExit.pipe(
               // Stopping fails with a signal on POSIX and exits 1 through taskkill on Windows.
               Effect.matchEffect({
                 onSuccess: (code) =>
@@ -1748,7 +1796,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         } satisfies GitVcsDriver.ExecuteGitResult;
       });
 
-      const execution = runGitCommand().pipe(Effect.scoped);
+      const execution = runGitCommand().pipe(
+        Effect.scoped,
+        Effect.onExit((exit) =>
+          !mayHaveStarted && Exit.isFailure(exit)
+            ? (commandInput.onProcessNotStarted ?? Effect.void)
+            : Effect.void,
+        ),
+      );
       if (timeoutMs === null) {
         return yield* execution;
       }

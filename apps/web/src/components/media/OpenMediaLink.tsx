@@ -1,3 +1,4 @@
+import { parseUrl } from "@t3tools/shared/url";
 import { useGT } from "gt-react";
 import { DownloadIcon, ExternalLinkIcon } from "lucide-react";
 
@@ -16,15 +17,9 @@ export function OpenMediaLink(props: {
     resolveExternalWebLinkHost(props.originalUrl) !== null ? props.originalUrl : undefined;
   const source = originalUrl ?? props.src;
   if (!source) return null;
-  const url = resolveProtocolRelativeMediaUrl(source);
-  let isBlob = false;
-  try {
-    const protocol = new URL(url).protocol;
-    if (protocol !== "http:" && protocol !== "https:" && protocol !== "blob:") return null;
-    isBlob = protocol === "blob:";
-  } catch {
-    return null;
-  }
+  const url = parseUrl(resolveProtocolRelativeMediaUrl(source));
+  if (!url || !["http:", "https:", "blob:"].includes(url.protocol)) return null;
+  const isBlob = url.protocol === "blob:";
   return (
     <Button
       size="sm"
@@ -32,7 +27,7 @@ export function OpenMediaLink(props: {
       className={props.className}
       render={
         <a
-          href={url}
+          href={url.href}
           target={isBlob ? undefined : "_blank"}
           download={isBlob ? props.fileName || true : undefined}
           rel="noopener noreferrer"

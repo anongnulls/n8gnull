@@ -11,7 +11,7 @@ describe("FileSearchResults", () => {
   it("groups matches by file and highlights the pattern", async () => {
     await using screen = await render(
       <FileSearchResults
-        pattern="export const \w+"
+        pattern={"export const \\w+"}
         workspaceRoot={undefined}
         results={[
           { fileName: "src/one.ts", line: 1, preview: 'export const heading = "intro";' },

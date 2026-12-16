@@ -88,7 +88,7 @@ const BLOCK_START =
   /\u0000[\s\S]*?\u0000|^( {0,3})(?![ \t])(?:((?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|~{3,})|\d{1,9}(?=[.)](?:[ \t]|$))|(?=#{1,6}(?:[ \t]|$)|>|[-+*](?:[ \t]|$)|=+[ \t]*$|(?:-[ \t]*){2,}$|(?:\|[ \t]*)?:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*(?:\|[ \t]*)?$))/gm;
 const escapeBlockStart = (match: string, indent?: string, rule?: string) => {
   if (indent === undefined) return match;
-  return rule ? `${indent}${rule.replace(/[*_~]/g, "\\$&")}` : `${match}\\`;
+  return rule ? `${indent}${rule.replace(/[\\*_~]/g, "\\$&")}` : `${match}\\`;
 };
 const escapeBlockStarts = (text: string) => text.replace(BLOCK_START, escapeBlockStart);
 const protectVerbatim = (text: string) =>

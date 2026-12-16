@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import { VcsProcessTimeoutError } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { FileFinder } from "@ff-labs/fff-node";
 import { it, afterEach, describe, expect } from "@effect/vitest";
@@ -12,6 +13,7 @@ import { vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
@@ -22,9 +24,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const layerTest = Layer.empty.pipe(
   Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+  Layer.provide(
+    Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+      contains: (root) => Effect.succeed(!root.includes("unregistered-workspace-")),
+    }),
+  ),
   Layer.provideMerge(WorkspacePaths.layer),
   Layer.provideMerge(VcsProcess.layer),
-  Layer.provide(
+  Layer.provideMerge(
     ServerConfig.ServerConfig.layerTest(process.cwd(), {
       prefix: "t3-workspace-entries-test-",
     }),
@@ -93,6 +100,157 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
+
+  it.effect("filters private roots and stale links before returning entries or content", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceEntries.WorkspaceEntries;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const cwd = config.stateDir;
+      const unknown = yield* makeTempDir({ prefix: "unregistered-workspace-" });
+      yield* writeTextFile(config.secretsDir, "private.txt", "marker confidential");
+      yield* writeTextFile(cwd, "db.sqlite-wal", "marker confidential");
+      yield* writeTextFile(cwd, "visible.txt", "marker permitted");
+      yield* writeTextFile(unknown, "private.txt", "marker unregistered");
+      const blocked = [unknown, config.secretsDir];
+      const links = (yield* HostProcess.Platform) !== "win32";
+      if (links) {
+        const alias = path.join(cwd, "alias");
+        yield* fs.symlink(config.secretsDir, alias);
+        blocked.push(alias);
+      }
+      const searchContents = (root: string) =>
+        service.searchContents({
+          cwd: root,
+          query: "marker",
+          limit: 20,
+          caseSensitive: true,
+          useRegex: false,
+          wholeWord: false,
+        });
+      const search = (root: string) => service.search({ cwd: root, query: "", limit: 20 });
+      for (const root of blocked) {
+        const denied = yield* Effect.all([
+          service.browse({ partialPath: yield* appendSeparator(root) }).pipe(Effect.flip),
+          service.list({ cwd: root }).pipe(Effect.flip),
+          search(root).pipe(Effect.flip),
+          searchContents(root).pipe(Effect.flip),
+        ]);
+        expect(denied.every((error) => error._tag === "WorkspaceEntriesReadDirectoryError")).toBe(
+          true,
+        );
+      }
+      for (const result of [
+        yield* service.list({ cwd, directoryPath: "" }),
+        yield* service.list({ cwd }),
+        yield* search(cwd),
+      ]) {
+        const names = result.entries.map((entry) => entry.path);
+        expect(names).toContain("visible.txt");
+        expect(names.filter((name) => /secrets|alias|private|sqlite/.test(name))).toEqual([]);
+      }
+      const browsed = yield* service.browse({ partialPath: yield* appendSeparator(cwd) });
+      expect(
+        browsed.entries.map((entry) => entry.name).filter((name) => /secrets|alias/.test(name)),
+      ).toEqual([]);
+      expect((yield* searchContents(cwd)).matches.map((match) => match.lineContent)).toEqual([
+        "marker permitted",
+      ]);
+      if (links) {
+        const visible = path.join(cwd, "visible.txt");
+        yield* fs.remove(visible);
+        yield* fs.symlink(path.join(config.secretsDir, "private.txt"), visible);
+        expect((yield* search(cwd)).entries.map((entry) => entry.path)).not.toContain(
+          "visible.txt",
+        );
+        expect((yield* searchContents(cwd)).matches).toEqual([]);
+      }
+    }),
+  );
+
+  it.effect("rejects a stale cached entry when its current kind changed", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir();
+      yield* writeTextFile(cwd, "swap");
+      yield* fs.makeDirectory(path.join(cwd, "docs"));
+      const search = () => searchWorkspaceEntries({ cwd, query: "swap", kind: "file", limit: 5 });
+      const docs = () =>
+        searchWorkspaceEntries({ cwd, query: "docs", kind: "directory", limit: 5 });
+      expect((yield* search()).entries).toEqual([{ path: "swap", kind: "file" }]);
+      expect((yield* docs()).entries).toEqual([{ path: "docs", kind: "directory" }]);
+      yield* fs.remove(path.join(cwd, "swap"));
+      yield* fs.makeDirectory(path.join(cwd, "swap"));
+      yield* fs.remove(path.join(cwd, "docs"), { recursive: true });
+      yield* writeTextFile(cwd, "docs");
+      expect((yield* search()).entries).toEqual([]);
+      expect((yield* docs()).entries).toEqual([]);
+    }),
+  );
+
+  it.effect("does not count invisible ignored files against the visible limit", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceEntries.WorkspaceEntries;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* makeTempDir({ git: true });
+      yield* writeTextFile(cwd, ".gitignore", "*.ignored\n");
+      yield* writeTextFile(cwd, "source.txt", "not a single-link file");
+      yield* Effect.forEach(
+        Array.from({ length: 201 }, (_, i) => i),
+        (n) => fs.link(path.join(cwd, "source.txt"), path.join(cwd, `a${n}.ignored`)),
+        { concurrency: 8 },
+      );
+      yield* writeTextFile(cwd, "z.ignored", "shown");
+      expect(yield* service.listIgnoredFiles({ cwd })).toEqual({
+        files: [{ path: "z.ignored", byteLength: 5 }],
+        truncated: false,
+      });
+    }),
+  );
+
+  it.effect("drops stale native content even when the path still exists", () =>
+    Effect.gen(function* () {
+      const service = yield* WorkspaceEntries.WorkspaceEntries;
+      const cwd = yield* makeTempDir();
+      yield* writeTextFile(cwd, "current.txt", "marker permitted\n");
+      const create = FileFinder.create.bind(FileFinder);
+      let stale = false;
+      vi.spyOn(FileFinder, "create").mockImplementation((options) => {
+        const created = create(options);
+        if (!created.ok) return created;
+        const finder = created.value;
+        const grep = finder.grepAsync.bind(finder);
+        finder.grepAsync = async (...args) => {
+          const result = await grep(...args);
+          if (!result.ok || !stale) return result;
+          return {
+            ok: true,
+            value: {
+              ...result.value,
+              items: result.value.items.map((item) => ({ ...item, lineContent: "marker stale" })),
+            },
+          };
+        };
+        return created;
+      });
+      const search = service.searchContents({
+        cwd,
+        query: "marker",
+        limit: 20,
+        caseSensitive: true,
+        useRegex: false,
+        wholeWord: false,
+      });
+      expect((yield* search).matches.map((match) => match.lineContent)).toEqual([
+        "marker permitted",
+      ]);
+      stale = true;
+      expect((yield* search).matches).toEqual([]);
+    }),
+  );
 
   describe("list", () => {
     it.effect("lists immediate children including ignored and empty directories", () =>
@@ -256,6 +414,54 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   });
 
   describe("listIgnoredFiles", () => {
+    it.effect("preserves validated files and marks a timed-out listing incomplete", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir();
+        const vcs = yield* VcsProcess.VcsProcess;
+        const service = yield* WorkspaceEntries.WorkspaceEntries;
+        yield* writeTextFile(cwd, ".env", "x");
+        vi.spyOn(vcs, "run").mockImplementationOnce((input) =>
+          Effect.gen(function* () {
+            yield* input.consumeStdoutChunk!(Buffer.from(".env\0"));
+            return yield* new VcsProcessTimeoutError({
+              command: input.command,
+              operation: input.operation,
+              cwd,
+              timeoutMs: 10_000,
+            });
+          }),
+        );
+        expect(yield* service.listIgnoredFiles({ cwd })).toEqual({
+          files: [{ path: ".env", byteLength: 1 }],
+          truncated: true,
+        });
+      }),
+    );
+
+    it.effect("refills ignored files after a retained path disappears", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir();
+        const vcs = yield* VcsProcess.VcsProcess;
+        const service = yield* WorkspaceEntries.WorkspaceEntries;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const names = Array.from({ length: 201 }, (_, i) => String(i).padStart(3, "0"));
+        yield* Effect.forEach(names, (name) => writeTextFile(cwd, name, "x"), { concurrency: 8 });
+        const run = vcs.run;
+        vi.spyOn(vcs, "run").mockImplementationOnce((input) =>
+          Effect.gen(function* () {
+            yield* input.consumeStdoutChunk!(Buffer.from(names.join("\0") + "\0"));
+            yield* fs.remove(path.join(cwd, "000")).pipe(Effect.orDie);
+            return yield* run({ ...input, args: ["--version"], consumeStdoutChunk: undefined });
+          }),
+        );
+        expect(yield* service.listIgnoredFiles({ cwd })).toEqual({
+          files: names.slice(1).map((name) => ({ path: name, byteLength: 1 })),
+          truncated: false,
+        });
+      }),
+    );
+
     it.effect("lists ignored files with sizes and skips wholly ignored folders", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ git: true });
@@ -279,6 +485,40 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
   });
 
   describe("search", () => {
+    it.effect("refills a directory page after the first cached match becomes a file", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir();
+        yield* writeTextFile(cwd, "page-a/file.txt");
+        yield* writeTextFile(cwd, "page-b/file.txt");
+        yield* writeTextFile(cwd, "page-stale");
+        const create = FileFinder.create.bind(FileFinder);
+        vi.spyOn(FileFinder, "create").mockImplementation((options) => {
+          const created = create(options);
+          if (!created.ok) return created;
+          const finder = created.value;
+          const search = finder.directorySearchAsync.bind(finder);
+          finder.directorySearchAsync = async (...args) => {
+            const result = await search(...args);
+            if (!result.ok) return result;
+            const items = result.value.items.map((item, index) =>
+              index === 0 ? { ...item, relativePath: "page-stale" } : item,
+            );
+            return { ok: true, value: { ...result.value, items } };
+          };
+          return created;
+        });
+        const result = yield* searchWorkspaceEntries({
+          cwd,
+          query: "page-",
+          limit: 1,
+          kind: "directory",
+        });
+        expect(result.entries).toHaveLength(1);
+        expect(result.entries[0]?.path).toMatch(/^page-[ab]$/);
+        expect(result.truncated).toBe(false);
+      }),
+    );
+
     it.effect("applies the file filter before limiting search results", () =>
       Effect.gen(function* () {
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-file-limit-" });

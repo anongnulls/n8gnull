@@ -58,8 +58,11 @@ export function cliReleaseIndexPageUrl(_page?: number | string, _version?: strin
 export function parseChecksums(text: string): ReadonlyMap<string, string> {
   const map = new Map<string, string>();
   for (const line of text.split(/\r?\n/u)) {
-    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line.trim());
-    if (m) map.set(m[2]!.trim(), m[1]!.toLowerCase());
+    const trimmed = line.trim();
+    if (!/^[\da-f]{64}\s/i.test(trimmed)) continue;
+    const name = trimmed.slice(64).trimStart();
+    const file = name.startsWith("*") && name.length > 1 ? name.slice(1).trimStart() : name;
+    if (file) map.set(file, trimmed.slice(0, 64).toLowerCase());
   }
   return map;
 }

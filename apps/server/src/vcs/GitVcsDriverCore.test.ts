@@ -152,6 +152,7 @@ describe("isNonRepositoryGitStderr", () => {
 it.effect("runs background Git in its own lane so user commands never queue behind it", () =>
   Effect.gen(function* () {
     const gate = yield* Deferred.make<void>();
+    const submitted = yield* Queue.unbounded<void>();
     const starts = yield* Queue.unbounded<string>();
     const spawner = ChildProcessSpawner.make((command) =>
       Effect.gen(function* () {
@@ -170,7 +171,11 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       Effect.provide(layerServerConfig),
     );
     const run = (args: ReadonlyArray<string>) =>
-      driver.execute({ operation: "test.gitLane", cwd: "/repo", args: [...args] });
+      Queue.offer(submitted, undefined).pipe(
+        Effect.andThen(
+          driver.execute({ operation: "test.gitLane", cwd: "/repo", args: [...args] }),
+        ),
+      );
     const background = yield* Effect.forEach(
       Array.from({ length: 12 }),
       () => run(["background"]),
@@ -182,8 +187,11 @@ it.effect("runs background Git in its own lane so user commands never queue behi
       concurrency: "unbounded",
     }).pipe(Effect.forkChild);
 
+    // Let every job compete for a permit while the exit gate is closed.
+    yield* Queue.takeN(submitted, 16);
+    const started = yield* Queue.takeN(starts, 6);
     yield* TestClock.adjust("2 seconds");
-    const started = yield* Queue.takeAll(starts);
+    assert.equal(yield* Queue.size(starts), 0, "unexpected extra Git process before release");
     assert.deepStrictEqual([...started].toSorted(), [
       "background",
       "background",
@@ -222,6 +230,68 @@ describe("Git output collection", () => {
         ),
       ),
     );
+
+  it.effect.each([0, 128, null])(
+    "reports only known Git exit codes (%s) when cancelled while both output streams are blocked",
+    (code) =>
+      Effect.gen(function* () {
+        const stdout = yield* Deferred.make<void>();
+        const stderr = yield* Deferred.make<void>();
+        const waitStarted = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const reported: number[] = [];
+        const blocked = (ready: Deferred.Deferred<void>) =>
+          Stream.fromEffect(Deferred.succeed(ready, undefined).pipe(Effect.andThen(Effect.never)));
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              ...makeSuccessfulHandle(""),
+              stdout: blocked(stdout),
+              stderr: blocked(stderr),
+              exitCode: Effect.gen(function* () {
+                yield* Deferred.await(stdout);
+                yield* Deferred.await(stderr);
+                yield* Deferred.succeed(waitStarted, undefined);
+                if (code === null) return yield* Effect.never;
+                return ChildProcessSpawner.ExitCode(code);
+              }),
+            }),
+          ),
+        );
+        const driver = yield* makeGitVcsDriverCore().pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        );
+        const command = yield* driver
+          .execute({
+            operation: "test.exitBeforeDrain",
+            cwd: "/repo",
+            args: ["clone"],
+            timeoutMs: null,
+            onProcessExit: (status) =>
+              Effect.gen(function* () {
+                yield* Deferred.await(release);
+                reported.push(status);
+              }),
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(waitStarted);
+        yield* Effect.yieldNow;
+        assert.isUndefined(command.pollUnsafe());
+        const cancel = yield* Fiber.interrupt(command).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(cancel);
+        assert.deepEqual(reported, code === null ? [] : [code]);
+      }).pipe(
+        Effect.provide(
+          layerServerConfig.pipe(
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      ),
+  );
 
   it.effect("returns the same split UTF-8 and NUL output with and without line callbacks", () =>
     Effect.gen(function* () {
@@ -431,9 +501,11 @@ const driverWithTestUploadPack = (uploadPack: string) =>
     const spawner = ChildProcessSpawner.make((command) =>
       delegate.spawn(
         ChildProcess.isStandardCommand(command) && command.args.includes("fetch")
-          ? ChildProcess.make(command.command, [
-              "-c", `remote.origin.uploadpack=${uploadPack}`, ...command.args,
-            ], command.options)
+          ? ChildProcess.make(
+              command.command,
+              ["-c", `remote.origin.uploadpack=${uploadPack}`, ...command.args],
+              command.options,
+            )
           : command,
       ),
     );
@@ -1066,14 +1138,19 @@ describe("pullCurrentBranch", () => {
       Effect.gen(function* () {
         const { cwd, initialBranch, remote, remoteHead } = yield* cloneBehindRemote;
         yield* git(cwd, ["fetch", "origin"]);
-        yield* git(cwd, rewrite
-          ? ["config", `url.${target}.insteadOf`, remote]
-          : ["remote", "set-url", "origin", target]);
+        yield* git(
+          cwd,
+          rewrite
+            ? ["config", `url.${target}.insteadOf`, remote]
+            : ["remote", "set-url", "origin", target],
+        );
         const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
         const transfers: Array<ChildProcess.StandardCommand> = [];
         const spawner = ChildProcessSpawner.make((command) => {
-          if (ChildProcess.isStandardCommand(command) &&
-              ["fetch", "set-head", "pull", "ls-remote"].some((arg) => command.args.includes(arg))) {
+          if (
+            ChildProcess.isStandardCommand(command) &&
+            ["fetch", "set-head", "pull", "ls-remote"].some((arg) => command.args.includes(arg))
+          ) {
             transfers.push(command);
             return Effect.succeed(makeSuccessfulHandle(""));
           }
@@ -1084,7 +1161,10 @@ describe("pullCurrentBranch", () => {
         );
         assert.equal((yield* driver.statusDetails(cwd)).behindCount, 1);
         assert.equal((yield* driver.statusDetailsRemote(cwd)).behindCount, 1);
-        assert.equal((yield* driver.readStatusPoll(cwd, initialBranch, true))?.details.behindCount, 1);
+        assert.equal(
+          (yield* driver.readStatusPoll(cwd, initialBranch, true))?.details.behindCount,
+          1,
+        );
         assert.equal(transfers.length, 0);
         const update = yield* driver.pullCurrentBranch(cwd, { localOnly: true });
         assert.equal(transfers.length, 0);

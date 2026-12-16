@@ -1,5 +1,7 @@
 import {
   AgentToolsListError,
+  SourceControlProviderKind,
+  SourceControlRepositoryError,
   GitCommandError,
   OrchestrationDispatchCommandError,
 } from "@t3tools/contracts";
@@ -271,6 +273,7 @@ import {
 } from "./attachmentStore.ts";
 import { parseBase64DataUrl } from "./imageMime.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
+import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
@@ -292,7 +295,7 @@ import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
 import * as ThreadWorkspaceService from "./project/ThreadWorkspaceService.ts";
-import { mutateProjectWithClone } from "./project/ProjectMutation.ts";
+import { mutateProjectWithClone, registerCloneProject } from "./project/ProjectMutation.ts";
 import * as ProjectCloneTracker from "./project/ProjectCloneTracker.ts";
 import * as RepositoryIdentityResolver from "./project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
@@ -1176,6 +1179,8 @@ function projectFileFailureContext(
     | KnownWorkspaces.UnknownWorkspaceError,
 ): {
   readonly failure: ProjectFileFailure;
+  readonly hardLinked?: true;
+  readonly message?: string;
   readonly resolvedPath?: string;
   readonly resolvedWorkspaceRoot?: string;
   readonly operation?: ProjectFileOperation;
@@ -1185,6 +1190,13 @@ function projectFileFailureContext(
     case "WorkspacePathOutsideRootError":
     case "UnknownWorkspaceError":
       return { failure: "workspace_path_outside_root" };
+    case "WorkspaceHardLinkedFileError":
+      return {
+        failure: "operation_failed",
+        operation: error.operation,
+        message: error.message,
+        ...(error.operation === "open" ? { hardLinked: true as const } : {}),
+      };
     case "WorkspaceFileSystemOperationError":
       return {
         failure: "operation_failed",
@@ -2173,6 +2185,13 @@ export const layerWsRpc = (
       const textGenerators = yield* TextGenerators.TextGenerators;
       const sourceControlRepositories =
         yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      const withCloneAccess = Effect.provideService(
+        SourceControlRepositoryService.CloneFilesystemAccess,
+        SourceControlRepositoryService.cloneFilesystemGrant(
+          currentSession.scopes,
+          projectStore.listShells(),
+        ),
+      );
       const sourceControlSignIn = yield* SourceControlSignIn.SourceControlSignIn;
       const withPullRequestViewer = pullRequests.withRoutingCredential;
       // The panel's reads for a pull request the user opened go out during a rate-limit pause.
@@ -2620,7 +2639,11 @@ export const layerWsRpc = (
       );
 
       const mutateProject = Effect.fn("ws.projects.mutate")(function* (mutation: ProjectMutation) {
-        return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+        const operation = mutateProjectWithClone(projectService, projectCloneTracker, mutation);
+        // Only deletion needs the session grant to capture clone cleanup rights.
+        return yield* mutation.type === "project.delete"
+          ? operation.pipe(withCloneAccess)
+          : operation;
       });
 
       const resolveSearchThreadInput = Effect.fn("ws.orchestrationV2.resolveSearchThreadInput")(
@@ -3845,7 +3868,7 @@ export const layerWsRpc = (
         [WS_METHODS.sourceControlLookupRepository]: (input) =>
           sourceControlRepositories.lookupRepository(input),
         [WS_METHODS.sourceControlCloneRepository]: (input) =>
-          sourceControlRepositories.cloneRepository(input),
+          sourceControlRepositories.cloneRepository(input).pipe(withCloneAccess),
         [WS_METHODS.sourceControlSignInStart]: (input) => sourceControlSignIn.start(input),
         [WS_METHODS.sourceControlSignInWait]: (input) => sourceControlSignIn.wait(input),
         [WS_METHODS.sourceControlSignInCancel]: (input) => sourceControlSignIn.cancel(input),
@@ -3853,33 +3876,33 @@ export const layerWsRpc = (
         [WS_METHODS.sourceControlStarred]: (input) => sourceControlSignIn.starred(input),
         [WS_METHODS.sourceControlStar]: (input) => sourceControlSignIn.star(input),
         [WS_METHODS.projectCloneStart]: (input) =>
-          projectCloneTracker.start(input, {
-            createProject: (project) =>
-              projectService
-                .create({
-                  commandId: CommandId.make(`project-clone-create:${project.projectId}`),
-                  projectId: project.projectId,
-                  title: project.title,
-                  workspaceRoot: project.workspaceRoot,
-                  createWorkspaceRootIfMissing: true,
-                })
-                .pipe(
-                  Effect.asVoid,
-                  Effect.mapError((cause) =>
-                    cause._tag === "ProjectConflictError"
-                      ? cause
-                      : new OrchestrationDispatchCommandError({
-                          message: "Failed to create clone project.",
-                          cause,
-                        }),
+          projectCloneTracker
+            .start(input, {
+              createProject: (project) => registerCloneProject(projectService, project),
+              onCloned: (clone) =>
+                projectService
+                  .finishClone(
+                    clone,
+                    sourceControlRepositories.verifyCloneDestination(
+                      clone.workspaceRoot,
+                      clone.destinationIdentity,
+                    ),
+                  )
+                  .pipe(
+                    Effect.mapError((cause) =>
+                      cause._tag === "SourceControlRepositoryError"
+                        ? cause
+                        : new SourceControlRepositoryError({
+                            operation: "cloneRepository",
+                            provider: SourceControlProviderKind.make("unknown"),
+                            detail: "The cloned project could not be finalized.",
+                            cause,
+                          }),
+                    ),
+                    Effect.flatMap(refreshGitStatus),
                   ),
-                ),
-            onCloned: (clone) =>
-              projectService.finishClone(clone).pipe(
-                Effect.flatMap((project) => refreshGitStatus(project.workspaceRoot)),
-                Effect.ignoreCause({ log: true }),
-              ),
-          }),
+            })
+            .pipe(withCloneAccess),
         [WS_METHODS.projectsEnsureScratch]: () =>
           managedFolders.ensureScratchProject.pipe(
             Effect.mapError(
@@ -3911,9 +3934,15 @@ export const layerWsRpc = (
               ),
             ),
         [WS_METHODS.projectCloneCancel]: (input) =>
-          projectCloneTracker.cancel(input.projectId).pipe(Effect.map((applied) => ({ applied }))),
+          projectCloneTracker.cancel(input.projectId).pipe(
+            withCloneAccess,
+            Effect.map((applied) => ({ applied })),
+          ),
         [WS_METHODS.projectCloneRetry]: (input) =>
-          projectCloneTracker.retry(input.projectId).pipe(Effect.map((applied) => ({ applied }))),
+          projectCloneTracker.retry(input.projectId).pipe(
+            withCloneAccess,
+            Effect.map((applied) => ({ applied })),
+          ),
         [WS_METHODS.subscribeProjectClones]: () => projectCloneTracker.stream,
         [WS_METHODS.sourceControlPublishRepository]: (input) =>
           sourceControlRepositories.publishRepository(input).pipe(
@@ -4001,6 +4030,9 @@ export const layerWsRpc = (
               (cause) =>
                 new ProjectMutationError({
                   commandId: mutation.commandId,
+                  ...(cause._tag === "ProjectInvalidError" && cause.reason
+                    ? { reason: cause.reason }
+                    : {}),
                   message:
                     cause._tag === "ProjectNotEmptyError" || cause._tag === "ProjectInvalidError"
                       ? cause.message
@@ -4377,7 +4409,22 @@ export const layerWsRpc = (
         [WS_METHODS.subscribeDiscoveredLocalServers]: (input) =>
           Stream.callback<DiscoveredLocalServerList>((queue) =>
             Effect.gen(function* () {
-              const configuredUrls = input.configuredUrls ?? [];
+              const configuredUrls = PortScanner.authorizedProbeUrls(
+                currentSession.scopes,
+                input.configuredUrls ?? [],
+                // Hold settings stable for the archive-state query only. The
+                // scanner releases this snapshot before doing any network I/O.
+                serverSettings.withSettingsSnapshot((settings) =>
+                  projectStore.listShells().pipe(
+                    Effect.map((projects) =>
+                      projects.map((project) => ({
+                        archivedAt: project.archivedAt,
+                        scripts: resolveProjectScripts(settings, project),
+                      })),
+                    ),
+                  ),
+                ),
+              );
               yield* portDiscovery.retain;
               const initial = yield* portDiscovery.scan(configuredUrls);
               const initialScannedAt = DateTime.formatIso(yield* DateTime.now);

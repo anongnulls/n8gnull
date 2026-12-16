@@ -1,4 +1,5 @@
 import { BRAND } from "./brand.ts";
+import { trimEndChars } from "./String.ts";
 
 /**
  * The vendors' own install scripts for the CLIs n8gnull can set up on first run. The server runs
@@ -40,7 +41,7 @@ export function vendorCliBinary(driver: VendorCliInstallDriver): string {
 function expandLeadingTilde(value: string, home: string, sep: string): string {
   if (value === "~") return home;
   if (value.startsWith("~/") || value.startsWith("~\\")) {
-    const trimmedHome = home.replace(/[\\/]+$/u, "");
+    const trimmedHome = trimEndChars(home, "/\\");
     return `${trimmedHome}${sep}${value.slice(2)}`;
   }
   return value;
@@ -48,7 +49,7 @@ function expandLeadingTilde(value: string, home: string, sep: string): string {
 
 export function vendorCliToolsBinDirectory(baseDir: string, platform: NodeJS.Platform): string {
   const sep = platform === "win32" ? "\\" : "/";
-  const trimmed = baseDir.replace(/[\\/]+$/u, "");
+  const trimmed = trimEndChars(baseDir, "/\\");
   return `${trimmed}${sep}tools${sep}bin`;
 }
 
@@ -72,6 +73,6 @@ export function vendorCliInstallDirectories(input: {
   const configuredBase = input.baseDir?.trim() || read("N8GNULL_HOME");
   const baseDir = configuredBase
     ? expandLeadingTilde(configuredBase, input.home, sep)
-    : `${input.home.replace(/[\\/]+$/u, "")}${sep}${BRAND.dataDirName}`;
+    : `${trimEndChars(input.home, "/\\")}${sep}${BRAND.dataDirName}`;
   return [vendorCliToolsBinDirectory(baseDir, input.platform)];
 }

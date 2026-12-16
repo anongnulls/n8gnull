@@ -226,6 +226,11 @@ describe("readEnvironmentFromWindowsShell", () => {
 });
 
 describe("mergePathValues", () => {
+  it("keeps literal quotes and spaces in POSIX path entries", () => {
+    const path = '  "/tools with spaces"  ';
+    expect(mergePathValues(path, "/tools with spaces", "linux")).toBe(`${path}:/tools with spaces`);
+  });
+
   it("sanitizes and dedupes Windows entries while preserving preferred order", () => {
     expect(
       mergePathValues(
@@ -240,6 +245,24 @@ describe("mergePathValues", () => {
 });
 
 effectIt.layer(NodeServices.layer)("resolveCommandPath", (it) => {
+  it.effect("normalizePathEntry removes repeated outer quotes and spaces on Windows", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "tools with spaces " });
+      const executable = path.join(cwd, "probe.CMD");
+      yield* fs.writeFileString(executable, "");
+      const resolved = yield* resolveCommandPath("probe", {
+        env: { PATH: `  """${cwd}""  `, PATHEXT: ".CMD" },
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(CommandResolutionCache, new Map()),
+        Effect.provideServiceEffect(PathDirectoryListings, makePathDirectoryListings),
+      );
+      expect(resolved).toBe(executable);
+    }),
+  );
+
   it.effect("returns the listed casing of a Windows executable found by case folding", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -1,3 +1,5 @@
+import { trimEndChars } from "./String.ts";
+
 export function isWindowsDrivePath(value: string): boolean {
   return /^[a-zA-Z]:([/\\]|$)/.test(value);
 }
@@ -44,9 +46,7 @@ function trimTrailingPathSeparators(value: string): string {
   if (value.length === 0 || isRootPath(value)) {
     return value;
   }
-  const trimmed = value.startsWith("/")
-    ? value.replace(/\/+$/g, "")
-    : value.replace(/[\\/]+$/g, "");
+  const trimmed = trimEndChars(value, value.startsWith("/") ? "/" : "/\\");
   if (trimmed.length === 0) {
     return value;
   }
@@ -158,7 +158,7 @@ export function isPosixAbsolutePath(path: string): boolean {
 
 export function fileBasename(path: string): string {
   const isPosix = isPosixAbsolutePath(path);
-  const trimmed = path.replace(isPosix ? /\/+$/ : /[/\\]+$/, "");
+  const trimmed = trimEndChars(path, isPosix ? "/" : "/\\");
   if (trimmed.length === 0) return path;
   const separatorIndex = isPosix
     ? trimmed.lastIndexOf("/")
@@ -182,14 +182,15 @@ export function workspaceRelativeFilePath(
   const normalizedPath = caseInsensitive
     ? stripSlashPrefixedWindowsDrive(path.replaceAll("\\", "/"))
     : path;
-  const normalizedRoot = (
+  const normalizedRoot = trimEndChars(
     caseInsensitive
       ? stripSlashPrefixedWindowsDrive(workspaceRoot.replaceAll("\\", "/"))
-      : workspaceRoot
-  ).replace(/\/+$/, "");
+      : workspaceRoot,
+    "/",
+  );
   const pathForCompare = caseInsensitive ? normalizedPath.toLowerCase() : normalizedPath;
   const rootForCompare = caseInsensitive ? normalizedRoot.toLowerCase() : normalizedRoot;
-  if (pathForCompare.replace(/\/+$/, "") === rootForCompare) return ".";
+  if (trimEndChars(pathForCompare, "/") === rootForCompare) return ".";
   if (!pathForCompare.startsWith(`${rootForCompare}/`)) return null;
   const relativePath = normalizedPath.slice(normalizedRoot.length + 1).replace(/^\/+/, "");
   // `/repo/../x` starts with the root but escapes it; the server rejects that as a workspace path.
@@ -213,8 +214,38 @@ export function isHostPath(value: string): boolean {
 
 // Finder and Explorer copy a path ready for a shell: `'/a b'`, `/a\'s\ b`, or `"C:\a b"`.
 // Explorer's `"C:\"` ends in a backslash, so Windows paths are matched before shell escapes are.
-const QUOTED_PATH_AT_END =
-  /(?:'((?:[^']|'\\'')+)'|"([a-zA-Z]:[^"]*|\\\\[^"]*)"|"((?:[^"\\]|\\[\s\S])+)")\s*$/;
+function quotedPathAtEnd(text: string): { index: number; path: string } | undefined {
+  const end = text.trimEnd().length - 1;
+  if (end < 2) return;
+  if (text[end] === "'") {
+    // Walk past escaped apostrophes without retrying the suffix at every quote.
+    let index = end - 1;
+    while (index >= 0) {
+      if (text[index] !== "'") index--;
+      else if (index >= 3 && text.startsWith("'\\''", index - 3)) index -= 4;
+      else break;
+    }
+    if (index < 0 || index === end - 1) return;
+    return { index, path: text.slice(index + 1, end).replaceAll("'\\''", "'") };
+  }
+  if (text[end] !== '"') return;
+  const lastQuote = text.lastIndexOf('"', end - 1);
+  if (lastQuote < 0) return;
+  // Only an unescaped double quote restarts the POSIX candidate.
+  let index = text.indexOf('"');
+  let escaped = false;
+  for (let i = index + 1; i < end; i++) {
+    if (!escaped && text[i] === '"') index = i;
+    escaped = !escaped && text[i] === "\\";
+  }
+  const windows = text.slice(lastQuote + 1, end);
+  if ((escaped || index === lastQuote) && isWindowsAbsolutePath(windows)) {
+    return { index: lastQuote, path: windows };
+  }
+  if (escaped || index === end - 1) return;
+  const quoted = text.slice(index + 1, end);
+  return { index, path: quoted.replace(DOUBLE_QUOTED_ESCAPE, "$1") };
+}
 const SHELL_ESCAPE = /\\([\s'"\\()[\]{}<>|&;$`!*?#~^=])/g;
 // Inside POSIX double quotes a backslash only escapes these; `"\q"` keeps its backslash.
 const DOUBLE_QUOTED_ESCAPE = /\\(["\\$`])/g;
@@ -234,15 +265,17 @@ export function resolvePastedPath(previous: string, next: string): string {
     : previous.startsWith(next);
   if (isTyping) return next;
 
-  const match = QUOTED_PATH_AT_END.exec(next);
+  // Keep the pasted opening quote separate from shell escapes in the existing prefix.
+  const appended = previous && next.startsWith(previous) ? next.slice(previous.length) : "";
+  if (appended.startsWith("'") || appended.startsWith('"')) {
+    const suffix = quotedPathAtEnd(appended);
+    if (suffix?.index === 0 && isPastedFolderPath(suffix.path)) return suffix.path;
+  }
+
+  const match = quotedPathAtEnd(next);
   // Text before the quote that wasn't in the box is a search, not a folder to paste after.
   if (match && previous.startsWith(next.slice(0, match.index).trimEnd())) {
-    const quoted =
-      match[1]?.replaceAll("'\\''", "'") ??
-      match[2] ??
-      match[3]?.replace(DOUBLE_QUOTED_ESCAPE, "$1") ??
-      "";
-    if (isPastedFolderPath(quoted)) return quoted;
+    if (isPastedFolderPath(match.path)) return match.path;
   }
 
   // Without a trailing separator, `/a` then `/a/b` is a longer path, not one pasted after a folder.
@@ -256,6 +289,6 @@ export function resolvePastedPath(previous: string, next: string): string {
 export function resolveWorkspaceFilePath(path: string, workspaceRoot: string): string {
   if (isAbsolutePath(path) || path.startsWith("~/") || path.startsWith("~\\")) return path;
   const isWindows = isWindowsAbsolutePath(workspaceRoot);
-  const base = workspaceRoot.replace(isWindows ? /[/\\]+$/ : /\/+$/, "");
+  const base = trimEndChars(workspaceRoot, isWindows ? "/\\" : "/");
   return isWindows ? `${base}\\${path.replaceAll("/", "\\")}` : `${base}/${path}`;
 }

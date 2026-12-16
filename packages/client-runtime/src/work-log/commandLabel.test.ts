@@ -7,6 +7,12 @@ import {
 } from "./commandLabel.ts";
 
 describe("commandProgramName", () => {
+  it("recognizes complete flag bundles and rejects trailing non-letters", () => {
+    const bundle = "c".repeat(25_000);
+    expect(commandProgramName("zsh +" + bundle + " 'git status'")).toBe("git");
+    expect(commandProgramName("zsh +" + bundle + "1 'git status'")).not.toBe("git");
+  });
+
   it.each([
     ['bash -euo pipefail -c "ls -la"', "ls"],
     ["zsh -lc 'CI=1 env -u DEBUG sudo -u root vp test run'", "vp"],

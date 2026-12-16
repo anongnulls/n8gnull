@@ -93,6 +93,7 @@ export interface UpdateProjectInput extends CommandMetadata {
 
 export interface DeleteProjectInput extends CommandMetadata {
   readonly projectId: ProjectId;
+  readonly expectedCloneAttemptId?: string;
   readonly force?: boolean;
 }
 
@@ -494,6 +495,7 @@ const mutateProject = Effect.fn("EnvironmentCommands.mutateProject")(function* (
         readonly type: "project.delete";
         readonly commandId: CommandId;
         readonly projectId: ProjectId;
+        readonly expectedCloneAttemptId?: string;
         readonly force?: boolean;
       },
 ) {
@@ -554,6 +556,9 @@ export const deleteProject = Effect.fn("EnvironmentCommands.deleteProject")(func
     type: "project.delete",
     commandId: yield* allocateCommandId(input),
     projectId: input.projectId,
+    ...(input.expectedCloneAttemptId === undefined
+      ? {}
+      : { expectedCloneAttemptId: input.expectedCloneAttemptId }),
     ...(input.force === undefined ? {} : { force: input.force }),
   });
 });

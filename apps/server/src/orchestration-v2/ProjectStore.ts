@@ -1,5 +1,8 @@
 import {
   type ApplicationProjectEvent,
+  type CommandId,
+  type ProjectCloneCleanup,
+  ProjectCleanupStatus,
   IsoDateTime,
   ModelSelection,
   type OrchestrationProjectShell,
@@ -51,6 +54,8 @@ export const ProjectRow = Schema.Struct({
 });
 export type ProjectRow = typeof ProjectRow.Type;
 
+const decodeCleanupStatus = Schema.decodeUnknownEffect(ProjectCleanupStatus);
+
 const ProjectDbRow = Schema.Struct({
   ...ProjectRow.fields,
   defaultModelSelection: Schema.NullOr(Schema.fromJsonString(ModelSelection)),
@@ -87,6 +92,21 @@ export class ProjectStoreV2 extends Context.Service<
   {
     /** Call inside the commit transaction. */
     readonly apply: (event: ApplicationProjectEvent) => Effect.Effect<void, ProjectStoreV2Error>;
+    /** Record possible leftover files atomically with a new project deletion. */
+    readonly beginCloneCleanup: (
+      projectId: ProjectId,
+      commandId: CommandId,
+      destinationPath: string,
+    ) => Effect.Effect<void, ProjectStoreV2Error>;
+    readonly settleCloneCleanup: (
+      projectId: ProjectId,
+      commandId: CommandId,
+      status: ProjectCloneCleanup["status"] | null,
+    ) => Effect.Effect<void, ProjectStoreV2Error>;
+    readonly getCleanupStatus: (
+      projectId: ProjectId,
+      commandId?: CommandId,
+    ) => Effect.Effect<ProjectCleanupStatus, ProjectStoreV2Error>;
     readonly get: (
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
@@ -323,6 +343,76 @@ export const make = Effect.gen(function* () {
 
   return ProjectStoreV2.of({
     apply,
+    beginCloneCleanup: Effect.fn("ProjectStoreV2.beginCloneCleanup")(
+      (projectId, commandId, destinationPath) =>
+        sql`
+        INSERT INTO project_clone_cleanup (project_id, command_id, status, show_root)
+        SELECT project_id, ${commandId}, 'unknown', workspace_root = ${destinationPath}
+        FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NOT NULL
+        RETURNING project_id
+      `.pipe(
+          Effect.filterOrFail(
+            (rows) => rows.length === 1,
+            () => "Cleanup marker was not recorded.",
+          ),
+          Effect.asVoid,
+          mapError("beginCloneCleanup"),
+        ),
+    ),
+    settleCloneCleanup: Effect.fn("ProjectStoreV2.settleCloneCleanup")(
+      (projectId, commandId, status) =>
+        sql
+          .withTransaction(
+            Effect.gen(function* () {
+              if (status === null)
+                yield* sql`DELETE FROM project_clone_cleanup
+                  WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`;
+              else
+                yield* sql`UPDATE project_clone_cleanup SET status = ${status}
+                  WHERE project_id = ${projectId} AND command_id = ${commandId} AND status = 'unknown'`;
+              // A skipped write is safe only when the requested result already holds.
+              const [row] = yield* sql<{ readonly status: string }>`
+                SELECT status FROM project_clone_cleanup
+                WHERE project_id = ${projectId} AND command_id = ${commandId}
+              `;
+              if ((row?.status ?? null) !== status)
+                return yield* Effect.fail("Cleanup settlement was not recorded.");
+            }),
+          )
+          .pipe(mapError("settleCloneCleanup")),
+    ),
+    getCleanupStatus: Effect.fn("ProjectStoreV2.getCleanupStatus")((projectId, commandId) =>
+      sql<{
+        readonly projectState: string;
+        readonly status: string | null;
+        readonly destinationPath: string | null;
+      }>`
+        SELECT CASE WHEN p.deleted_at IS NULL THEN 'present' ELSE 'deleted' END AS "projectState",
+               c.status,
+               CASE WHEN c.status <> 'unknown' AND c.show_root = 1 THEN p.workspace_root END AS "destinationPath"
+        FROM projection_projects p
+        LEFT JOIN project_clone_cleanup c ON p.project_id = c.project_id AND p.deleted_at IS NOT NULL
+          ${commandId === undefined ? sql`` : sql`AND c.command_id = ${commandId}`}
+        WHERE p.project_id = ${projectId}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.flatMap(([row]) =>
+          decodeCleanupStatus({
+            projectState: row?.projectState ?? "missing",
+            cloneCleanup:
+              row?.status == null
+                ? null
+                : {
+                    status: row.status,
+                    ...(row.destinationPath === null
+                      ? {}
+                      : { destinationPath: row.destinationPath }),
+                  },
+          }),
+        ),
+        mapError("getCleanupStatus"),
+      ),
+    ),
     get,
     list,
     findActiveByWorkspaceRoot,

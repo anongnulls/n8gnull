@@ -64,6 +64,7 @@ import {
   DpopFailureReason,
   AuthSessionId,
   ForwardCompatibleOptional,
+  ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
@@ -101,7 +102,7 @@ import {
   OrchestrationV2ThreadHistoryPage,
   OrchestrationV2ThreadTranscript,
 } from "./orchestrationV2.ts";
-import { Project, ProjectMutation, ProjectSnapshot } from "./project.ts";
+import { Project, ProjectCleanupStatus, ProjectMutation, ProjectSnapshot } from "./project.ts";
 import {
   PullRequestDiffInput,
   PullRequestDiffResult,
@@ -184,6 +185,7 @@ export const EnvironmentInternalErrorReason = Schema.Literals([
   "connect_device_approve_failed",
   "connect_device_revoke_failed",
   "project_snapshot_failed",
+  "project_cleanup_status_failed",
   "project_mutation_failed",
   "orchestration_snapshot_failed",
   "orchestration_thread_snapshot_failed",
@@ -869,6 +871,14 @@ class EnvironmentProjectsHttpApi extends HttpApiGroup.make("projects")
     HttpApiEndpoint.get("snapshot", "/api/projects", {
       headers: OptionalBearerHeaders,
       success: ProjectSnapshot,
+      error: EnvironmentProjectSnapshotErrors,
+    }).middleware(EnvironmentAuthenticatedAuth),
+  )
+  .add(
+    HttpApiEndpoint.get("cleanupStatus", "/api/projects/cleanup-status", {
+      headers: OptionalBearerHeaders,
+      query: Schema.Struct({ projectId: ProjectId }),
+      success: ProjectCleanupStatus,
       error: EnvironmentProjectSnapshotErrors,
     }).middleware(EnvironmentAuthenticatedAuth),
   )

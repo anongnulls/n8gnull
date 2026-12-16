@@ -4,13 +4,15 @@ import { m as resolveMessage } from "../../i18n/messages";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
 import { useEnvironmentsWithScope } from "../../state/session";
-import { mapAtomCommandResult, settlePromise } from "@t3tools/client-runtime/state/runtime";
+import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { planProjectRemoval } from "@t3tools/client-runtime/state/projects";
+import {
+  planProjectRemoval,
+  projectRemovalFileNotice,
+} from "@t3tools/client-runtime/state/projects";
 import { type EnvironmentId, type SidebarProjectGroupingMode } from "@t3tools/contracts";
 import {
   checkProjectAccess,
-  reportProjectFailure,
   useProjectGroupUpdate,
   type ProjectGroupUpdate,
 } from "../../hooks/useProjectGroupUpdate";
@@ -37,6 +39,7 @@ import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environmen
 import { useThreadShells, waitForProjectRemoval } from "../../state/entities";
 import { refreshProjectFaviconUrl } from "../../state/assets";
 import { projectEnvironment } from "../../state/projects";
+import { useConfirmProjectRemoval } from "../projectRemovalToast";
 import { ProjectFavicon } from "../ProjectFavicon";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -273,6 +276,7 @@ function ProjectDetail({
   hasOtherMembers: boolean;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const navigate = useNavigate({ from: "/settings" });
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const { environments } = useEnvironments();
@@ -288,6 +292,7 @@ function ProjectDetail({
       (member) => environmentById.get(member.environmentId)?.serverConfig != null,
     ) ?? group.memberProjects[0]!;
   const threads = useThreadShells();
+  const confirmRemoval = useConfirmProjectRemoval();
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
@@ -393,21 +398,22 @@ function ProjectDetail({
       const memberThreads = projectThreads.filter(
         (thread) => thread.environmentId === member.environmentId && thread.projectId === member.id,
       );
-      const result = mapAtomCommandResult(
-        await deleteProject({
-          environmentId: member.environmentId,
-          input: {
-            projectId: member.id,
-            force: true,
-          },
-        }),
-        () => undefined,
-      );
-      if (result._tag === "Failure") {
-        reportProjectFailure(gt`Failed to remove "${{ title: member.title }}"`, result);
-        return;
-      }
+      const result = await deleteProject({
+        environmentId: member.environmentId,
+        input: {
+          projectId: member.id,
+          force: true,
+        },
+      });
       const projectRef = scopeProjectRef(member.environmentId, member.id);
+      if (
+        !(await confirmRemoval(
+          projectRef,
+          result,
+          gt`Failed to remove "${{ title: member.title }}"`,
+        ))
+      )
+        return;
       await waitForProjectRemoval(projectRef);
       releaseProjectDraftUploads(
         projectRef,
@@ -710,18 +716,19 @@ function ProjectDetail({
                   ? gt`Remove this project everywhere`
                   : gt`Remove project`
             }
-            description={
+            description={[
               hasOtherMembers
-                ? gt`Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched.`
+                ? gt`Deletes the selected machine's checkout entries and their threads. Other machines are unaffected.`
                 : group.memberProjects.length > 1
                   ? gt`${plural(
                       { count: group.memberProjects.length },
                       {
-                        other: part`Deletes all ${{ count: group.memberProjects.length }} checkout entries and their threads on every machine. Files on disk are not touched.`,
+                        other: part`Deletes all ${{ count: group.memberProjects.length }} checkout entries and their threads on every machine.`,
                       },
                     )}`
-                  : gt`Deletes the project entry and its threads. Files on disk are not touched.`
-            }
+                  : gt`Deletes the project entry and its threads.`,
+              m(projectRemovalFileNotice),
+            ].join(" ")}
             control={
               <Button
                 size="sm"

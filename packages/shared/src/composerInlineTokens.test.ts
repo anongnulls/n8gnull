@@ -73,9 +73,12 @@ describe("collectComposerInlineTokens", () => {
     ]);
   });
 
-  it.each(["@expo/ui"])("keeps scoped package reference %s as plain text", (reference) => {
-    expect(collectComposerInlineTokens(`Install ${reference} next`)).toEqual([]);
-  });
+  it.each(["@expo/ui", "@scope/pkg/sub/path", "@scope/pkg/" + "a/".repeat(1000) + "b"])(
+    "keeps scoped package reference %s as plain text",
+    (reference) => {
+      expect(collectComposerInlineTokens(`Install ${reference} next`)).toEqual([]);
+    },
+  );
 
   it.each(["@namespace.foo(bar)"])("keeps decorator call %s as plain text", (reference) => {
     expect(collectComposerInlineTokens(`${reference}\nclass Example {}`)).toEqual([]);

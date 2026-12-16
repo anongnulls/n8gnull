@@ -6,6 +6,8 @@ import {
   NodeId,
   type OrchestrationV2AppThread,
   ProjectId,
+  SourceControlProviderKind,
+  SourceControlRepositoryError,
   ProviderInstanceId,
   RuntimeRequestId,
   ThreadId,
@@ -14,7 +16,10 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -37,6 +42,9 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
+import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
+import { mutateProjectWithClone } from "./ProjectMutation.ts";
+import * as Repositories from "../sourceControl/SourceControlRepositoryService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 
 const layerEventPersistence = EventSink.layer.pipe(
@@ -132,6 +140,390 @@ function nativeThreadCreated(projectId: ProjectId, threadId: ThreadId) {
     payload,
   };
 }
+
+it.effect.each(["removed", "refused", "failed", "verified empty checkout"] as const)(
+  "recovers %s cleanup after a lost response and restart without repeating removal",
+  (scenario) =>
+    Effect.gen(function* () {
+      const verifiedEmpty = scenario === "verified empty checkout";
+      const status = verifiedEmpty ? "removed" : scenario;
+      const projectId = ProjectId.make("project:delete-readback");
+      yield* seedProject(projectId);
+      yield* Effect.gen(function* () {
+        const store = yield* ProjectStore.ProjectStoreV2;
+        const writes: unknown[] = [];
+        let failRead = true;
+        const service = yield* ProjectService.make.pipe(
+          Effect.provideService(ProjectStore.ProjectStoreV2, {
+            ...store,
+            settleCloneCleanup: (id, operation, result) =>
+              Effect.gen(function* () {
+                writes.push([id, operation, result]);
+                if (writes.length === 1) {
+                  return yield* new ProjectStore.ProjectStoreV2Error({
+                    operation: "settleCloneCleanup",
+                    cause: new Error("Transient storage failure"),
+                  });
+                }
+                yield* store.settleCloneCleanup(id, operation, result);
+              }),
+            get: (id, options) =>
+              store.get(id, options).pipe(
+                Effect.map((row) => {
+                  if (failRead && Option.isSome(row) && row.value.deletedAt !== null) {
+                    failRead = false;
+                    return Option.none();
+                  }
+                  return row;
+                }),
+              ),
+          }),
+        );
+        const events: string[] = [];
+        const denied = new SourceControlRepositoryError({
+          operation: "discardClone",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail: "No destination grant",
+        });
+        const repositories = Layer.mock(Repositories.SourceControlRepositoryService)({
+          prepareClone: (input) =>
+            Effect.gen(function* () {
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  events.push("release");
+                }),
+              );
+              return {
+                destinationPath: input.destinationPath,
+                destinationIdentity: "pin",
+                remoteUrl: input.remoteUrl ?? "",
+                cloneUrl: input.remoteUrl ?? "",
+                repository: null,
+              };
+            }),
+          cloneRepository: () => (verifiedEmpty ? Effect.fail(denied) : Effect.never),
+          verifyCloneDestination: () => (status === "refused" ? Effect.fail(denied) : Effect.void),
+          discardClone: () =>
+            Effect.gen(function* () {
+              events.push("discard");
+              if (status === "failed") return yield* denied;
+              if (verifiedEmpty) return yield* Object.assign(denied, { destinationEmpty: true });
+            }),
+        });
+        const tracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
+        const start = tracker.start(
+          {
+            projectId,
+            title: "repo",
+            createdAt: "2026-01-01T00:00:00.000Z",
+            destinationPath: `/work/${projectId}`,
+            remoteUrl: "https://example.com/demo.git",
+          },
+          { createProject: () => Effect.void, onCloned: () => Effect.void },
+        );
+        yield* start;
+        yield* Effect.yieldNow;
+        const attemptId = (yield* tracker.get(projectId))?.attemptId;
+        const command = {
+          ...(verifiedEmpty ? { expectedCloneAttemptId: attemptId! } : {}),
+          type: "project.delete" as const,
+          commandId: CommandId.make("delete-readback"),
+          projectId,
+        };
+        const deletion = mutateProjectWithClone(service, tracker, command);
+        assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+          projectState: "present",
+          cloneCleanup: null,
+        });
+        assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+        assert.isNull(yield* tracker.get(projectId));
+        const expectedEvents = status === "refused" ? ["release"] : ["discard", "release"];
+        const expected = {
+          status,
+          destinationPath: `/work/${projectId}`,
+        };
+        const write = [projectId, command.commandId, status];
+        assert.deepEqual(writes, [write, write]);
+        assert.deepEqual(events, expectedEvents);
+        yield* start;
+        const replay = yield* deletion;
+        assert.equal(replay.id, projectId);
+        assert.deepEqual(replay.cloneCleanup, expected);
+        yield* Effect.yieldNow;
+        assert.equal((yield* tracker.get(projectId))?.phase, verifiedEmpty ? "failed" : "running");
+        const restarted = yield* ProjectService.make;
+        const emptyTracker = yield* ProjectCloneTracker.make.pipe(Effect.provide(repositories));
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: expected,
+        });
+        assert.deepEqual(
+          (yield* mutateProjectWithClone(restarted, emptyTracker, command)).cloneCleanup,
+          expected,
+        );
+        if (verifiedEmpty) {
+          const stale = yield* Effect.flip(
+            mutateProjectWithClone(restarted, emptyTracker, {
+              ...command,
+              commandId: CommandId.make("different"),
+            }),
+          );
+          assert.equal(stale._tag, "ProjectInvalidError");
+          assert.equal(
+            stale._tag === "ProjectInvalidError" && stale.reason,
+            "clone-attempt-changed",
+          );
+        }
+        assert.deepEqual(yield* store.getCleanupStatus(projectId, CommandId.make("different")), {
+          projectState: "deleted",
+          cloneCleanup: null,
+        });
+        assert.deepEqual(writes, [write, write]);
+        assert.deepEqual(events, expectedEvents);
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect(
+  "keeps an unconfirmed outcome across an interrupted deletion without storing a moved checkout",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("interrupted");
+      const commandId = CommandId.make("delete-interrupted");
+      yield* seedProject(projectId);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ProjectService.make;
+        const receipt = yield* service.deleteWithStatus(
+          { projectId, commandId },
+          "/former/checkout",
+        );
+        assert.isTrue(receipt.committed);
+        // Simulate process loss before the tracker can report a result.
+        const restarted = yield* ProjectService.make;
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "unknown" },
+        });
+        assert.deepEqual((yield* restarted.delete({ projectId, commandId })).cloneCleanup, {
+          status: "unknown",
+        });
+        assert.deepEqual(yield* sql`SELECT * FROM project_clone_cleanup`, [
+          { project_id: projectId, command_id: commandId, status: "unknown", show_root: 0 },
+        ]);
+        const store = yield* ProjectStore.ProjectStoreV2;
+        assert.isTrue(
+          yield* Effect.isFailure(
+            store.settleCloneCleanup(projectId, CommandId.make("different"), "removed"),
+          ),
+        );
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "unknown" },
+        });
+        yield* store.settleCloneCleanup(projectId, commandId, "refused");
+        assert.isTrue(
+          yield* Effect.isFailure(store.settleCloneCleanup(projectId, commandId, "removed")),
+        );
+        assert.deepEqual(yield* restarted.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "refused" },
+        });
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect.each(["removed", "delete"] as const)(
+  "detects a silently skipped %s cleanup settlement and allows idempotent confirmation",
+  (mode) =>
+    Effect.gen(function* () {
+      const status = mode === "delete" ? null : mode;
+      const projectId = ProjectId.make("settlement");
+      const commandId = CommandId.make("settlement-command");
+      yield* seedProject(projectId);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ProjectService.make;
+        const receipt = yield* service.deleteWithStatus({ projectId, commandId }, "/partial");
+        assert.isDefined(receipt.settleCleanup);
+        if (status === null)
+          yield* sql`CREATE TRIGGER skip_write BEFORE DELETE ON project_clone_cleanup
+            BEGIN SELECT RAISE(IGNORE); END`;
+        else
+          yield* sql`CREATE TRIGGER skip_write BEFORE UPDATE ON project_clone_cleanup
+            BEGIN SELECT RAISE(IGNORE); END`;
+        const logs: string[] = [];
+        const settle = receipt.settleCleanup!(status).pipe(
+          Effect.provide(
+            Logger.layer([
+              Logger.make(({ message }) => {
+                logs.push(String(message));
+              }),
+            ]),
+          ),
+        );
+        yield* settle;
+        assert.lengthOf(logs, 1);
+        assert.include(logs[0]!, "Could not confirm partial clone cleanup.");
+        assert.deepEqual((yield* service.getCleanupStatus(projectId)).cloneCleanup, {
+          status: "unknown",
+        });
+        yield* sql`DROP TRIGGER skip_write`;
+        yield* settle;
+        yield* settle;
+        assert.lengthOf(logs, 1);
+        assert.deepEqual(
+          (yield* service.getCleanupStatus(projectId)).cloneCleanup,
+          status === null ? null : { status },
+        );
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect(
+  "commits the deletion and its cleanup marker together and keeps unknown on settlement failure",
+  () =>
+    Effect.gen(function* () {
+      const projectId = ProjectId.make("atomic-cleanup");
+      const command = { projectId, commandId: CommandId.make("atomic-delete"), force: true };
+      const threadIds = [ThreadId.make("atomic-first"), ThreadId.make("atomic-second")] as const;
+      const barrierProject = ProjectId.make("barrier");
+      yield* seedProject(barrierProject);
+      yield* seedProject(projectId);
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const service = yield* ProjectService.make;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        yield* eventSink.write({
+          events: threadIds.map((id) => nativeThreadCreated(projectId, id)),
+        });
+        // A creation on another project marks the end of each batch in the
+        // live stream, so the rollback assertion doesn't depend on a timer.
+        const created = yield* Queue.unbounded<ThreadId>();
+        const deleted: Array<{ threadId: ThreadId; projectState: string }> = [];
+        yield* eventSink.stream({ afterSequence: yield* eventSink.latestSequence() }).pipe(
+          Stream.runForEach(({ event }) =>
+            Effect.gen(function* () {
+              if (event.type === "thread.created") yield* Queue.offer(created, event.threadId);
+              if (event.type === "thread.deleted") {
+                const { projectState } = yield* service.getCleanupStatus(projectId);
+                deleted.push({ threadId: event.threadId, projectState });
+              }
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const flush = Effect.fnUntraced(function* (name: string) {
+          const id = ThreadId.make(name);
+          yield* eventSink.write({ events: [nativeThreadCreated(barrierProject, id)] });
+          assert.equal(yield* Queue.take(created), id);
+        });
+        yield* flush("subscribed");
+        const readDeletions = sql`SELECT event_type FROM orchestration_events
+          WHERE event_type IN ('thread.deleted', 'project.deleted') ORDER BY sequence`;
+        const readCleanup = sql`SELECT thread_id FROM orchestration_v2_effect_outbox
+          WHERE thread_id IN (${threadIds[0]}, ${threadIds[1]})`;
+        yield* sql`CREATE TRIGGER reject_marker BEFORE INSERT ON project_clone_cleanup
+        BEGIN SELECT RAISE(ABORT, 'marker unavailable'); END`;
+        assert.deepEqual(yield* service.getCleanupStatus(ProjectId.make("missing")), {
+          projectState: "missing",
+          cloneCleanup: null,
+        });
+        const deletion = service.deleteWithStatus(command, `/work/${projectId}`);
+        assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+        const store = yield* ProjectStore.ProjectStoreV2;
+        assert.isTrue(Option.isSome(yield* store.get(projectId)));
+        assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+          projectState: "present",
+          cloneCleanup: null,
+        });
+        for (const id of threadIds) {
+          assert.isNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
+        }
+        assert.deepEqual(yield* readDeletions, []);
+        assert.deepEqual(yield* readCleanup, []);
+        yield* sql`DROP TRIGGER reject_marker`;
+        yield* sql`CREATE TRIGGER skip_marker BEFORE INSERT ON project_clone_cleanup
+          BEGIN SELECT RAISE(IGNORE); END`;
+        assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+        assert.deepEqual(yield* readDeletions, []);
+        assert.deepEqual(yield* readCleanup, []);
+        yield* sql`DROP TRIGGER skip_marker`;
+        yield* sql`CREATE TRIGGER reject_second_child BEFORE INSERT ON orchestration_events
+          WHEN NEW.event_type = 'thread.deleted' AND EXISTS (
+            SELECT 1 FROM orchestration_events WHERE event_type = 'thread.deleted'
+          ) BEGIN SELECT RAISE(ABORT, 'second child unavailable'); END`;
+        assert.equal((yield* Effect.flip(deletion))._tag, "ProjectOperationError");
+        assert.deepEqual(yield* readDeletions, []);
+        assert.deepEqual(yield* readCleanup, []);
+        yield* flush("rolled-back");
+        assert.deepEqual(deleted, []);
+        yield* sql`DROP TRIGGER reject_second_child`;
+        const receipt = yield* deletion;
+        assert.isTrue(receipt.committed);
+        yield* flush("committed");
+        const expected = threadIds.map((threadId) => ({ threadId, projectState: "deleted" }));
+        assert.sameDeepMembers(deleted, expected);
+        for (const id of threadIds) {
+          assert.isNotNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
+        }
+        assert.deepEqual(yield* readDeletions, [
+          { event_type: "thread.deleted" },
+          { event_type: "thread.deleted" },
+          { event_type: "project.deleted" },
+        ]);
+        assert.lengthOf(yield* readCleanup, 8);
+        yield* sql`CREATE TRIGGER reject_settlement BEFORE UPDATE ON project_clone_cleanup
+        BEGIN SELECT RAISE(ABORT, 'settlement unavailable'); END`;
+        assert.isDefined(receipt.settleCleanup);
+        yield* receipt.settleCleanup!("refused");
+        assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+          projectState: "deleted",
+          cloneCleanup: { status: "unknown" },
+        });
+        const replay = yield* deletion;
+        assert.isFalse(replay.committed);
+        assert.isUndefined(replay.settleCleanup);
+        assert.lengthOf(yield* readCleanup, 8);
+        assert.lengthOf(yield* readDeletions, 3);
+        yield* flush("replayed");
+        assert.sameDeepMembers(deleted, expected);
+      }).pipe(Effect.provide(layerServices));
+    }).pipe(Effect.provide(layerDatabase)),
+);
+
+it.effect("leaves a tracked project intact when a new thread appears during removal", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("late-child");
+    const first = ThreadId.make("first");
+    const late = ThreadId.make("late");
+    yield* seedProject(projectId);
+    yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({ events: [nativeThreadCreated(projectId, first)] });
+      const service = yield* ProjectService.make.pipe(
+        Effect.provideService(EventSink.EventSinkV2, {
+          ...sink,
+          commitProjectCommand: (input) =>
+            sink
+              .write({ events: [nativeThreadCreated(projectId, late)] })
+              .pipe(Effect.andThen(sink.commitProjectCommand(input))),
+        }),
+      );
+      const command = { projectId, commandId: CommandId.make("late-delete"), force: true };
+      const failed = yield* Effect.flip(service.deleteWithStatus(command, `/work/${projectId}`));
+      assert.equal(failed._tag, "ProjectOperationError");
+      assert.deepEqual(yield* service.getCleanupStatus(projectId), {
+        projectState: "present",
+        cloneCleanup: null,
+      });
+      for (const id of [first, late])
+        assert.isNull((yield* projections.getThreadProjection(id)).thread.deletedAt);
+    }).pipe(Effect.provide(layerServices));
+  }).pipe(Effect.provide(layerDatabase)),
+);
 
 it.effect("retries a partial project deletion without repeating child events or cleanup", () =>
   Effect.gen(function* () {

@@ -8,6 +8,7 @@ import * as Schema from "effect/Schema";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { routineSpan } from "@t3tools/shared/observability";
+import { cleanupPendingAtPath } from "../project/PendingCloneCleanup.ts";
 
 export class WorkspaceRootNotExistsError extends Schema.TaggedError<WorkspaceRootNotExistsError>()(
   "WorkspaceRootNotExistsError",
@@ -143,6 +144,12 @@ const make = Effect.gen(function* () {
       "validate-existing",
     );
     if (!workspaceStat && options?.createIfMissing) {
+      if (yield* cleanupPendingAtPath(normalizedWorkspaceRoot))
+        return yield* new WorkspaceRootCreateFailedError({
+          workspaceRoot,
+          normalizedWorkspaceRoot,
+          cause: "Clone cleanup is still in progress.",
+        });
       yield* fileSystem.makeDirectory(normalizedWorkspaceRoot, { recursive: true }).pipe(
         Effect.mapError(
           (cause) =>

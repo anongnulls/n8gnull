@@ -27,6 +27,10 @@ export function filePreviewReadErrorMessage(
     case "resolved_path_outside_root":
       return resolve(msg("The path resolves to a location outside the workspace."));
     case "operation_failed":
+      if (error.operation === "open" && error.hardLinked)
+        return resolve(
+          msg("Cannot open a hard-linked file. Open a separate copy with a single link."),
+        );
       return error.operation === "realpath-workspace-root"
         ? resolve(msg("The workspace folder could not be accessed."))
         : resolve(

@@ -1,4 +1,6 @@
 import {
+  AuthPreviewOperateScope,
+  type AuthEnvironmentScope,
   CONFIGURED_LOCAL_SERVER_URLS_MAX_ITEMS,
   PREVIEW_URL_MAX_LENGTH,
   PreviewStopLocalServerError,
@@ -36,11 +38,11 @@ export class PortDiscovery extends Context.Service<
   PortDiscovery,
   {
     readonly scan: (
-      configuredUrls?: ReadonlyArray<string>,
+      configuredUrls?: ReadonlyArray<string> | Effect.Effect<ReadonlyArray<string>>,
     ) => Effect.Effect<ReadonlyArray<DiscoveredLocalServer>>;
     readonly subscribe: (
       input: {
-        readonly configuredUrls: ReadonlyArray<string>;
+        readonly configuredUrls: ReadonlyArray<string> | Effect.Effect<ReadonlyArray<string>>;
         readonly initialSnapshot: ReadonlyArray<DiscoveredLocalServer>;
       },
       listener: (servers: ReadonlyArray<DiscoveredLocalServer>) => Effect.Effect<void>,
@@ -116,7 +118,7 @@ const STOP_POLL_INTERVAL = Duration.millis(250);
 type Listener = (servers: ReadonlyArray<DiscoveredLocalServer>) => Effect.Effect<void>;
 
 interface ListenerSubscription {
-  readonly configuredUrls: ReadonlyArray<string>;
+  readonly configuredUrls: Effect.Effect<ReadonlyArray<string>>;
   readonly lastSnapshot: ReadonlyArray<DiscoveredLocalServer>;
 }
 
@@ -176,7 +178,7 @@ const parseConfiguredUrl = (raw: string): URL | null => {
   try {
     const url = new URL(raw);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    if (!isLoopbackHost(url.hostname)) return null;
+    if (!isLoopbackHost(url.hostname) || url.username || url.password) return null;
     return url;
   } catch {
     return null;
@@ -210,6 +212,39 @@ const normalizeConfiguredUrls = (urls: ReadonlyArray<string>): ReadonlyArray<str
   ),
 ];
 
+// A subscription can select a saved script URL, never invent a path or query.
+// Re-read the server's settings on each refresh so removing a script revokes probing.
+export const authorizedProbeUrls = <E>(
+  scopes: ReadonlyArray<AuthEnvironmentScope>,
+  requested: ReadonlyArray<string>,
+  projects: Effect.Effect<
+    ReadonlyArray<{
+      readonly archivedAt?: string | null | undefined;
+      readonly scripts: ReadonlyArray<{ readonly previewUrl?: string | undefined }>;
+    }>,
+    E
+  >,
+): Effect.Effect<ReadonlyArray<string>> => {
+  if (!scopes.includes(AuthPreviewOperateScope) || requested.length === 0)
+    return Effect.succeed([]);
+  const candidates = normalizeConfiguredUrls(requested);
+  return projects.pipe(
+    Effect.map((rows) => {
+      const allowed = new Set<string>();
+      for (const project of rows) {
+        if (project.archivedAt != null) continue;
+        for (const { previewUrl } of project.scripts) {
+          if (!previewUrl) continue;
+          const [canonical] = normalizeConfiguredUrls([previewUrl]);
+          if (canonical) allowed.add(canonical);
+        }
+      }
+      return candidates.filter((url) => allowed.has(url));
+    }),
+    Effect.orElseSucceed(() => []),
+  );
+};
+
 const projectWebProbeSnapshot = (
   snapshot: WebProbeSnapshot,
   configuredUrls: ReadonlyArray<string>,
@@ -223,14 +258,20 @@ const projectWebProbeSnapshot = (
     if (!firstConfiguredByServer.has(serverKey)) firstConfiguredByServer.set(serverKey, raw);
     if (visibleByServer.has(serverKey)) continue;
     const configured = snapshot.configured.get(webProbeCacheKey(raw));
-    if (configured) visibleByServer.set(serverKey, { ...configured, url: raw });
+    if (configured)
+      visibleByServer.set(serverKey, { ...configured, url: raw, probeStatus: "succeeded" });
   }
   // An owned listener whose configured check failed still opens at this caller's configured URL.
   for (const server of snapshot.discovered) {
     const key = localServerKey(server.host, server.port);
     if (visibleByServer.has(key)) continue;
     const configuredUrl = firstConfiguredByServer.get(key);
-    visibleByServer.set(key, configuredUrl ? { ...server, url: configuredUrl } : server);
+    visibleByServer.set(
+      key,
+      configuredUrl
+        ? { ...server, url: configuredUrl, probeStatus: "failed" }
+        : { ...server, probeStatus: "not-probed" },
+    );
   }
   return [...visibleByServer.values()].toSorted((left, right) => left.port - right.port);
 };
@@ -582,6 +623,7 @@ const serversEqual = (
       a.host !== b.host ||
       a.port !== b.port ||
       a.url !== b.url ||
+      a.probeStatus !== b.probeStatus ||
       a.processName !== b.processName ||
       a.pid !== b.pid ||
       a.terminal?.threadId !== b.terminal?.threadId ||
@@ -1180,32 +1222,43 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     );
   });
 
-  const scanSnapshot = (configuredUrls: ReadonlyArray<string>) =>
-    scanSemaphore.withPermits(1)(scanUnlocked(configuredUrls));
-
-  const scanOnce: PortDiscovery["Service"]["scan"] = (configuredUrls = []) => {
-    const normalized = normalizeConfiguredUrls(configuredUrls);
-    return scanSnapshot(normalized).pipe(
-      Effect.map((snapshot) => projectWebProbeSnapshot(snapshot, normalized)),
-      Effect.withSpan("PortDiscovery.scan"),
-    );
-  };
+  const scanOnce: PortDiscovery["Service"]["scan"] = (configuredUrls = []) =>
+    scanSemaphore
+      .withPermits(1)(
+        Effect.gen(function* () {
+          // Approval can change while another scan holds the permit.
+          const urls = Effect.isEffect(configuredUrls) ? yield* configuredUrls : configuredUrls;
+          const normalized = normalizeConfiguredUrls(urls);
+          return projectWebProbeSnapshot(yield* scanUnlocked(normalized), normalized);
+        }),
+      )
+      .pipe(Effect.withSpan("PortDiscovery.scan"));
 
   const pollTick = Effect.fnUntraced(
     function* () {
-      const configuredUrls = [
-        ...new Set(
-          [...(yield* Ref.get(stateRef)).listeners.values()].flatMap(
-            (subscription) => subscription.configuredUrls,
-          ),
-        ),
-      ];
-      const snapshot = yield* scanSnapshot(configuredUrls);
+      const { snapshot, urlsByListener } = yield* scanSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const urlsByListener = new Map<Listener, ReadonlyArray<string>>();
+          const { listeners } = yield* Ref.get(stateRef);
+          for (const [listener, subscription] of listeners) {
+            const urls = yield* subscription.configuredUrls;
+            urlsByListener.set(listener, urls);
+          }
+          const current = (yield* Ref.get(stateRef)).listeners;
+          const configuredUrls = new Set<string>();
+          for (const [listener, urls] of urlsByListener) {
+            if (current.has(listener)) for (const url of urls) configuredUrls.add(url);
+          }
+          return { snapshot: yield* scanUnlocked([...configuredUrls]), urlsByListener };
+        }),
+      );
       const notifications = yield* Ref.modify(stateRef, (state) => {
         const listeners = new Map(state.listeners);
         const changed: Array<readonly [Listener, ReadonlyArray<DiscoveredLocalServer>]> = [];
         for (const [listener, subscription] of listeners) {
-          const next = projectWebProbeSnapshot(snapshot, subscription.configuredUrls);
+          const urls = urlsByListener.get(listener);
+          if (!urls) continue;
+          const next = projectWebProbeSnapshot(snapshot, urls);
           if (serversEqual(subscription.lastSnapshot, next)) continue;
           listeners.set(listener, { ...subscription, lastSnapshot: next });
           changed.push([listener, next]);
@@ -1261,7 +1314,9 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         Ref.update(stateRef, (state) => {
           const listeners = new Map(state.listeners);
           listeners.set(listener, {
-            configuredUrls: normalizeConfiguredUrls(input.configuredUrls),
+            configuredUrls: Effect.isEffect(input.configuredUrls)
+              ? input.configuredUrls.pipe(Effect.map(normalizeConfiguredUrls))
+              : Effect.succeed(normalizeConfiguredUrls(input.configuredUrls)),
             lastSnapshot: input.initialSnapshot,
           });
           return { ...state, listeners };

@@ -1018,7 +1018,11 @@ export function hubRoutes(
   // Claude Code's 1M-context suffix is not part of the model id a hub routes.
   const full = model?.replace(/\[1m\]$/i, "");
   // The hub routes a thinking suffix such as "gpt-5.2(high)" by its base model when one lists it.
-  const base = full?.replace(/\([^)]*\)$/, "");
+  let base = full;
+  if (full?.endsWith(")")) {
+    const suffix = full.indexOf("(", full.lastIndexOf(")", full.length - 2) + 1);
+    if (suffix >= 0) base = full.slice(0, suffix);
+  }
   const lists = (id: string | undefined) =>
     sources.some((source) => source.accounts.some((account) => account.models?.includes(id ?? "")));
   const slug = lists(base) ? base : full;

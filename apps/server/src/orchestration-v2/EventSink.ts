@@ -24,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Semaphore from "effect/Semaphore";
+import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -107,6 +108,12 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
       ? [event.threadId, event.payload.appThreadId]
       : [event.threadId],
   );
+
+/** The caller already holds the deletion lock and these thread locks. */
+export interface ProjectDeletionCascade {
+  readonly threadIds: ReadonlyArray<ThreadId>;
+  readonly run: Effect.Effect<void, unknown>;
+}
 
 export interface EventSinkV2Shape {
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
@@ -255,14 +262,26 @@ export interface EventSinkV2Shape {
     readonly rejectedAt: DateTime.Utc;
     readonly error: string;
   }) => Effect.Effect<CommandReceiptStore.CommandReceiptV2, EventSinkV2Error>;
+  readonly readProjectReceipt: CommandReceiptStore.CommandReceiptStoreV2Shape["getProjectByCommandId"];
+  /** Before a project command's external writes, reject IDs owned by thread commands. */
+  readonly checkProjectCommandReceipt: (
+    commandId: CommandId,
+  ) => Effect.Effect<
+    Option.Option<CommandReceiptStore.ProjectCommandReceiptV2>,
+    CommandReceiptStore.CommandReceiptStoreV2Error | string
+  >;
   readonly commitProjectCommand: (input: {
     readonly commandId: CommandId;
     readonly projectId: ProjectId;
     readonly commandType: string;
     readonly acceptedAt: DateTime.Utc;
     readonly event: UnsequencedProjectEvent;
-    /** Runs before a new command commits, outside the transaction; a failure commits nothing. */
-    readonly beforeCommit?: Effect.Effect<void, unknown>;
+    /** Runs outside the transaction for new commands. Reservations last through commit. */
+    readonly beforeCommit?: Effect.Effect<void, unknown, Scope.Scope>;
+    readonly cloneCleanupDestination?: string;
+    readonly deletionCascade?: ProjectDeletionCascade;
+    /** A read-only filesystem check just before SQLite commits a new project root. */
+    readonly verifyWorkspaceRoot?: Effect.Effect<void, unknown>;
   }) => Effect.Effect<
     { readonly receipt: CommandReceiptStore.ProjectCommandReceiptV2; readonly committed: boolean },
     EventSinkV2Error
@@ -353,9 +372,10 @@ const layerBase: Layer.Layer<
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
-    const commitThenPublishNow = <A, E, R>(
+    const commitThenPublishNow = <A, E, R, V = never>(
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      validate?: (committed: A) => Effect.Effect<void, V>,
     ) =>
       Effect.uninterruptibleMask((restore) => {
         let holdsLane = false;
@@ -371,7 +391,11 @@ const layerBase: Layer.Layer<
         // every subscriber must hear about it before this writer can exit.
         // Otherwise a failed child run can leave its parent's task running.
         return sql
-          .withTransaction(Effect.tap(restore(transaction), () => takeLane))
+          .withTransaction(
+            Effect.tap(restore(transaction), (result) =>
+              validate === undefined ? takeLane : takeLane.pipe(Effect.andThen(validate(result))),
+            ),
+          )
           .pipe(
             Effect.tap(publish),
             Effect.ensuring(
@@ -964,6 +988,16 @@ const layerBase: Layer.Layer<
 
     const usedByThreadCommand = (commandId: CommandId) =>
       Effect.fail(`Command ${commandId} was already used by a thread command.` as const);
+    const checkProjectCommandReceipt = Effect.fnUntraced(function* (commandId: CommandId) {
+      const existing = yield* commandReceipts.getProjectByCommandId(commandId);
+      if (
+        Option.isNone(existing) &&
+        Option.isSome(yield* commandReceipts.getByCommandId(commandId))
+      ) {
+        return yield* usedByThreadCommand(commandId);
+      }
+      return existing;
+    });
     const existingProjectReceipt = (commandId: CommandId) =>
       commandReceipts.getProjectByCommandId(commandId).pipe(
         Effect.flatMap(
@@ -977,6 +1011,7 @@ const layerBase: Layer.Layer<
     const commitProjectEvent = Effect.fnUntraced(function* (
       input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0],
     ) {
+      const { verifyWorkspaceRoot } = input;
       const result = yield* commitThenPublish(
         [],
         Effect.gen(function* () {
@@ -992,14 +1027,40 @@ const layerBase: Layer.Layer<
           if (!(yield* commandReceipts.insertIfAbsent(reserved))) {
             return { receipt: yield* existingProjectReceipt(input.commandId), event: undefined };
           }
+          // A replay never reaches the child commands. Their events and outbox
+          // rows must commit and publish together with the cleanup marker.
+          if (
+            input.event.type === "project.deleted" &&
+            input.cloneCleanupDestination !== undefined
+          ) {
+            if (input.deletionCascade) yield* input.deletionCascade.run;
+            // Another thread could have joined between the snapshot and the
+            // write transaction. Never silently omit it or extend the cascade.
+            const remaining = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_threads
+              WHERE project_id = ${input.projectId} AND deleted_at IS NULL LIMIT 1
+            `;
+            if (remaining.length > 0)
+              return yield* Effect.fail("Project threads changed during removal.");
+          }
           const event = yield* eventStore.appendProjectEvent(input.event);
           yield* projectStore.apply(event);
+          if (event.type === "project.deleted" && input.cloneCleanupDestination !== undefined) {
+            yield* projectStore.beginCloneCleanup(
+              input.projectId,
+              input.commandId,
+              input.cloneCleanupDestination,
+            );
+          }
           const receipt = { ...reserved, resultSequence: event.sequence };
           yield* commandReceipts.upsert(receipt);
           return { receipt, event };
         }),
         (result) =>
           result.event === undefined ? Effect.void : eventStore.publishCommitted([result.event]),
+        verifyWorkspaceRoot === undefined
+          ? undefined
+          : (result) => (result.event === undefined ? Effect.void : verifyWorkspaceRoot),
       );
       return { receipt: result.receipt, committed: result.event !== undefined };
     });
@@ -1010,18 +1071,24 @@ const layerBase: Layer.Layer<
 
     const commitProjectCommandEffect = Effect.fn("orchestrationV2.EventSink.commitProjectCommand")(
       function* (input: Parameters<EventSinkV2Shape["commitProjectCommand"]>[0]) {
-        const { beforeCommit } = input;
-        if (beforeCommit === undefined) return yield* commitProjectEvent(input);
+        const { beforeCommit, deletionCascade } = input;
+        const commit =
+          deletionCascade === undefined
+            ? commitProjectEvent(input)
+            : coordinator.barrier(
+                withProviderBatch(commitProjectEvent(input)),
+                deletionCascade.threadIds,
+              );
+        if (beforeCommit === undefined) return yield* commit;
         return yield* beforeCommitLane.withPermit(
           Effect.gen(function* () {
-            const existing = yield* commandReceipts.getProjectByCommandId(input.commandId);
+            const existing = yield* checkProjectCommandReceipt(input.commandId);
             if (Option.isSome(existing)) return { receipt: existing.value, committed: false };
-            if (Option.isSome(yield* commandReceipts.getByCommandId(input.commandId))) {
-              return yield* usedByThreadCommand(input.commandId);
-            }
             yield* beforeCommit;
-            return yield* commitProjectEvent(input);
-          }),
+            // Keep the command result as the scope exit. A receipt can be
+            // claimed after preflight, returning normally with committed=false.
+            return yield* commit;
+          }).pipe(Effect.scoped),
         );
       },
     );
@@ -1135,19 +1202,23 @@ const layerBase: Layer.Layer<
     };
 
     // Waits only for queued provider snapshots of `threadIds`, the threads this write touches.
-    const commitThenPublish = <A, E, R>(
+    const commitThenPublish = <A, E, R, V = never>(
       threadIds: ReadonlyArray<ThreadId>,
       transaction: Effect.Effect<A, E, R>,
       publish: (committed: A) => Effect.Effect<void>,
+      validate?: (committed: A) => Effect.Effect<void, V>,
     ) =>
       Effect.flatMap(CurrentProviderBatch, (batch) =>
         batch === undefined
           ? Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
               Option.isSome(existing)
-                ? commitThenPublishNow(transaction, publish)
-                : coordinator.barrier(commitThenPublishNow(transaction, publish), threadIds),
+                ? commitThenPublishNow(transaction, publish, validate)
+                : coordinator.barrier(
+                    commitThenPublishNow(transaction, publish, validate),
+                    threadIds,
+                  ),
             )
-          : transaction.pipe(
+          : (validate === undefined ? transaction : Effect.tap(transaction, validate)).pipe(
               Effect.tap((committed) =>
                 Effect.sync(() => {
                   batch.publish.push(publish(committed));
@@ -1252,6 +1323,8 @@ const layerBase: Layer.Layer<
     );
 
     return EventSinkV2.of({
+      readProjectReceipt: commandReceipts.getProjectByCommandId,
+      checkProjectCommandReceipt,
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
       write: (input) =>

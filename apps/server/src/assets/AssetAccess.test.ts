@@ -3,7 +3,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeFSP from "node:fs/promises";
-import { AssetPreviewTypeValidationError, ThreadId, TurnItemId } from "@t3tools/contracts";
+import {
+  AssetPreviewTypeValidationError,
+  SourceControlProviderKind,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts";
 import { PROJECT_FAVICON_FALLBACK_MARKER } from "@t3tools/shared/projectFavicon";
 import { MCP_APP_MAX_HTML_BYTES } from "@t3tools/shared/mcpApp";
 import { describe, expect, it } from "@effect/vitest";
@@ -14,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClientRequest, HttpClientResponse, HttpRouter, HttpServerResponse } from "effect/http";
 import { vi } from "vite-plus/test";
@@ -33,7 +39,6 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { fakeSourceControlDriverInstance } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import * as BuiltInDrivers from "../sourceControl/builtInDrivers.ts";
-import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -95,16 +100,12 @@ const oversizedScreenshotItem = {
   },
 };
 
-const gitHubMedia = sourceControlDefinitions.mediaUrl(
-  "https://raw.githubusercontent.com/owner/repo/main/shot.png",
-)!.definition;
-
 /** Only GitHub's driver, as with TanStack Source's feature flag off (the default). */
 const gitHubMediaDriver = (respond: (url: string) => Response, upstreamMillis = () => 0) =>
   Layer.succeed(
     BuiltInDrivers.SourceControlDrivers,
     BuiltInDrivers.fromInstances([
-      fakeSourceControlDriverInstance(gitHubMedia.kind, {
+      fakeSourceControlDriverInstance(SourceControlProviderKind.make("github"), {
         pullRequests: null,
         fetchMedia: (request) =>
           TestClock.adjust(upstreamMillis()).pipe(
@@ -1423,6 +1424,208 @@ describe("AssetAccess", () => {
       ).toEqual({ kind: "file", path: attachmentPath });
     }).pipe(Effect.provide(layerTest)),
   );
+  it.effect("keeps signed favicon responses on the verified file through range reads", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "asset-favicon-" });
+      const icon = path.join(root, "favicon.svg");
+      const saved = path.join(root, "saved.svg");
+      const original = "<svg>original</svg>";
+      yield* fs.writeFileString(icon, original);
+      for (const projectFaviconPath of [undefined, icon]) {
+        const { relativeUrl } = yield* issueAssetUrl({
+          resource: { _tag: "project-favicon", cwd: root },
+          ...(projectFaviconPath ? { projectFaviconPath } : {}),
+        });
+        const suffix = relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+        const separator = suffix.indexOf("/");
+        const resolve = resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1));
+        for (const [range, expected, status] of [
+          [undefined, original, 200],
+          ["bytes=5-12", "original", 206],
+        ] as const) {
+          const handle = yield* Effect.gen(function* () {
+            const asset = yield* resolve;
+            if (asset?.kind !== "file") throw new Error("Missing favicon");
+            yield* fs.rename(icon, saved);
+            yield* fs.writeFileString(icon, "<svg>replacement</svg>");
+            const response = HttpServerResponse.toWeb(yield* assetFileResponse(asset, range));
+            expect(response.status).toBe(status);
+            expect(response.headers.get("content-length")).toBe(String(expected.length));
+            expect(yield* Effect.promise(() => response.text())).toBe(expected);
+            expect(yield* resolve).toBeNull();
+            yield* fs.remove(icon);
+            yield* fs.rename(saved, icon);
+            return "file" in asset ? asset.file.handle : undefined;
+          }).pipe(Effect.scoped);
+          expect(handle?.fd).toBe(-1);
+        }
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps a favicon stream open until the signed HTTP response is consumed", () =>
+    Effect.gen(function* () {
+      const clock = yield* Clock.Clock;
+      const shared = yield* Layer.build(
+        Layer.mergeAll(
+          layerTest,
+          Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+          Layer.succeed(Clock.Clock, clock),
+        ),
+      );
+      const fs = yield* FileSystem.FileSystem.pipe(Effect.provide(shared));
+      const path = yield* Path.Path.pipe(Effect.provide(shared));
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "asset-http-icon-" });
+      yield* fs.writeFileString(path.join(root, "favicon.svg"), "<svg>signed</svg>");
+      const { relativeUrl } = yield* issueAssetUrl({
+        resource: { _tag: "project-favicon", cwd: root },
+      }).pipe(Effect.provide(shared));
+      const { handler, dispose } = HttpRouter.toWebHandler(
+        layerAssetRoute.pipe(Layer.provideMerge(Layer.succeedContext(shared))),
+        { disableLogger: true },
+      );
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      const url = `http://localhost${relativeUrl}`;
+      const head = yield* Effect.promise(() => handler(new Request(url, { method: "HEAD" })));
+      expect(head.status).toBe(200);
+      expect(head.headers.get("content-length")).toBe("17");
+      expect(yield* Effect.promise(() => head.text())).toBe("");
+      const partial = yield* Effect.promise(() =>
+        handler(new Request(url, { headers: { range: "bytes=5-10" } })),
+      );
+      expect(partial.status).toBe(206);
+      expect(yield* Effect.promise(() => partial.text())).toBe("signed");
+      const unchanged = yield* Effect.promise(() =>
+        handler(new Request(url, { headers: { "if-none-match": head.headers.get("etag")! } })),
+      );
+      expect(unchanged.status).toBe(304);
+    }),
+  );
+
+  it.effect("extracts a signed ICNS image only from its original file", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "asset-icns-" });
+      const icon = path.join(root, "AppIcon.icns");
+      const bytes = new Uint8Array(16 + screenshotPng.length);
+      const view = new DataView(bytes.buffer);
+      bytes.set(new TextEncoder().encode("icns"));
+      view.setUint32(4, bytes.length);
+      bytes.set(new TextEncoder().encode("ic07"), 8);
+      view.setUint32(12, bytes.length - 8);
+      bytes.set(screenshotPng, 16);
+      yield* fs.writeFile(icon, bytes);
+      const { relativeUrl } = yield* issueAssetUrl({
+        resource: { _tag: "project-favicon", cwd: root },
+      });
+      const suffix = relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+      const separator = suffix.indexOf("/");
+      const resolve = resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1));
+      const asset = yield* resolve;
+      if (asset?.kind !== "bytes") throw new Error("Missing extracted PNG");
+      expect(asset.mimeType).toBe("image/png");
+      expect(Array.from(asset.bytes)).toEqual(Array.from(screenshotPng));
+      yield* fs.rename(icon, path.join(root, "original.icns"));
+      yield* fs.writeFile(icon, bytes);
+      expect(yield* resolve).toBeNull();
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)("refuses linked native icons and linked resources", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "asset-native-link-" });
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const outside = path.join(root, "other");
+      yield* fs.makeDirectory(outside);
+      yield* fs.writeFile(path.join(outside, "Icon.png"), screenshotPng);
+      for (const linkDirectory of [false, true]) {
+        const appPath = path.join(root, linkDirectory ? "Directory.app" : "File.app");
+        const contents = path.join(appPath, "Contents");
+        const resources = path.join(contents, "Resources");
+        if (linkDirectory) {
+          yield* fs.makeDirectory(contents, { recursive: true });
+          yield* fs.symlink(outside, resources);
+        } else {
+          yield* fs.makeDirectory(resources, { recursive: true });
+          yield* fs.symlink(path.join(outside, "Icon.png"), path.join(resources, "Icon.png"));
+        }
+        const result = yield* NativeAppIconResolver.make.pipe(
+          Effect.flatMap((resolver) => resolver.resolve({ _tag: "app-path", path: appPath })),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, {
+            ...spawner,
+            string: (command) => {
+              if (!ChildProcess.isStandardCommand(command)) throw new Error("Unexpected pipeline");
+              expect(command.command).toBe("/usr/bin/plutil");
+              return Effect.succeed("Icon.png");
+            },
+          }),
+        );
+        expect(result).toBeNull();
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("converts a private icon snapshot and cleans up even when conversion fails", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "asset-native-icon-" });
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      for (const fail of [false, true]) {
+        const appPath = path.join(root, fail ? "Failure.app" : "Success.app");
+        const resources = path.join(appPath, "Contents", "Resources");
+        const icon = path.join(resources, "Icon.png");
+        yield* fs.makeDirectory(resources, { recursive: true });
+        yield* fs.writeFile(icon, screenshotPng);
+        const replacement = screenshotPng.slice();
+        new DataView(replacement.buffer).setUint32(16, 123);
+        let converted: string | undefined;
+        let output: string | undefined;
+        const result = yield* NativeAppIconResolver.make.pipe(
+          Effect.flatMap((resolver) => resolver.resolve({ _tag: "app-path", path: appPath })),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, {
+            ...spawner,
+            string: (command) =>
+              Effect.gen(function* () {
+                if (!ChildProcess.isStandardCommand(command))
+                  throw new Error("Unexpected pipeline");
+                if (command.command === "/usr/bin/plutil") return "Icon.png";
+                expect(command.command).toBe("/usr/bin/sips");
+                const input = String(command.args.at(-3));
+                const destination = String(command.args.at(-1));
+                converted = input;
+                output = destination;
+                yield* fs.rename(icon, path.join(resources, "saved.png"));
+                yield* fs.writeFile(icon, replacement);
+                const bytes = yield* fs.readFile(input);
+                expect(Array.from(bytes)).toEqual(Array.from(screenshotPng));
+                expect((yield* fs.stat(path.dirname(input))).mode & 0o077).toBe(0);
+                yield* fs.writeFile(destination, bytes);
+                if (fail) return yield* fs.readFileString(path.join(root, "missing"));
+                return "";
+              }),
+          }),
+        );
+        expect(converted).toBeDefined();
+        expect(output).toBeDefined();
+        expect(yield* fs.exists(path.dirname(converted!))).toBe(false);
+        expect(yield* fs.exists(output!)).toBe(false);
+        if (fail) expect(result).toBeNull();
+        else {
+          expect(result).not.toBeNull();
+          expect(Array.from(yield* fs.readFile(result!))).toEqual(Array.from(screenshotPng));
+        }
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("issues project favicon capabilities with a signed fallback", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1454,7 +1657,11 @@ describe("AssetAccess", () => {
           faviconSuffix.slice(0, faviconSeparatorIndex),
           faviconSuffix.slice(faviconSeparatorIndex + 1),
         ),
-      ).toEqual({ kind: "file", path: canonicalFaviconPath });
+      ).toMatchObject({
+        kind: "file",
+        path: canonicalFaviconPath,
+        file: { handle: expect.anything() },
+      });
 
       yield* fileSystem.writeFileString(faviconPath, updatedFavicon);
       const updatedFaviconResult = yield* issueAssetUrl({

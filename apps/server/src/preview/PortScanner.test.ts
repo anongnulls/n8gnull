@@ -1,8 +1,15 @@
 import { it as effectIt } from "@effect/vitest";
-import { ThreadId, type DiscoveredLocalServer } from "@t3tools/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthPreviewOperateScope,
+  ThreadId,
+  type DiscoveredLocalServer,
+} from "@t3tools/contracts";
 import * as ProcessGroup from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -111,6 +118,146 @@ const layerLsofScanner = (input: {
     ),
   );
 
+effectIt.effect(
+  "keeps passive discovery inert and only probes a current project URL while subscribed",
+  () => {
+    const approved = `http://localhost:${LSOF_TEST_PORT}/docs`;
+    const requests: string[] = [];
+    const redirects: Array<RequestInit["redirect"]> = [];
+    const fetchFn = ((url: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+      requests.push(String(url));
+      redirects.push(init?.redirect);
+      return Promise.resolve(new Response(null, { status: 302, headers: { location: "/next" } }));
+    }) as typeof globalThis.fetch;
+    let active = true;
+    const projects = Effect.sync(() => [
+      { scripts: active ? [{ previewUrl: approved }] : [] },
+      { archivedAt: "yesterday", scripts: [{ previewUrl: `${approved}/archived` }] },
+      {
+        scripts: [{ previewUrl: "https://example.com/" }, { previewUrl: "http://user@localhost/" }],
+      },
+    ]);
+    const requested = [
+      approved,
+      `${approved}/other`,
+      `${approved}?action=save`,
+      `${approved}/archived`,
+      "http://localhost:8765/",
+      "https://example.com/",
+      "http://user@localhost/",
+    ];
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      yield* scanner.retain;
+      const watch = (configuredUrls: Effect.Effect<ReadonlyArray<string>>) =>
+        Effect.gen(function* () {
+          const initialSnapshot = yield* scanner.scan(configuredUrls);
+          yield* scanner.subscribe({ configuredUrls, initialSnapshot }, () => Effect.void);
+        });
+      yield* watch(
+        PortScanner.authorizedProbeUrls([AuthOrchestrationReadScope], requested, projects),
+      );
+      yield* TestClock.adjust(Duration.seconds(18));
+      expect(requests).toEqual([]);
+
+      yield* Effect.gen(function* () {
+        const urls = PortScanner.authorizedProbeUrls(
+          [AuthPreviewOperateScope],
+          requested,
+          projects,
+        );
+        yield* watch(urls);
+        yield* scanner.scan(urls);
+        yield* TestClock.adjust(Duration.seconds(12));
+        expect(requests).toEqual([approved]);
+        expect(redirects).toEqual(["manual"]);
+        active = false;
+        yield* TestClock.adjust(Duration.seconds(18));
+        expect(requests).toEqual([approved]);
+        active = true;
+        yield* TestClock.adjust(Duration.seconds(3));
+        expect(requests).toEqual([approved, approved]);
+      }).pipe(Effect.scoped);
+      yield* TestClock.adjust(Duration.seconds(18));
+      expect(requests).toEqual([approved, approved]);
+    }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
+  },
+);
+
+effectIt.effect("rechecks saved scripts when a queued scan finally acquires its permit", () => {
+  const url = "http://localhost:5173/removed";
+  const requests: string[] = [];
+  const fetchFn = ((input: Parameters<typeof globalThis.fetch>[0]) => {
+    requests.push(String(input));
+    return Promise.resolve(new Response(null, { status: 204 }));
+  }) as typeof globalThis.fetch;
+  return Effect.gen(function* () {
+    const scanner = yield* PortScanner.PortDiscovery;
+    const acquired = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<ReadonlyArray<string>>();
+    const first = yield* scanner
+      .scan(Deferred.succeed(acquired, undefined).pipe(Effect.andThen(Deferred.await(release))))
+      .pipe(Effect.forkScoped);
+    yield* Deferred.await(acquired);
+    let saved = true;
+    const permissions = PortScanner.authorizedProbeUrls(
+      [AuthPreviewOperateScope],
+      [url],
+      Effect.sync(() => [{ scripts: saved ? [{ previewUrl: url }] : [] }]),
+    );
+    const waiting = yield* scanner
+      .scan(permissions)
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    saved = false;
+    yield* Deferred.succeed(release, []);
+    yield* Fiber.join(first);
+    expect(yield* Fiber.join(waiting)).toEqual([]);
+    expect(requests).toEqual([]);
+    saved = true;
+    yield* scanner.scan(permissions);
+    expect(requests).toEqual([url]);
+  }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
+});
+
+effectIt.effect("matches normalized client URLs to saved origins without adding other paths", () =>
+  Effect.gen(function* () {
+    const origin = "http://localhost:5173";
+    const urls = yield* PortScanner.authorizedProbeUrls(
+      [AuthPreviewOperateScope],
+      [origin + "/", origin + "/admin", origin + "/?action=save"],
+      Effect.succeed([{ scripts: [{ previewUrl: origin }] }]),
+    );
+    expect(urls).toEqual([origin + "/"]);
+  }),
+);
+
+effectIt.effect(
+  "never probes a withheld fallback when the approved path on its listener fails",
+  () => {
+    const first = `http://localhost:${LSOF_TEST_PORT}/docs?mode=test`;
+    const approved = `http://localhost:${LSOF_TEST_PORT}/docs?mode=other`;
+    const requests: string[] = [];
+    const fetchFn = ((input: Parameters<typeof globalThis.fetch>[0]) => {
+      requests.push(String(input));
+      return Promise.resolve(new Response("not found", { status: 404 }));
+    }) as typeof globalThis.fetch;
+    return Effect.gen(function* () {
+      const scanner = yield* ownedScanner();
+      const urls = PortScanner.authorizedProbeUrls(
+        [AuthPreviewOperateScope],
+        [first, approved],
+        Effect.succeed([{ scripts: [{ previewUrl: approved }] }]),
+      );
+      const initialSnapshot = yield* scanner.scan(urls);
+      expect(initialSnapshot[0]).toMatchObject({ url: approved, probeStatus: "failed" });
+      yield* scanner.subscribe({ configuredUrls: urls, initialSnapshot }, () => Effect.void);
+      yield* scanner.retain;
+      yield* TestClock.adjust(Duration.seconds(15));
+      expect(requests).toEqual([approved, approved]);
+    }).pipe(Effect.scoped, Effect.provide(layerLsofScanner({ pid: () => 1234, fetch: fetchFn })));
+  },
+);
+
 effectIt.effect("projects configured paths independently for simultaneous subscribers", () => {
   const docsUrl = `http://localhost:${LSOF_TEST_PORT}/docs`;
   const adminUrl = `http://localhost:${LSOF_TEST_PORT}/admin`;
@@ -129,6 +276,10 @@ effectIt.effect("projects configured paths independently for simultaneous subscr
     const scanner = yield* ownedScanner();
     const docsSnapshots: ReadonlyArray<DiscoveredLocalServer>[] = [];
     const adminSnapshots: ReadonlyArray<DiscoveredLocalServer>[] = [];
+    const passiveSnapshots: ReadonlyArray<DiscoveredLocalServer>[] = [];
+    yield* scanner.subscribe({ configuredUrls: [], initialSnapshot: [] }, (servers) =>
+      Effect.sync(() => passiveSnapshots.push(servers)),
+    );
     yield* scanner.subscribe({ configuredUrls: [docsUrl], initialSnapshot: [] }, (servers) =>
       Effect.sync(() => docsSnapshots.push(servers)),
     );
@@ -140,8 +291,15 @@ effectIt.effect("projects configured paths independently for simultaneous subscr
     expect(docsSnapshots.at(-1)?.[0]?.url).toBe(docsUrl);
     expect(adminSnapshots.at(-1)?.[0]?.url).toBe(adminUrl);
 
+    expect(docsSnapshots.at(-1)?.[0]?.probeStatus).toBe("succeeded");
+    expect(passiveSnapshots.at(-1)?.[0]).toMatchObject({
+      url: `http://localhost:${LSOF_TEST_PORT}`,
+      probeStatus: "not-probed",
+    });
     ready = false;
     yield* TestClock.adjust(Duration.seconds(15));
+    expect(docsSnapshots.at(-1)?.[0]?.probeStatus).toBe("failed");
+    expect(passiveSnapshots).toHaveLength(1);
     expect(docsSnapshots.at(-1)?.[0]?.url).toBe(docsUrl);
     expect(adminSnapshots.at(-1)?.[0]?.url).toBe(adminUrl);
   }).pipe(Effect.scoped, Effect.provide(layer));
@@ -581,8 +739,7 @@ effectIt.effect.each(["linux", "darwin"] as const)(
     const agentPort = 43_124;
     const otherPort = 43_125;
     // The agent CLI has the thread in its environment too; its own port is not a server.
-    const agentListener =
-      `p4242\ncnode\nn127.0.0.1:${agentPort}\n` + `p4300\ncagy\nn127.0.0.1:43126\n`;
+    const agentListener = `p4242\ncnode\nn127.0.0.1:${agentPort}\np4300\ncagy\nn127.0.0.1:43126\n`;
     const otherListener = `p5000\ncpostgres\nn127.0.0.1:${otherPort}\n`;
     let lsofStdout = otherListener;
     let lsofFails = false;

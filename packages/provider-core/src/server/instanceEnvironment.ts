@@ -10,6 +10,7 @@ import {
   buildBareHostAllowlistEnv,
   type BareHostAllowlistOptions,
 } from "@t3tools/shared/brand";
+import { trimEndChars } from "@t3tools/shared/String";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   vendorCliInstallDirectories,
@@ -47,12 +48,16 @@ export interface IsolatedMcpServerPaths {
   readonly tmp: string;
 }
 
-function normalizeMcpServerDirectoryName(serverId: string): string {
-  const cleaned = serverId
+function providerDirectorySlug(name: string): string {
+  const slug = name
     .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^[.-]+|[.-]+$/g, "");
+    .replace(/[^a-z0-9._-]+/g, "-");
+  return trimEndChars(slug.replace(/^[.-]+/, ""), ".-");
+}
+
+function normalizeMcpServerDirectoryName(serverId: string): string {
+  const cleaned = providerDirectorySlug(serverId);
   const suffix = NodeCrypto.createHash("sha256").update(serverId).digest("hex").slice(0, 12);
   return cleaned.length > 0 ? `${cleaned.slice(0, 40)}-${suffix}` : `mcp-${suffix}`;
 }
@@ -146,11 +151,7 @@ export function resolveDefaultN8gnullBaseDir(
 
 function normalizeDriverDirectoryName(driver: string): string {
   if (driver === "claudeAgent") return "claude";
-  const cleaned = driver
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^[.-]+|[.-]+$/g, "");
+  const cleaned = providerDirectorySlug(driver);
   return cleaned.length > 0 ? cleaned : "provider";
 }
 

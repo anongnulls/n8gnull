@@ -10,6 +10,7 @@ import {
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import type { HttpClient } from "effect/http";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -30,6 +31,7 @@ import {
 } from "./runtime.ts";
 import { createProject, deleteProject, updateProject } from "../operations/commands.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { executeConnectedEnvironmentHttpRequest } from "./environmentHttpAuth.ts";
 import { createFileMetadataAtoms } from "./fileMetadata.ts";
 import { resolveWorkspaceFilePath } from "@t3tools/shared/path";
 
@@ -87,6 +89,25 @@ export class ScratchProjectNotLoadedError extends Schema.TaggedError<ScratchProj
 }
 
 const FILE_CACHE_IDLE_TTL_MS = 5 * 60_000;
+
+// A failed mutation reply may follow a committed removal. Read the original
+// project's durable record directly, without replaying the mutation.
+export function createProjectCleanupStatusCommand<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | HttpClient.HttpClient | R, E>,
+) {
+  return createEnvironmentCommand(runtime, {
+    label: "environment-data:projects:cleanup-status",
+    execute: (query: { readonly projectId: ProjectId }) =>
+      executeConnectedEnvironmentHttpRequest({
+        group: "projects",
+        method: "GET",
+        url: (urls) => urls.cleanupStatus({ query }),
+        timeoutMs: 8_000,
+        requestInit: { cache: "no-store", redirect: "error" },
+        request: ({ client, headers }) => client.cleanupStatus({ headers, query }),
+      }),
+  });
+}
 
 export function createProjectEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | SecureRandom.SecureRandom | R, E>,

@@ -531,7 +531,7 @@ const make = Effect.gen(function* () {
     params.set("resource", url);
     if (discovery.scopes.length > 0) params.set("scope", discovery.scopes.join(" "));
     // Google issues a refresh token only when asked for offline access.
-    if (authorization.hostname.endsWith("google.com")) {
+    if (authorization.hostname === "google.com" || authorization.hostname.endsWith(".google.com")) {
       params.set("access_type", "offline");
       params.set("prompt", "consent");
     }

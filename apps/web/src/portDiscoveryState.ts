@@ -28,6 +28,7 @@ export function boundConfiguredLocalServerUrls(
     try {
       const url = new URL(raw);
       if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+      if (url.username || url.password) continue;
       if (!isLoopbackHost(url.hostname) || url.href.length > PREVIEW_URL_MAX_LENGTH) continue;
       const resourceUrl = new URL(url.href);
       resourceUrl.hash = "";

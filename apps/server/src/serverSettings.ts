@@ -356,6 +356,123 @@ function ensureProviderInstanceMutationAllowed(
   return Effect.void;
 }
 
+const projectDefaultKeys = [
+  "defaultProjectScripts",
+  "defaultModelSelection",
+  "defaultThreadEnvMode",
+  "defaultAutoPull",
+] as const;
+type ProjectDefaults = {
+  [K in (typeof projectDefaultKeys)[number]]?: ProjectSettingsOverrides[K] | undefined;
+};
+type ProjectDefaultsWrite = {
+  readonly projectId: ProjectId;
+  readonly values: ProjectDefaults;
+  readonly expected?: ProjectDefaults;
+  readonly entryExisted?: boolean;
+  readonly capture?: (current: ServerSettings, next: ServerSettings) => void;
+};
+
+// Apply only command-owned fields to the latest raw entry. The policy sees
+// exactly what was requested, never other values hidden under managed locks.
+function projectSettingsWrite(current: ServerSettings, write: ProjectDefaultsWrite) {
+  const { projectId, values, expected } = write;
+  // If a later edit removed the entire entry, do not resurrect a cleared field.
+  if (write.entryExisted && !Object.hasOwn(current.projectSettingsOverrides, projectId))
+    return { patch: {}, settings: current };
+  const entry = { ...current.projectSettingsOverrides[projectId] };
+  const requested: ProjectSettingsOverrides = {};
+  for (const key of projectDefaultKeys) {
+    if (!Object.hasOwn(values, key)) continue;
+    if (expected && !Equal.equals(entry[key], expected[key])) continue;
+    if (values[key] === undefined) delete entry[key];
+    else {
+      Object.assign(entry, { [key]: values[key] });
+      Object.assign(requested, { [key]: values[key] });
+    }
+  }
+  return {
+    patch: { projectSettingsOverrides: { [projectId]: requested } },
+    settings: applyServerSettingsPatch(current, {
+      projectSettingsOverrides: { [projectId]: Object.keys(entry).length ? entry : null },
+    }),
+  };
+}
+
+type PendingDefaults = { readonly projectId: ProjectId; readonly previous: ProjectDefaults };
+
+// Only live project commands can need compensation. Revoke a field once a
+// successful save supersedes it, even if a later save restores the same value.
+function recordProjectWrites(
+  pending: Set<PendingDefaults>,
+  current: ServerSettings,
+  next: ServerSettings,
+  patch: ServerSettingsPatch,
+  sparse?: ProjectDefaultsWrite,
+) {
+  for (const { projectId, previous } of pending) {
+    const before = current.projectSettingsOverrides[projectId];
+    const after = next.projectSettingsOverrides[projectId];
+    const entry = patch.projectSettingsOverrides?.[projectId];
+    // The editor replaces whole entries. Unchanged siblings of an edit are
+    // echoes. A save with no changes explicitly confirms the supplied values.
+    const confirmed = entry != null && Equal.equals(before, after);
+    for (const key of projectDefaultKeys) {
+      if (!Object.hasOwn(previous, key)) continue;
+      const explicit = sparse
+        ? sparse.projectId === projectId && !sparse.expected && Object.hasOwn(sparse.values, key)
+        : entry === null ||
+          (confirmed && Object.hasOwn(entry, key)) ||
+          (entry === undefined &&
+            ((key === "defaultAutoPull" &&
+              Object.hasOwn(patch.projectAutoPullOverrides ?? {}, projectId)) ||
+              (key === "defaultProjectScripts" &&
+                Object.hasOwn(patch.projectScriptOverrides ?? {}, projectId))));
+      if (explicit || !Equal.equals(before?.[key], after?.[key])) delete previous[key];
+    }
+  }
+  sparse?.capture?.(current, next);
+}
+
+// Capture both raw snapshots inside the same write, retaining just the defaults
+// that actually changed. A subsequent edit can supersede each field separately.
+const makeProjectDefaultsWriter = (
+  pending: Set<PendingDefaults>,
+  write: (input: ProjectDefaultsWrite) => Effect.Effect<ServerSettings, ServerSettingsError>,
+) =>
+  Effect.fnUntraced(function* (projectId: ProjectId, values: ProjectDefaults) {
+    const previous: ProjectDefaults = {};
+    const expected: ProjectDefaults = {};
+    const owner = { projectId, previous };
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        pending.delete(owner);
+        for (const key of projectDefaultKeys) delete previous[key];
+      }),
+    );
+    let entryExisted = false;
+    yield* write({
+      projectId,
+      values,
+      capture(current, next) {
+        const before = current.projectSettingsOverrides[projectId];
+        const after = next.projectSettingsOverrides[projectId];
+        entryExisted = after !== undefined;
+        for (const key of projectDefaultKeys) {
+          if (!Object.hasOwn(values, key) || Equal.equals(before?.[key], after?.[key])) continue;
+          Object.assign(previous, { [key]: before?.[key] });
+          Object.assign(expected, { [key]: after?.[key] });
+        }
+        if (Object.keys(previous).length > 0) pending.add(owner);
+      },
+    });
+    return Effect.suspend(() =>
+      Object.keys(previous).length === 0
+        ? Effect.void
+        : write({ projectId, values: previous, expected, entryExisted }).pipe(Effect.asVoid),
+    );
+  });
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -371,6 +488,9 @@ export class ServerSettingsService extends Context.Service<
     readonly updateSettings: (
       patch: ServerSettingsPatch,
     ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+
+    /** Returns the conditional undo action for an uncommitted project command. */
+    readonly saveProjectDefaults: ReturnType<typeof makeProjectDefaultsWriter>;
 
     readonly updateProviderInstance: (
       mutation: ProviderInstanceMutation,
@@ -418,18 +538,22 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   });
   const currentSettingsRef = yield* Ref.make<ServerSettings>(initialSettings);
   const writeSemaphore = yield* Semaphore.make(1);
+  const pendingDefaults = new Set<PendingDefaults>();
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
   const updateTestSettings = (
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    patch: ServerSettingsPatch = {},
+    sparse?: ProjectDefaultsWrite,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
-      Ref.get(currentSettingsRef).pipe(
-        Effect.flatMap(update),
-        Effect.flatMap(normalizeServerSettings),
-        Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
-        Effect.map(resolveTextGenerationProvider),
-      ),
+      Effect.gen(function* () {
+        const current = yield* Ref.get(currentSettingsRef);
+        const next = yield* normalizeServerSettings(yield* update(current));
+        yield* Ref.set(currentSettingsRef, next);
+        recordProjectWrites(pendingDefaults, current, next, patch, sparse);
+        return resolveTextGenerationProvider(next);
+      }),
     );
 
   return {
@@ -438,16 +562,30 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     ready: Effect.void,
     getSettings,
     updateSettings: (patch) =>
-      updateTestSettings((currentSettings) =>
-        Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
+      updateTestSettings(
+        (current) => Effect.succeed(applyServerSettingsPatch(current, patch)),
+        patch,
       ),
+    saveProjectDefaults: makeProjectDefaultsWriter(pendingDefaults, (write) =>
+      updateTestSettings(
+        (current) => Effect.succeed(projectSettingsWrite(current, write).settings),
+        {},
+        write,
+      ),
+    ),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateTestSettings((currentSettings) =>
-        Effect.gen(function* () {
-          yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
-          const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
+      updateTestSettings(
+        (currentSettings) =>
+          Effect.gen(function* () {
+            yield* ensureProviderInstanceMutationAllowed(
+              currentSettings,
+              mutation,
+              "test settings",
+            );
+            const patched = applyServerSettingsPatch(currentSettings, patch);
+            return applyProviderInstanceMutation(patched, mutation);
+          }),
+        patch,
       ),
     updateProjectMcpServer: (projectId, name, server) =>
       updateTestSettings((currentSettings) =>
@@ -958,6 +1096,7 @@ const make = Effect.gen(function* () {
       managedProviders.isDriverAllowed,
     );
   const writeSemaphore = yield* Semaphore.make(1);
+  const pendingDefaults = new Set<PendingDefaults>();
   const cacheKey = "settings" as const;
   const changesPubSub = yield* PubSub.unbounded<ServerSettings>();
   const startedRef = yield* Ref.make(false);
@@ -1505,8 +1644,13 @@ const make = Effect.gen(function* () {
   };
 
   const updateAndPersistSettings = (
-    patch: ServerSettingsPatch,
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    update: (
+      current: ServerSettings,
+    ) => Effect.Effect<
+      { readonly patch: ServerSettingsPatch; readonly settings: ServerSettings },
+      ServerSettingsError
+    >,
+    sparse?: ProjectDefaultsWrite,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1518,14 +1662,12 @@ const make = Effect.gen(function* () {
             cause: parseFailure.value,
           });
         }
+        const { patch, settings: proposed } = yield* update(current);
         // An older client echoes a reference as the redacted marker; restore it before vetting so
         // a removed provider's reference is cleared below rather than restored by persistence.
         const updated = withoutRedirectedSecrets(
           current,
-          withEchoedObservabilityUrls(
-            current,
-            withEchoedSecretReferences(current, yield* update(current)),
-          ),
+          withEchoedObservabilityUrls(current, withEchoedSecretReferences(current, proposed)),
         );
         // Vet before secrets: a variable the policy hides from clients is not one they removed.
         const vetted = managed.vetWrite(current, yield* normalizeServerSettings(updated), patch);
@@ -1579,6 +1721,7 @@ const make = Effect.gen(function* () {
               settings: next,
               parseFailure: Option.none(),
             });
+            recordProjectWrites(pendingDefaults, current, next, patch, sparse);
             materialized = { source: next, value: toEffective(materializedExit.value) };
             return materialized.value;
           }).pipe(Effect.ensuring(bumpSecretWriteGeneration)),
@@ -1746,23 +1889,32 @@ const make = Effect.gen(function* () {
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
     updateSettings: (patch) =>
-      updateAndPersistSettings(patch, (current) =>
+      updateAndPersistSettings((current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(
-          Effect.as(applyServerSettingsPatch(current, patch)),
+          Effect.as({ patch, settings: applyServerSettingsPatch(current, patch) }),
         ),
       ),
+    saveProjectDefaults: makeProjectDefaultsWriter(pendingDefaults, (write) =>
+      updateAndPersistSettings(
+        (current) => Effect.succeed(projectSettingsWrite(current, write)),
+        write,
+      ),
+    ),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateAndPersistSettings(patch, (current) =>
+      updateAndPersistSettings((current) =>
         Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return { patch, settings: applyProviderInstanceMutation(patched, mutation) };
         }),
       ),
     updateProjectMcpServer: (projectId, name, server) =>
-      updateAndPersistSettings({}, (current) =>
-        Effect.succeed(setProjectMcpServer(current, projectId, name, server)),
+      updateAndPersistSettings((current) =>
+        Effect.succeed({
+          patch: {},
+          settings: setProjectMcpServer(current, projectId, name, server),
+        }),
       ),
     withSettingsSnapshot,
     get streamChanges() {

@@ -39,14 +39,8 @@ const CHAT_MARKDOWN_IMAGE_SIZE_CLASS_NAME = cn(
 const CHARACTER_REFERENCE = /&(?=#?[A-Za-z0-9]+;)/g;
 
 export function markdownImageCopy(alt: string, src: string, title: string | undefined): string {
-  const escapedAlt = alt
-    .replaceAll("\\", "\\\\")
-    .replaceAll("[", "\\[")
-    .replaceAll("]", "\\]")
-    .replaceAll("<", "\\<")
-    // Alt text is plain, so its emphasis and code marks were literal.
-    .replace(/[*_`~]/g, "\\$&")
-    .replace(CHARACTER_REFERENCE, "\\&");
+  // Escape literal markup and backslashes together, without re-escaping inserted escapes.
+  const escapedAlt = alt.replace(/[\\[\]<*_`~]/g, "\\$&").replace(CHARACTER_REFERENCE, "\\&");
   const titleSuffix =
     title === undefined
       ? ""

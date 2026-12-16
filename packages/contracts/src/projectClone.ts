@@ -23,6 +23,8 @@ export const ProjectClonePhase = Schema.Literals(["running", "done", "failed", "
 export type ProjectClonePhase = typeof ProjectClonePhase.Type;
 
 export const ProjectCloneSnapshot = Schema.Struct({
+  /** Regenerated on every attempt. Older servers cannot guard clone-specific removal. */
+  attemptId: Schema.optionalKey(TrimmedNonEmptyString),
   projectId: ProjectId,
   remoteUrl: TrimmedNonEmptyString,
   destinationPath: TrimmedNonEmptyString,
@@ -33,6 +35,10 @@ export const ProjectCloneSnapshot = Schema.Struct({
   detail: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PROJECT_CLONE_DETAIL_MAX_LENGTH))),
   /** Git has printed nothing for a while; `detail` is no longer current. Older servers omit it. */
   stalled: Schema.optionalKey(Schema.Boolean),
+  /** The checkout must be inspected manually. Older servers omit this field. */
+  retryBlocked: Schema.optionalKey(
+    Schema.Literals(["cleanup-unknown", "checkout-complete", "checkout-unknown"]),
+  ),
   error: Schema.NullOr(Schema.String.check(Schema.isMaxLength(PROJECT_CLONE_ERROR_MAX_LENGTH))),
   startedAt: IsoDateTime,
   endedAt: Schema.NullOr(IsoDateTime),

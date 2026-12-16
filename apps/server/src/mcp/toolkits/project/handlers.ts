@@ -815,7 +815,19 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
       return (yield* withSavedProjectSettings)(updated);
     }),
   ),
-  t3_project_delete: McpToolAccess.writesEnvironment((input) =>
+  // Although read-only, this may reveal a deleted project's workspace root.
+  // Require the same environment and project authority as deletion.
+  t3_project_cleanup_status: McpToolAccess.writesEnvironment((input) =>
+    Effect.gen(function* () {
+      const caller = yield* readCaller();
+      yield* assertCallerProjectScope(caller, input.projectId);
+      const projects = yield* Project.ProjectService;
+      return yield* projects
+        .getCleanupStatus(input.projectId)
+        .pipe(Effect.mapError(projectFailure));
+    }),
+  ),
+  t3_project_delete: McpToolAccess.writesEnvironment((input, check) =>
     Effect.gen(function* () {
       const caller = yield* readCaller();
       yield* assertCallerProjectScope(caller, input.projectId);
@@ -828,11 +840,33 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         });
       const projects = yield* Project.ProjectService;
       const clones = yield* ProjectCloneTracker.ProjectCloneTracker;
+      // Evaluated by discardAfter under the clone lock, before deletion removes
+      // the registered root. A moved project cannot authorize its old checkout.
+      const callerServices = yield* Effect.context<Effect.Services<typeof check>>();
+      const cleanupGrant = Effect.gen(function* () {
+        const project = yield* projects.getById(input.projectId);
+        const clone = yield* clones.get(input.projectId);
+        if (
+          Option.isNone(project) ||
+          project.value.id !== input.projectId ||
+          clone === null ||
+          clone.destinationPath !== project.value.workspaceRoot
+        )
+          return [];
+        yield* assertCallerProjectScope(yield* check, input.projectId);
+        return [clone.destinationPath];
+      }).pipe(
+        Effect.provide(callerServices),
+        Effect.orElseSucceed(() => []),
+      );
       return yield* mutateProjectWithClone(projects, clones, {
         ...input,
         type: "project.delete",
         commandId: yield* newCommandId(),
-      }).pipe(Effect.mapError(projectFailure));
+      }).pipe(
+        Effect.provideService(Repositories.CloneFilesystemAccess, cleanupGrant),
+        Effect.mapError(projectFailure),
+      );
     }),
   ),
   t3_project_clone: McpToolAccess.writesEnvironment(
@@ -841,6 +875,11 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
         const repositories = yield* Repositories.SourceControlRepositoryService;
         // Agents' MCP calls have their own long budget, and an aborted call interrupts git.
         return yield* repositories.cloneRepository(input, { timeoutMs: null }).pipe(
+          // writesEnvironment already requires full access to the target environment.
+          Effect.provideService(
+            Repositories.CloneFilesystemAccess,
+            Effect.succeed("full" as const),
+          ),
           Effect.mapError(
             (error) =>
               new OrchestratorMcpFailure({
