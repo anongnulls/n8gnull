@@ -7,7 +7,7 @@ The app targets macOS 14 or later. Use Xcode Command Line Tools and `sandbox-exe
 Linux checks need GCC, `iproute2`, `util-linux`, `strace` and permission to use user and network namespaces.
 
 ```sh
-git clone https://github.com/tenignull/n8gnull.git
+git clone https://github.com/heuraxiom/n8gnull.git
 cd n8gnull
 just install
 just build

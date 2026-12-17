@@ -46,7 +46,7 @@ The standard Node.js 26.15.0 build enables the experimental `node:ffi` module by
 Clone the repository and run the locked install, build, and verification commands from the repository root:
 
 ```sh
-git clone https://github.com/tenignull/n8gnull.git
+git clone https://github.com/heuraxiom/n8gnull.git
 cd n8gnull
 just install
 just check

@@ -2,7 +2,7 @@
 
 > **Unofficial Community Fork & Non-Affiliation Notice:** `n8gnull` is an independent, unofficial [MIT-licensed](LICENSE) community fork of [jasonkneen/n3code](https://github.com/jasonkneen/n3code) (upstream copyright Jason Kneen and n3code contributors), itself a native macOS fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code) (upstream copyright T3 Tools, Inc.). It is not affiliated with, endorsed by, or sponsored by Jason Kneen, T3 Tools, Inc., or any model provider.
 
-> **100% Source-Only — Zero Prebuilt Binaries — No Official npm, PyPI, crates.io, or Homebrew Packages:** The only canonical source repository is `https://github.com/tenignull/n8gnull`. Do not install prebuilt binaries or third-party package registry listings claiming to be `n8gnull`. Verify signed Git commits and tags locally with `git verify-tag` / `git verify-commit` (never GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`.
+> **100% Source-Only — Zero Prebuilt Binaries — No Official npm, PyPI, crates.io, or Homebrew Packages:** The only canonical source repository is `https://github.com/heuraxiom/n8gnull`. Do not install prebuilt binaries or third-party package registry listings claiming to be `n8gnull`. Verify signed Git commits and tags locally with `git verify-tag` / `git verify-commit` (never GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`.
 
 Before building, [verify the baseline tag and current commit](SECURITY.md#verify-a-fresh-clone).
 
@@ -19,7 +19,7 @@ Requirements for macOS and Linux:
 - On Linux: GCC, `iproute2`, `util-linux`, `strace`, and unprivileged user/network namespace support.
 
 ```sh
-git clone https://github.com/tenignull/n8gnull.git
+git clone https://github.com/heuraxiom/n8gnull.git
 cd n8gnull
 just install
 just build

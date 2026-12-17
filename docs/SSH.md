@@ -40,7 +40,7 @@ Install these build and runtime prerequisites on the remote host before building
 Run these commands on the remote host. Keep the cloned checkout in place because `~/.local/bin/n8gnull` links directly to `apps/server/dist/bin.mjs`.
 
 ```sh
-git clone https://github.com/tenignull/n8gnull.git
+git clone https://github.com/heuraxiom/n8gnull.git
 cd n8gnull
 N8GNULL_BIN_DIR="$HOME/.local/bin" just install
 ```

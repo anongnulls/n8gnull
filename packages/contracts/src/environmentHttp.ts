@@ -562,7 +562,7 @@ export type T3ConnectTroubleshootingSection = (typeof T3_CONNECT_TROUBLESHOOTING
 
 /** Clients, the CLI, and server logs link here as "More info". */
 export function t3ConnectTroubleshootingUrl(_section: T3ConnectTroubleshootingSection): string {
-  return "https://github.com/tenignull/n8gnull#readme";
+  return "https://github.com/heuraxiom/n8gnull#readme";
 }
 
 const REACHABILITY_SECTION = {
