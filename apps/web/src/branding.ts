@@ -30,5 +30,5 @@ export const APP_DISPLAY_NAME =
   injectedDesktopAppBranding?.displayName ??
   formatAppDisplayName({ baseName: APP_BASE_NAME, stageLabel: APP_STAGE_LABEL });
 export const APP_VERSION = import.meta.env.APP_VERSION || "0.0.0";
-export const BUILD_INSTRUCTIONS_URL = "https://github.com/tenignull/n8gnull#readme";
+export const BUILD_INSTRUCTIONS_URL = "https://github.com/heuraxiom/n8gnull#readme";
 export const MOBILE_APP_URL = "";

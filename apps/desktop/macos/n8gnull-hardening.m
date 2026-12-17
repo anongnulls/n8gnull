@@ -616,7 +616,7 @@ BOOL n8gnullRunHardeningSelfTest(void) {
       !n8gnullIsAppSubframeURL([NSURL URLWithString:@"blob:http://127.0.0.1:9999/abc"], app) &&
       !n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://127.0.0.1:9999/other-service"], app) &&
       !n8gnullIsAppSubframeURL([NSURL URLWithString:@"http://localhost:4123/"], app) &&
-      n8gnullIsSafeExternalURL([NSURL URLWithString:@"https://github.com/tenignull/n8gnull"]) &&
+      n8gnullIsSafeExternalURL([NSURL URLWithString:@"https://github.com/heuraxiom/n8gnull"]) &&
       !n8gnullIsSafeExternalURL([NSURL URLWithString:@"file:///Applications/Calculator.app"]) &&
       !n8gnullIsSafeExternalURL([NSURL URLWithString:@"ssh://user@host"]) &&
       !n8gnullIsSafeExternalURL([NSURL URLWithString:@"javascript:alert(1)"]);

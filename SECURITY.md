@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability (Private Vulnerability Reporting)
 
-Report security vulnerabilities or unexpected outbound network activity privately through [GitHub Private Vulnerability Reporting](https://github.com/tenignull/n8gnull/security/advisories/new). Public issues and pull requests are disabled on this repository.
+Report security vulnerabilities or unexpected outbound network activity privately through [GitHub Private Vulnerability Reporting](https://github.com/heuraxiom/n8gnull/security/advisories/new). Public issues and pull requests are disabled on this repository.
 
 **Text-only rule:** Submit plain text only. Do not attach binaries, archives, screenshots, raw packet captures, session transcripts, local file paths, or credentials. Include:
 
@@ -14,7 +14,7 @@ If an API key or OAuth token may have been exposed, revoke it directly with the 
 
 ## Source Authenticity & Signing Verification
 
-`n8gnull` is distributed **100% source-only** from `https://github.com/tenignull/n8gnull`. Verify signed Git commits and tags directly with `git verify-commit` / `git verify-tag` (do not rely on GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint:
+`n8gnull` is distributed **100% source-only** from `https://github.com/heuraxiom/n8gnull`. Verify signed Git commits and tags directly with `git verify-commit` / `git verify-tag` (do not rely on GitHub `/archive/*.tar.gz` tarballs) against the maintainer SSH signing key fingerprint:
 
 - `SHA256:yJPC2aYXhYq53vJzoT/TAvcXEIQxAEfV1hEb5jPm0Fs`
 

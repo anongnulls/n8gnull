@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/tenignull/n8gnull",
+    "url": "https://github.com/heuraxiom/n8gnull",
     "directory": "apps/server"
   },
   "bin": {

@@ -506,7 +506,7 @@ function main(): void {
   const includedPackages = new Map<string, PackageMeta>();
   const depGraph = new Map<string, Set<string>>();
 
-  const rootBomRef = `pkg:generic/tenignull/n8gnull-${args.kind}@${encodeURIComponent(args.tag)}?target=${args.target}`;
+  const rootBomRef = `pkg:generic/heuraxiom/n8gnull-${args.kind}@${encodeURIComponent(args.tag)}?target=${args.target}`;
   const rootDirectDeps = new Set<string>();
 
   const shouldExcludePackage = (name: string): boolean => {
